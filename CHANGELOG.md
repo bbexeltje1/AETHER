@@ -7,6 +7,59 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Software renderer** (`AetherEngine`): complete offline renderer with no GPU,
+  window or external image library. Perspective camera with look-at and
+  projection matrices; edge-function triangle rasteriser with barycentric
+  interpolation, perspective-correct depth, top-left fill rule and back-face
+  culling; depth buffer with `LEQUAL`; per-instance frustum culling and
+  per-triangle near/far clipping. Flat-shaded directional sun plus hemispheric
+  sky/ambient, exponential tone mapping and ordered output. Renders the whole
+  outpost at 1280x720 with 2x supersampling in roughly a third of a second on two
+  cores.
+- **PNG codec** (`PngCodec`): self-contained 8-bit RGBA writer and reader with
+  CRC32 and Adler32, stored-DEFLATE compression and a colour-type-6 decoder that
+  rejects dynamic Huffman, non-zero filters, interlacing and non-8-bit depth with
+  explicit messages instead of silent corruption.
+- **Scene layer** (`SceneRenderer`): mesh registry with shared instancing, terrain
+  draw list with world bounds, camera presets, and a frame result carrying render
+  statistics. Weather-aware atmosphere helpers convert dust density and daylight
+  into fog density and sun intensity, so storms are driven by simulation state
+  rather than hard-coded look.
+- **Outpost layout generator** (`build_outpost`): builds a full base procedurally —
+  hab row, service module, generators, battery bank, solar array, catwalk,
+  terminal, blast door, landing pad, rover with four wheels, and scattered rocks,
+  crates and debris. Every placement carries a stable id, a collision proxy
+  independent of the render mesh, and an optional electrical node.
+- **Outpost electrical wiring**: a real network with generator, solar array,
+  battery bank, bus, hab lights, blast door, cargo elevator and a player-operable
+  isolator switch. Opening the isolator darkens the hab in the rendered frame.
+- **`validate_outpost`**: structural validation (empty layout, missing nodes,
+  duplicate ids, non-finite transforms, absent or zero-size collision, runaway
+  placement distance) so bad layout data fails loudly in tests and at boot.
+- **`OutpostView`**: game-to-renderer glue that registers one shared mesh per prop
+  variant and rebuilds instances each frame. Light bars are tinted from their
+  electrical node's power state, which is what makes power loss visible.
+- **Renderer test suite** `AetherTests_Renderer`: 37 cases covering framebuffers,
+  the PNG round trip and corruption handling, device lifecycle, culling and depth
+  order, back-face winding, lighting response, fog and extinction, sky gradient,
+  sRGB conversions, debug lines, scene rendering, determinism and perf timing.
+- **Outpost test suite**: 19 cases covering prop naming, layout composition,
+  determinism, validation failures, electrical wiring, solar response to weather,
+  mesh generation and budgets, mesh sharing, power-state tinting and a real frame
+  render.
+- **`AetherGame --render PATH.png`**: screenshot mode that runs the real fixed-step
+  simulation and renders one frame with a real camera. Options: `--width`,
+  `--height`, `--supersample`, `--dust`, `--daylight`, `--ground-view`,
+  `--debug-draw`. Prints fog density, visibility, triangle and pixel counts, render
+  time and the electrical summary for the same world it drew.
+- **Supersample resolve** (`Framebuffer::downsample`, `SoftwareRenderer::resolve`):
+  render targets above output resolution are box-filtered down before saving, so a
+  "1280x720 at 2x supersample" frame really is a 1280x720 PNG. Previously the
+  supersampled buffer was written directly, producing a 2560x1440 file at 4x the
+  size. `RenderDevice::resolved_framebuffer()` exposes the display-size image so
+  callers never need to know whether supersampling is on.
+- Documentation: `Docs/RENDERING.md` with rendered reference frames in
+  `Docs/Images/`.
 - **Electrical network** (`AetherGameWorld`): graph-based power simulation with
   buses, generators (load-scaled fuel burn), solar panels (weather-driven output),
   batteries (charge/discharge with round-trip losses), switches and physical cable
@@ -36,6 +89,25 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ASSETS.md`, `CONTRIBUTING.md`, `ROADMAP.md`.
 
 ### Fixed
+- **Colour pipeline**: palettes, fog and sky colours were authored in sRGB but
+  consumed as linear, so every dark value rendered too bright (0.42 became 0.68
+  after output encoding). Lighting inputs are now decoded to linear exactly once
+  when the shade context is built, and the sky gradient blends in linear space
+  before encoding. This was the real cause of the milky dust storms; earlier
+  attempts lowered albedo and ambient and only masked the symptom.
+- **Dust storms had no short-range absorption**: fog alone cannot darken the near
+  field because density falls to zero with distance. Added
+  `FogSettings::extinction`, a uniform suspended-dust absorption term, applied per
+  fragment and plumbed from weather.
+- **Fog was sampled at a single distance instead of integrated along the ray**, so
+  height falloff produced the wrong result. Replaced with an analytic integral
+  measured from the camera.
+- **Terrain chunks were generated without scaling by `cell_size`**, leaving visible
+  gaps between chunks. Fixed and covered by a regression test.
+- **The outpost terminal was wired straight to the main bus**, so it borrowed a
+  junction's rating and would report itself powered even with every source
+  unplugged. It is now a real consumer node with its own feed, caught by a test
+  that asserts every powered placement references a device node.
 - `MeshBuilder::add_cylinder`, `add_sphere`, `add_torus` and `add_capsule` ended
   with `(void)material;` and never recorded per-triangle materials, so every
   curved primitive silently joined the preceding submesh (a battery housing could

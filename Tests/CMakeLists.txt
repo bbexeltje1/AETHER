@@ -67,8 +67,16 @@ aether_add_test_suite(AetherTests_Game
     Game/ElectricalTests.cpp
     Game/WorldSimulationTests.cpp
     Game/TerrainTests.cpp
+    Game/OutpostTests.cpp
 )
 target_link_libraries(AetherTests_Game PRIVATE AetherGameWorld)
+
+# ---------------------------------------------------------------------------
+# Renderer: software rasterizer, PNG codec, scene composition, fog and lighting
+# ---------------------------------------------------------------------------
+aether_add_test_suite(AetherTests_Renderer
+    Renderer/RendererTests.cpp
+)
 
 # Give the physics tests headroom: they run real simulations.
 set_tests_properties(AetherTests_Physics PROPERTIES TIMEOUT 300)

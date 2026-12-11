@@ -22,7 +22,11 @@ The game executable has its own smoke check, suitable for machines without a GPU
 ```bash
 ./build/ci/bin/AetherGame --selftest      # exits non-zero on failure
 ./build/ci/bin/AetherGame --simulate 600  # headless run + report
+./build/ci/bin/AetherGame --render /tmp/frame.png --dust 0.9   # renders a real frame
 ```
+
+The renderer needs no display and no GPU, so screenshots are produced on CI
+runners as well as locally. See `RENDERING.md`.
 
 ## Suites
 
@@ -31,9 +35,10 @@ The game executable has its own smoke check, suitable for machines without a GPU
 | `AetherTests_Core` | 36 | logging (levels, sinks, ring buffer, filtering), clocks and fixed-step accumulator, JSON config accessors and error paths, math (transform, AABB, ray, frustum, camera) |
 | `AetherTests_Assets` | 66 | `MeshBuilder` invariants, ~40 procedural generators, triangle budgets, collision descriptions, mesh validation, determinism |
 | `AetherTests_Physics` | 38 | gravity with configurable g, resting contact heights, sleep, layers, sensors, raycasts, overlaps, contacts, kinematic doors/elevators, interpolation, perf stats |
-| `AetherTests_Game` | 85 | electrical network rules, weather and time of day, terrain generation/deformation/materials/persistence |
+| `AetherTests_Game` | 105 | electrical network rules, weather and time of day, terrain generation/deformation/materials/persistence, outpost layout and validation, outpost wiring, prop mesh generation, mesh sharing, power-state tinting, a real frame render |
+| `AetherTests_Renderer` | 41 | framebuffer and depth buffer, PNG round trip and corrupt input, device lifecycle, frustum and back-face culling, depth order, lighting response, fog and extinction, sky gradient, sRGB conversions, debug lines/AABBs, scene rendering, determinism, perf timing, supersample resolve and output size |
 
-Totals: **225 cases, 66 727 assertions**, ~0.3 s on 2 cores.
+Totals: **286 cases, 68 792 assertions**, ~0.35 s on 2 cores.
 
 ## What "a real test" means here
 
@@ -51,9 +56,12 @@ There are no `REQUIRE(true)` placeholders and no tests that only exercise a stub
 
 ## Conventions
 
-* Tags: `[core]`, `[assets]`, `[physics]`, `[game]`, plus `[save]`, `[config]`,
-  `[terrain]`, `[electrical]`, `[weather]`. Every case has at least one domain tag
-  so focused runs are possible.
+* Tags: `[core]`, `[assets]`, `[physics]`, `[game]`, `[render]`, plus `[save]`,
+  `[config]`, `[terrain]`, `[electrical]`, `[weather]`, `[outpost]`. Every case has
+  at least one domain tag so focused runs are possible.
+* Renderer tests assert behaviour (counts, ordering, relative brightness), never
+  exact pixel values, so a legitimate shading tweak does not break the suite. See
+  `RENDERING.md` for the pitfalls that cost the most time here.
 * Floating point uses `Catch::Approx` with an explicit `margin`; exact `==` is
   reserved for values that must be bit-identical (counts, ids, clamps).
 * Tests must be deterministic and must not depend on wall-clock time, file
@@ -82,6 +90,12 @@ Recorded because they show what the tests are for:
 | `stats().total_supply_watts` counted unwired sources | power self-test | only live buses with demand count |
 | `add_cylinder`/`add_sphere`/`add_torus`/`add_capsule` never recorded a material; their triangles joined the preceding submesh | curved-primitive material tests | every primitive resolves and records its material |
 | A test file failed the warnings-as-errors build (`unused-function`, `-Wreorder`) | `ci` preset build | dead helper removed, member init order corrected |
+| The whole scene rendered far brighter than authored; dark ochre 0.42 came out at 0.68 | colour-pipeline check after rendering the outpost | sRGB decoded once at the shade boundary |
+| Dust storms looked milky however dark the fog got | storm frame comparison | uniform `extinction` term added; fog alone cannot darken the near field |
+| Fog used a single density sample and had the wrong distance behaviour | analytic-integral rewrite, camera-relative | integrate along the ray |
+| Terrain chunks showed gaps after a cell-size change | chunk-gap regression test | vertices scaled by `cell_size` |
+| The outpost terminal reported itself powered with every source unplugged | "every powered placement is a device node" test | terminal became a real consumer with its own feed |
+| Four renderer tests failed at first | reading the failure instead of the assumption | test bugs: wrong helper mesh, uncovered pixel, wrong light direction, ambiguous depth order |
 
 ## Performance guardrails in tests
 

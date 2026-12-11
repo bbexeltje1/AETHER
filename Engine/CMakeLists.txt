@@ -14,12 +14,17 @@ set(AETHER_ENGINE_SOURCES
     Assets/Source/ProceduralGeometry/Environment.cpp
 
     Physics/Source/PhysicsWorld.cpp
+
+    Renderer/Source/PngCodec.cpp
+    Renderer/Source/SoftwareRenderer.cpp
+    Renderer/Source/SceneRenderer.cpp
 )
 
 set(AETHER_ENGINE_PUBLIC_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Include
     ${CMAKE_CURRENT_SOURCE_DIR}/Assets/Include
     ${CMAKE_CURRENT_SOURCE_DIR}/Physics/Include
+    ${CMAKE_CURRENT_SOURCE_DIR}/Renderer/Include
 )
 
 add_library(AetherEngine STATIC ${AETHER_ENGINE_SOURCES})

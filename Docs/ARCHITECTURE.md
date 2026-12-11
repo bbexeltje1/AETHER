@@ -14,7 +14,7 @@
 ## Targets
 
 ```
-AetherEngine        static lib  Core + Assets + Physics (+ Renderer, later)
+AetherEngine        static lib  Core + Assets + Physics + Renderer
 AetherGameWorld     static lib  gameplay simulation: electrical, weather, terrain
 AetherGame          exe         entry point, world bootstrap, main loop
 AetherEditor        exe         (not started) authoring
@@ -39,7 +39,7 @@ RTTI is disabled (`-fno-rtti`) in the engine; no `dynamic_cast`, no type-erased
 | `Core` | Platform, assertion, logging, time, math, configuration | `Logger`, `Clock`, `FixedTimestep`, `Config`, `Transform`, `Aabb`, `Ray`, `Frustum`, `Camera` |
 | `Assets` | Mesh construction, materials, validation, procedural generation | `MeshBuilder`, `MeshData`, `Vertex`, `SubMesh`, `CollisionShapeDescription` |
 | `Physics` | Rigid bodies, collision, queries, kinematic actors | `PhysicsWorld`, `BodyId`, `BodyDefinition`, `CollisionLayer` |
-| `Renderer` | *(phase 1)* SDL3 window, bgfx, mesh upload, debug draw | — |
+| `Renderer` | Software rasterisation, PNG output, scene layer, fog/atmosphere, debug draw | `SoftwareRenderer`, `SceneRenderer`, `Framebuffer`, `FogSettings`, `PngCodec`, `CameraParams` |
 
 ### Core: time model
 
@@ -75,6 +75,31 @@ cylinder/convex/compound) for physics. Nothing derives collision from render
 triangles except terrain, where the heightfield *is* the collision surface.
 
 ## Game module
+
+### Outpost layout
+
+`build_outpost(OutpostLayoutSettings)` produces the whole base procedurally and
+deterministically: hab row, service module, generators, battery bank, solar array,
+catwalk, terminal, blast door, landing pad, a rover with four wheels, and scattered
+rocks, crates and debris. Each `OutpostPlacement` carries a stable id, a
+`Transform`, a collision proxy and an optional electrical node.
+
+Two things are deliberately kept apart:
+
+* **Render mesh vs collision proxy.** A prop's collision description is authored with
+  the placement, not derived from geometry, so a rock can render as a lumpy mesh and
+  collide as a box.
+* **Layout vs wiring.** The layout only *references* electrical node ids; the network
+  is built independently and validated separately.
+
+`validate_outpost` rejects empty layouts, references to missing nodes, duplicate
+ids, non-finite transforms, missing or zero-size collision, and runaway placement
+distances. It is what makes bad generated data fail at boot instead of as a
+pixel-wide sliver somewhere off the map.
+
+`OutpostView` maps the layout into renderer data — one shared mesh per
+`(PropKind, variation)`, then a per-frame instance list. It lives in the game
+module because the engine should not know what a hab module is.
 
 ### Electrical network
 

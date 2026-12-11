@@ -12,6 +12,8 @@ remembers them.
 > Simulation depth over graphical complexity. One small environment with
 > meaningful interactions beats a huge empty galaxy.
 
+![The outpost rendered by the software renderer](Docs/Images/outpost_clear.png)
+
 ## Status
 
 Early foundation. What actually works today (verified by automated tests):
@@ -24,8 +26,11 @@ Early foundation. What actually works today (verified by automated tests):
 | Collision descriptions (separate from render meshes) | Working, tested |
 | Jolt physics integration (gravity, bodies, raycasts, sensors, contacts, sleep) | Working, tested |
 | Asset/material/mesh validation | Working, tested |
-| Renderer, window, input | **Not yet implemented** |
-| Terrain, electrical network, vehicles, player, saves | **Not yet implemented** |
+| Software renderer: rasteriser, depth, culling, lighting, fog, PNG output | Working, tested |
+| Terrain, electrical network, weather/time | Working, tested |
+| Outpost layout generation and validation | Working, tested |
+| Window, input, GPU backend, ImGui overlay | **Not yet implemented** |
+| Vehicles, player, saves | **Not yet implemented** |
 
 See [ROADMAP.md](ROADMAP.md) for the detailed, honest status of every phase.
 
@@ -49,9 +54,19 @@ cmake --build build/vs2022 --config Release
 ctest --test-dir build/vs2022 -C Release --output-on-failure
 ```
 
-The game executable target (`AetherGame`) currently boots the engine, loads
-configuration and runs a headless simulation smoke test. Rendering arrives in
-Phase 1 (see `Docs/ARCHITECTURE.md` for the renderer plan).
+The game executable target (`AetherGame`) boots the engine, loads configuration,
+runs a headless fixed-step simulation, and can render a real frame without a GPU
+or a display:
+
+```bash
+./build/reldbg/bin/AetherGame --selftest                    # CI smoke test
+./build/reldbg/bin/AetherGame --simulate 600                # headless run + report
+./build/reldbg/bin/AetherGame --render outpost.png --simulate 60 --dust 0.9
+```
+
+The renderer is a from-scratch software rasteriser with its own PNG codec, so
+screenshots work on any machine and in CI. See [Docs/RENDERING.md](Docs/RENDERING.md).
+Window, input and a GPU backend are Phase 1 remainder (see `ROADMAP.md`).
 
 Detailed platform notes: [Docs/BUILD_WINDOWS.md](Docs/BUILD_WINDOWS.md).
 

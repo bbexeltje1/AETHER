@@ -8,13 +8,17 @@ estimate. Re-measure with the commands shown when you change a hot path.
 
 | Measurement | Value | How to reproduce |
 |---|---|---|
-| Full test suite (225 cases, 66 727 assertions) | **0.30 s** | `ctest --test-dir build/ci` |
+| Full test suite (286 cases, 68 792 assertions) | **0.35 s** | `ctest --test-dir build/ci` |
 | `AetherTests_Assets` alone | 0.01 s | `AetherTests_Assets` |
 | `AetherTests_Physics` alone | 0.14 s | `AetherTests_Physics` |
-| `AetherTests_Game` alone | 0.01 s | `AetherTests_Game` |
+| `AetherTests_Game` alone | 0.02 s | `AetherTests_Game` |
+| `AetherTests_Renderer` alone | 0.04 s | `AetherTests_Renderer` |
 | Headless simulation, 3600 s of world time (216 000 steps) | **384 ms** (1.8 µs/step) | `AetherGame --simulate 3600` |
 | Terrain generation, 64 chunks / 128 × 128 m | ~9 ms (once at boot) | `AetherGame --simulate 0` |
 | Terrain mesh rebuild, one dirtied 16 × 16 chunk | 512 triangles | reported as `last_rebuild_triangles()` |
+| Render: full outpost, 1280×720, 2× supersample | **~365 ms** clear / ~410 ms storm | `AetherGame --render frame.png --simulate 60` |
+| Render: 41 924 triangles submitted, 21 956 culled, 11 613 rasterised | 3.28 M pixels shaded | same run's report |
+| Render: scene probe, 14 624 triangles after culling | ~330–370 ms | `/tmp/outpost.cpp` probe (see `RENDERING.md`) |
 | Clean engine + game + 4 test binaries build | ~150 s on 2 cores | see README |
 
 ## Where a simulation step goes

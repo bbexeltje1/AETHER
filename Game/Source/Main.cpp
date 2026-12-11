@@ -13,7 +13,10 @@
 
 #include <Aether/Game/Electrical/ElectricalNetwork.h>
 #include <Aether/Game/Environment/WorldSimulation.h>
+#include <Aether/Game/Outpost/OutpostBuilder.h>
+#include <Aether/Game/Outpost/OutpostView.h>
 #include <Aether/Game/Terrain/Terrain.h>
+#include <Aether/Renderer/SceneRenderer.h>
 
 #include <cmath>
 #include <cstring>
@@ -31,6 +34,21 @@ struct Options {
     bool self_test = false;
     bool verbose = false;
     std::string config_path = "Config/Aether.World.json";
+    /// Renders a PNG of the outpost instead of a text report. This is the
+    /// "screenshot" mode: it runs the real simulation and then renders one frame
+    /// with a real camera, so the image reflects actual world state.
+    std::string render_path;
+    u32 width = 1280;
+    u32 height = 720;
+    u32 supersample = 2;
+    /// 0 = clear, 1 = severe dust storm. Overrides weather for the screenshot.
+    f32 force_dust = -1.0f;
+    /// 0..1 daylight factor for the screenshot, -1 keeps simulation time.
+    f32 force_daylight = -1.0f;
+    /// Which camera to use for the screenshot.
+    enum class View { Establishing, Ground } view = View::Establishing;
+    /// Draws collision proxies and the pad grid as debug lines.
+    bool debug_draw = false;
 };
 
 Options parse_arguments(int argc, char** argv) {
@@ -41,6 +59,22 @@ Options parse_arguments(int argc, char** argv) {
             options.simulate_seconds = static_cast<f32>(std::atof(argv[++i]));
         } else if (std::strcmp(argument, "--selftest") == 0) {
             options.self_test = true;
+        } else if (std::strcmp(argument, "--render") == 0 && i + 1 < argc) {
+            options.render_path = argv[++i];
+        } else if (std::strcmp(argument, "--width") == 0 && i + 1 < argc) {
+            options.width = static_cast<u32>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argument, "--height") == 0 && i + 1 < argc) {
+            options.height = static_cast<u32>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argument, "--supersample") == 0 && i + 1 < argc) {
+            options.supersample = static_cast<u32>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argument, "--dust") == 0 && i + 1 < argc) {
+            options.force_dust = static_cast<f32>(std::atof(argv[++i]));
+        } else if (std::strcmp(argument, "--daylight") == 0 && i + 1 < argc) {
+            options.force_daylight = static_cast<f32>(std::atof(argv[++i]));
+        } else if (std::strcmp(argument, "--ground-view") == 0) {
+            options.view = Options::View::Ground;
+        } else if (std::strcmp(argument, "--debug-draw") == 0) {
+            options.debug_draw = true;
         } else if (std::strcmp(argument, "--verbose") == 0) {
             options.verbose = true;
         } else if (std::strcmp(argument, "--config") == 0 && i + 1 < argc) {
@@ -51,6 +85,12 @@ Options parse_arguments(int argc, char** argv) {
                 "  --config PATH      world configuration (default Config/Aether.World.json)\n"
                 "  --simulate SECONDS headless simulation duration (default 30)\n"
                 "  --selftest         run internal checks and exit (CI)\n"
+                "  --render PATH.png  render a frame of the outpost to a PNG\n"
+                "  --width N --height N --supersample N   frame size (default 1280x720x2)\n"
+                "  --dust 0..1        override dust density for the frame\n"
+                "  --daylight 0..1    override daylight factor for the frame\n"
+                "  --ground-view      use a standing eye-level camera\n"
+                "  --debug-draw       draw collision proxies and the pad grid\n"
                 "  --verbose          log every weather and power transition\n");
             std::exit(0);
         }
@@ -226,6 +266,167 @@ int run_self_test() {
     return failures == 0 ? 0 : 1;
 }
 
+/// Everything the world needs, assembled in one place so the text report and the
+/// rendered frame are guaranteed to describe the same world.
+struct WorldBundle {
+    Terrain terrain;
+    Outpost outpost;
+    WorldSimulation weather;
+
+    explicit WorldBundle(const WorldConfig& config)
+        : terrain([&config] {
+              TerrainSettings settings;
+              settings.seed = 20241211;
+              settings.chunk_count_x = 8;
+              settings.chunk_count_z = 8;
+              settings.chunk_resolution = 16;
+              settings.cell_size = 3.0f;
+              settings.height_scale = 9.0f;
+              (void)config;
+              return settings;
+          }()),
+          weather(config.weather) {}
+
+    void generate() {
+        terrain.generate_procedural();
+        OutpostLayoutSettings layout;
+        layout.pad_center = Vec3(terrain.settings().world_size_x() * 0.5f, 0.0f,
+                                 terrain.settings().world_size_z() * 0.5f);
+        layout.pad_height = terrain.flatten_area(layout.pad_center, 26.0f, 26.0f, 0.0f);
+        terrain.smooth_area(layout.pad_center, 52.0f, 0.7f);
+        terrain.flatten_area(layout.pad_center, 20.0f, 20.0f, layout.pad_height);
+        outpost = build_outpost(layout);
+    }
+};
+
+/// Runs the simulation for `seconds` and renders one frame, then writes a PNG.
+int render_frame(const Options& options, const WorldConfig& config) {
+    using namespace aether::render;
+    WorldBundle world(config);
+    world.generate();
+
+    const std::string validation = validate_outpost(world.outpost);
+    if (!validation.empty()) {
+        AETHER_ERROR("game") << "outpost layout is invalid: " << validation;
+        return 1;
+    }
+
+    // Advance the simulation so the frame shows a real moment in time, not t=0.
+    const f32 dt = config.fixed_timestep > 0.0f ? config.fixed_timestep : 1.0f / 60.0f;
+    const u64 steps = static_cast<u64>(std::max(0.0f, options.simulate_seconds) / dt);
+    for (u64 step = 0; step < steps; ++step) {
+        world.weather.update(dt);
+        world.outpost.power.set_solar_efficiency(world.weather.solar_efficiency());
+        world.outpost.power.update(dt);
+    }
+
+    RenderSettings settings;
+    settings.width = options.width;
+    settings.height = options.height;
+    settings.supersample = options.supersample;
+    settings.exposure = 1.15f;
+    SceneRenderer renderer;
+    std::string error;
+    if (!renderer.initialize(settings, &error)) {
+        AETHER_ERROR("game") << "renderer failed: " << error;
+        return 1;
+    }
+
+    // Terrain chunks, drawn with the same lighting as the outpost.
+    std::vector<TerrainDraw> terrain_draws;
+    for (usize i = 0; i < world.terrain.chunk_count(); ++i) {
+        const MeshData mesh = world.terrain.rebuild_chunk(i);
+        Transform transform;
+        transform.position =
+            Vec3(static_cast<f32>(world.terrain.chunk(i).chunk_x()) *
+                     world.terrain.settings().chunk_size(),
+                 0.0f,
+                 static_cast<f32>(world.terrain.chunk(i).chunk_z()) *
+                     world.terrain.settings().chunk_size());
+        terrain_draws.push_back(TerrainDraw{renderer.add_mesh(mesh), transform,
+                                            world.terrain.chunk(i).world_bounds(
+                                                world.terrain.settings().cell_size)});
+    }
+
+    OutpostView view;
+    view.build_meshes(world.outpost, renderer);
+    std::vector<SceneInstance> instances;
+    view.build_instances(world.outpost, instances);
+
+    const f32 dust = options.force_dust >= 0.0f
+                         ? std::clamp(options.force_dust, 0.0f, 1.0f)
+                         : world.weather.dust_density();
+    const f32 daylight = options.force_daylight >= 0.0f
+                             ? std::clamp(options.force_daylight, 0.0f, 1.0f)
+                             : world.weather.time().daylight_factor();
+
+    CameraParams camera = options.view == Options::View::Ground
+                              ? outpost_ground_shot(world.outpost)
+                              : outpost_establishing_shot(world.outpost);
+
+    if (options.debug_draw) {
+        // Collision proxies: proof that collision geometry is separate from the
+        // render meshes, and that every collidable placement has a proxy.
+        for (const OutpostPlacement& placement : world.outpost.placements) {
+            if (placement.collision.kind == CollisionShapeKind::None) continue;
+            const Vec3 extents = placement.collision.half_extents;
+            const Aabb box = Aabb(placement.transform.position - extents,
+                                  placement.transform.position + extents);
+            const bool powered = placement.electrical_node != kInvalidNode &&
+                                 world.outpost.power.is_powered(placement.electrical_node);
+            renderer.debug_box(box, powered ? Vec4(0.2f, 1.0f, 0.35f, 1.0f)
+                                            : Vec4(1.0f, 0.45f, 0.15f, 1.0f));
+        }
+        renderer.debug_grid(world.outpost.settings.pad_height + 0.03f, 40.0f, 4.0f,
+                            Vec4(0.25f, 0.5f, 0.9f, 1.0f));
+    }
+
+    AtmosphereSettings atmosphere;
+    atmosphere.exposure = settings.exposure;
+    atmosphere.clear_fog_density = 0.0016f;
+    atmosphere.height_falloff = 0.012f;
+    atmosphere.reference_height = world.outpost.settings.pad_height;
+
+    const FrameResult result = renderer.render_frame(camera, instances, terrain_draws,
+                                                     atmosphere, dust, daylight);
+    if (!renderer.save_frame_png(options.render_path, &error)) {
+        AETHER_ERROR("game") << "could not write '" << options.render_path << "': " << error;
+        return 1;
+    }
+
+    const ElectricalStats electrical = world.outpost.power.stats();
+    std::printf("\n=== AETHER: OUTPOST -- rendered frame ===\n");
+    std::printf("output             : %s (%ux%u, supersample %u)\n",
+                options.render_path.c_str(), options.width, options.height,
+                options.supersample);
+    std::printf("camera             : establishing shot at (%.1f, %.1f, %.1f)\n",
+                camera.position.x, camera.position.y, camera.position.z);
+    std::printf("world time         : %s, weather %s\n",
+                world.weather.time().clock_string().c_str(), to_string(world.weather.weather()));
+    std::printf("dust / daylight    : %.2f / %.2f\n", dust, daylight);
+    std::printf("fog density        : %.5f 1/m (visibility %.0f m)\n",
+                result.fog_density_applied, result.visibility_meters);
+    std::printf("placements         : %zu drawn, %u culled, %zu shared meshes\n",
+                world.outpost.placements.size(), result.instances_culled, view.mesh_count());
+    std::printf("terrain            : %zu chunks, %zu triangles rebuilt\n",
+                terrain_draws.size(), world.terrain.last_rebuild_triangles());
+    std::printf("triangles          : %llu submitted, %llu culled, %llu rasterized\n",
+                static_cast<unsigned long long>(result.stats.triangles_submitted),
+                static_cast<unsigned long long>(result.stats.triangles_after_culling),
+                static_cast<unsigned long long>(result.stats.triangles_rasterized));
+    std::printf("pixels shaded      : %llu\n",
+                static_cast<unsigned long long>(result.stats.pixels_shaded));
+    std::printf("render time        : %.1f ms (cull %.1f ms, raster %.1f ms)\n",
+                result.stats.total_time_ms, result.stats.cull_time_ms,
+                result.stats.raster_time_ms);
+    std::printf("electrical         : %u/%.0f W on %u powered bus(es), battery %.0f J\n",
+                static_cast<unsigned>(electrical.total_demand_watts),
+                electrical.total_supply_watts, electrical.powered_bus_count,
+                electrical.total_stored_joules);
+    std::printf("=========================================\n");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -244,6 +445,9 @@ int main(int argc, char** argv) {
     std::string error;
     const std::string config_path = locate_config(options.config_path);
     const WorldConfig config = WorldConfig::load(config_path, &error);
+    if (!options.render_path.empty()) {
+        return render_frame(options, config);
+    }
     if (!error.empty()) {
         AETHER_WARN("game") << "configuration fallback: " << error;
     } else {

@@ -142,3 +142,61 @@ world. A test asserts that a failed load leaves live state untouched.
 
 **Cost.** Save files are larger than binary. Acceptable at this scale; the asset
 pipeline (not saves) is where binary formats matter.
+
+---
+
+## ADR-0011 — Software rasteriser before the GPU path
+
+**Decision.** Phase 1 begins with a from-scratch software renderer
+(`SoftwareRenderer`, `SceneRenderer`, `PngCodec`) rather than SDL3 + bgfx. The GPU
+backend comes later, reusing the same `MeshData`, instance list and atmosphere
+parameters.
+
+**Why.** The SDL3/bgfx path has a large failure surface — window creation, GPU
+buffer management, shader compilation, platform differences — and produces nothing
+visible until all of it works at once. The software renderer produced real, correct
+frames on the second day, and every one of those frames exposed real bugs: the
+missing `cell_size` scaling on terrain chunks, the sRGB/linear confusion that made
+every colour wrong, single-sample fog, and the lack of a near-field absorption term
+for dust. None of those would have been visible in a headless simulation, and all of
+them would have been blamed on "the GPU path" if discovered after the backend went
+in.
+
+It also means screenshots are reproducible on any machine with a compiler: no
+display server, no GPU, no driver, no golden-image tolerance fiddling. The PNG
+writer is our own, so a frame is just bytes.
+
+**Cost.** Throughput. 1280×720 with 2× supersampling takes ~365 ms on two cores,
+which is fine for screenshots and tests and not a substitute for a GPU at 60 Hz.
+The rasteriser is also single-threaded.
+
+**Rejected alternatives.** bgfx-first (much larger surface before any output);
+ray-tracing style probes (look better per effort but are not a renderer, they do not
+prove the mesh pipeline); no renderer until after gameplay (leaves geometry,
+lighting and colour management unverified for the whole phase).
+
+---
+
+## ADR-0012 — Colour authoring is sRGB, conversion happens once at the shading boundary
+
+**Decision.** Every authored colour — palettes, fog, sky gradients, light colours —
+is sRGB. The renderer decodes to linear exactly once when the per-frame shade
+context is built, does all maths in linear light, and encodes once on output. The
+sky gradient is blended in linear space and encoded afterwards.
+
+**Why.** The first light implementation consumed authored sRGB values as if they were
+linear and encoded the result, which is a double-brightening: a "dark ochre" of 0.42
+came out at 0.68. The symptom read as "washed out palette" and "milky dust storms",
+so the natural fixes — lower albedo, lower ambient, darker fog colour — all masked
+it. Each made the intended colours worse while the image stayed wrong.
+
+The fix is invisible when it works and is therefore easy to keep breaking. The rule
+that keeps it correct is structural: author data is converted at the boundary where
+it enters shading and nowhere else. `RendererTests.cpp` pins the maths
+(`srgb_to_linear(0.5) == 0.2140` and round-trip stability), and the visual check is a
+rendered frame compared by eye to the authored palette.
+
+**Cost.** A `pow` per channel per light per frame, not per pixel — negligible. The
+real cost is discipline: any new colour source must be decoded at the boundary, and
+a value that "looks a bit too bright" should be investigated as a conversion bug
+before it is compensated for by hand.

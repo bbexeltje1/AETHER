@@ -450,6 +450,37 @@ TEST_CASE("Chunk meshes are valid and match the requested resolution",
     REQUIRE(mesh.bounds.is_valid());
 }
 
+TEST_CASE("Chunk meshes are scaled by cell size so chunks tile without gaps",
+          "[game][terrain]") {
+    // Regression: positions used raw grid indices, so a chunk with 2 m cells was
+    // half the size of its own footprint and the terrain rendered with gaps.
+    TerrainSettings settings = small_settings();
+    settings.cell_size = 2.0f;
+    settings.chunk_resolution = 8;
+    settings.chunk_count_x = 2;
+    settings.chunk_count_z = 2;
+    Terrain terrain(settings);
+    terrain.generate_procedural();
+    const MeshData mesh = terrain.rebuild_chunk(0);
+    f32 max_x = 0.0f;
+    f32 max_z = 0.0f;
+    for (const Vertex& vertex : mesh.vertices) {
+        max_x = std::max(max_x, vertex.position.x);
+        max_z = std::max(max_z, vertex.position.z);
+    }
+    // 8 cells of 2 m = 16 m, matching chunk_size() and the chunk transform.
+    REQUIRE(settings.chunk_size() == Approx(16.0f));
+    REQUIRE(max_x == Approx(16.0f).margin(1e-4f));
+    REQUIRE(max_z == Approx(16.0f).margin(1e-4f));
+    // Adjacent chunks must not overlap: chunk 1 starts exactly where chunk 0 ends.
+    const MeshData second = terrain.rebuild_chunk(1);
+    f32 min_x_second = second.vertices[0].position.x;
+    for (const Vertex& vertex : second.vertices) {
+        min_x_second = std::min(min_x_second, vertex.position.x);
+    }
+    REQUIRE(min_x_second == Approx(0.0f).margin(1e-4f));
+}
+
 TEST_CASE("Terrain mesh winding is counter-clockwise seen from above",
           "[game][terrain]") {
     TerrainSettings settings = small_settings();

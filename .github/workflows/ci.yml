@@ -42,6 +42,20 @@ jobs:
       - name: Game self-test (headless)
         run: ./build/ci/bin/AetherGame --selftest
 
+      # The software renderer needs no GPU or display, so CI renders a real frame
+      # and uploads it. This is the only check that exercises geometry, lighting,
+      # fog and PNG output end to end.
+      - name: Render a frame
+        run: |
+          ./build/ci/bin/AetherGame --render outpost.png --simulate 60 --dust 0.4
+          test -s outpost.png
+
+      - name: Upload rendered frame
+        uses: actions/upload-artifact@v4
+        with:
+          name: outpost-frame-linux
+          path: outpost.png
+
   windows:
     name: Windows x64 (MSVC Release)
     runs-on: windows-latest
@@ -65,3 +79,6 @@ jobs:
 
       - name: Game self-test (headless)
         run: .\build\ci\bin\Release\AetherGame.exe --selftest
+
+      - name: Render a frame
+        run: .\build\ci\bin\Release\AetherGame.exe --render outpost.png --simulate 60 --dust 0.4

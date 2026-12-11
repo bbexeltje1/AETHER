@@ -93,28 +93,28 @@ TerrainMaterialProperties material_properties(TerrainMaterial material) {
             properties.compaction_resistance = 0.75f;
             properties.rolling_resistance = 0.16f;
             properties.dust_lift_factor = 0.55f;
-            properties.color = Vec4(0.52f, 0.44f, 0.34f, 1.0f);
+            properties.color = Vec4(0.34f, 0.28f, 0.21f, 1.0f);
             break;
         case TerrainMaterial::Rock:
             properties.friction = 0.86f;
             properties.compaction_resistance = 0.05f;
             properties.rolling_resistance = 0.09f;
             properties.dust_lift_factor = 0.08f;
-            properties.color = Vec4(0.40f, 0.37f, 0.35f, 1.0f);
+            properties.color = Vec4(0.26f, 0.24f, 0.23f, 1.0f);
             break;
         case TerrainMaterial::Sand:
             properties.friction = 0.45f;
             properties.compaction_resistance = 0.95f;
             properties.rolling_resistance = 0.24f;
             properties.dust_lift_factor = 1.0f;
-            properties.color = Vec4(0.70f, 0.58f, 0.40f, 1.0f);
+            properties.color = Vec4(0.46f, 0.38f, 0.26f, 1.0f);
             break;
         case TerrainMaterial::Compacted:
             properties.friction = 0.78f;
             properties.compaction_resistance = 0.1f;
             properties.rolling_resistance = 0.08f;
             properties.dust_lift_factor = 0.2f;
-            properties.color = Vec4(0.46f, 0.40f, 0.32f, 1.0f);
+            properties.color = Vec4(0.30f, 0.26f, 0.21f, 1.0f);
             break;
     }
     return properties;
@@ -182,7 +182,6 @@ void TerrainChunk::set_material_at(u32 local_x, u32 local_z, TerrainMaterial mat
 
 MeshData TerrainChunk::build_mesh(const TerrainSettings& settings) const {
     const u32 size = resolution_ + 1;
-    (void)settings;
     MeshData mesh;
     mesh.vertices.resize(vertex_count());
     for (u32 z = 0; z < size; ++z) {
@@ -198,9 +197,16 @@ MeshData TerrainChunk::build_mesh(const TerrainSettings& settings) const {
             Vertex& vertex = mesh.vertices[index];
             // World position is applied by the renderer via the chunk transform;
             // the mesh itself is chunk-local, which keeps rebuilding cheap and
-            // float precision good far from the origin.
-            vertex.position = Vec3(static_cast<f32>(x), height, static_cast<f32>(z));
-            vertex.normal = glm::normalize(Vec3(left - right, 2.0f, down - up));
+            // float precision good far from the origin. Positions must be scaled
+            // by cell_size: using raw grid indices made a 2 m-cell chunk 16 m
+            // wide while its transform placed it 32 m away, leaving visible gaps.
+            vertex.position =
+                Vec3(static_cast<f32>(x) * settings.cell_size, height,
+                     static_cast<f32>(z) * settings.cell_size);
+            // The normal must use the same units as the positions.
+            const f32 spacing = 2.0f * settings.cell_size;
+            vertex.normal = glm::normalize(
+                Vec3(left - right, spacing, down - up));
             vertex.uv = Vec2(static_cast<f32>(x) / static_cast<f32>(resolution_),
                              static_cast<f32>(z) / static_cast<f32>(resolution_));
 

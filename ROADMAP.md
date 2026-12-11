@@ -22,22 +22,31 @@ Legend: **Done** = implemented + tested · **Partial** = real code, incomplete �
 | Docs: README, ROADMAP, ARCHITECTURE, ADRs, TESTING | Done | this repo |
 | Docs: CHANGELOG, CONTRIBUTING, ASSETS, PERFORMANCE | Done | |
 
-## Phase 1 — Renderer and window — **Not started**
+## Phase 1 — Renderer and window — **Partial**
 
-This is the next large piece of work and it is deliberately *not* faked: the game
-currently runs headless and says so.
+The renderer is real: a from-scratch software rasteriser with its own
+framebuffer, depth buffer, PNG output, culling, fog and debug lines. The window
+and a GPU backend are not built yet, so the game renders offline.
 
-| Item | State |
-|---|---|
-| SDL3 window + input, vendored | Not started |
-| bgfx renderer, shader pipeline, camera | Not started |
-| Mesh upload from `MeshData`, instancing | Not started |
-| Terrain chunk rendering, fog/dust integration | Not started |
-| Dear ImGui developer overlay (power, weather, perf) | Not started |
-| Debug draw (collision shapes, raycasts) | Not started |
+| Item | State | Notes |
+|---|---|---|
+| Framebuffer + depth buffer + resize | Done | `Framebuffer`, `DepthBuffer` |
+| Perspective camera, view/projection | Done | `CameraParams`, `camera_view_projection` |
+| Mesh upload from `MeshData`, instancing | Done | `SceneRenderer::add_mesh`; one mesh shared by many instances |
+| Triangle rasteriser (edge functions, barycentrics, perspective-correct depth) | Done | `SoftwareRenderer` |
+| Back-face culling, near/far clipping, frustum culling | Done | per-instance and per-triangle |
+| Directional + sky/ambient lighting, tone mapping | Done | `srgb_to_linear` at the shading boundary |
+| Terrain chunk rendering, wind-blown dust fog | Done | analytic height-integrated fog + uniform extinction |
+| PNG frame output | Done | `PngCodec`, `save_frame_png` |
+| Deterministic, seeded geometry per prop | Done | `generate_prop_mesh` |
+| Debug draw (collision proxies, grid, AABBs) | Done | `debug_box`, `debug_grid` |
+| Game-to-renderer scene glue | Done | `OutpostView` |
+| SDL3 window + input, vendored | Not started | |
+| bgfx GPU backend, shader pipeline | Not started | |
+| Dear ImGui developer overlay (power, weather, perf) | Not started | |
 
-Planned order: SDL3 window and input → bgfx init and triangle → mesh upload →
-terrain render → ImGui overlay → debug draw.
+Vertex-normal lighting is flat per triangle — sufficient for the blocky asset
+style, and the next step for a GPU backend is to upload the same `MeshData`.
 
 ## Phase 2 — Asset pipeline — **Partial**
 
