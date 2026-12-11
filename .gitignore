@@ -1,0 +1,53 @@
+# Build output
+/build/
+/out/
+/cmake-build-*/
+build*/
+out/
+CMakeUserPresets.json
+compile_commands.json
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Generated binaries / caches
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.pdb
+*.ilk
+*.dll
+*.so
+*.dylib
+*.dSYM/
+
+# Runtime / saved data produced by the game
+/saves/
+*.aethersave
+*.tmp
+
+# Generated asset build artifacts (keep sources in git)
+Assets/Generated/
+Assets/Packaged/
+*.gltfpack.glb
+
+# Traces / profiling
+*.tracy
+*.trace
+*.json.gz
+
+# Python tooling
+__pycache__/
+*.pyc
+.venv/

@@ -1,0 +1,57 @@
+# AETHER test suite.
+#
+# One executable per domain, registered with CTest. Every test asserts real
+# implemented behaviour (see Docs/TESTING.md); there are no placeholder cases.
+#
+# Run everything:   ctest --test-dir build/ci --output-on-failure
+# Run one suite:    ./build/ci/bin/tests/AetherTests_Physics "[physics]"
+
+include(CTest)
+
+# Keep every test binary in one flat directory so ctest works identically with
+# single-config (Ninja) and multi-config (Visual Studio) generators.
+set(AETHER_TEST_OUTPUT_DIR ${CMAKE_BINARY_DIR}/bin/tests)
+
+function(aether_add_test_suite name)
+    add_executable(${name} ${ARGN})
+    target_link_libraries(${name} PRIVATE AetherEngine Catch2::Catch2WithMain)
+    aether_apply_common_options(${name})
+    set_target_properties(${name} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${AETHER_TEST_OUTPUT_DIR}
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG ${AETHER_TEST_OUTPUT_DIR}
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${AETHER_TEST_OUTPUT_DIR}
+        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${AETHER_TEST_OUTPUT_DIR}
+    )
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+# ---------------------------------------------------------------------------
+# Core: logging, timing, config, math, transforms
+# ---------------------------------------------------------------------------
+aether_add_test_suite(AetherTests_Core
+    Unit/Core/LogTests.cpp
+    Unit/Core/TimeTests.cpp
+    Unit/Core/ConfigTests.cpp
+    Unit/Core/MathTests.cpp
+)
+
+# ---------------------------------------------------------------------------
+# Assets: MeshBuilder, procedural generators, collision descriptions, validation
+# ---------------------------------------------------------------------------
+aether_add_test_suite(AetherTests_Assets
+    Assets/MeshBuilderTests.cpp
+    Assets/ProceduralGeometryTests.cpp
+    Assets/CollisionShapeTests.cpp
+    Assets/ValidationTests.cpp
+)
+
+# ---------------------------------------------------------------------------
+# Physics: Jolt integration -- gravity, collisions, queries, sleep, interaction
+# ---------------------------------------------------------------------------
+aether_add_test_suite(AetherTests_Physics
+    Physics/PhysicsWorldTests.cpp
+    Physics/PhysicsInteractionTests.cpp
+)
+
+# Give the physics tests headroom: they run real simulations.
+set_tests_properties(AetherTests_Physics PROPERTIES TIMEOUT 300)
