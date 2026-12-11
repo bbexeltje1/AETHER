@@ -64,12 +64,29 @@ jobs:
         with:
           fetch-depth: 1
 
+      # The configure log is only readable from the Actions UI, so on failure the
+      # CMake error is re-emitted as an annotation. That makes a broken configure
+      # visible through the API and in the PR checks summary.
       - name: Configure
+        shell: bash
         run: |
-          cmake -S . -B build/ci -G "Visual Studio 17 2022" -A x64 `
-                -DAETHER_BUILD_TESTS=ON `
-                -DAETHER_BUILD_EDITOR=OFF `
-                -DAETHER_BUILD_TOOLS=OFF
+          set -o pipefail
+          cmake -S . -B build/ci -G "Visual Studio 17 2022" -A x64 \
+                -DAETHER_BUILD_TESTS=ON \
+                -DAETHER_BUILD_EDITOR=OFF \
+                -DAETHER_BUILD_TOOLS=OFF 2>&1 | tee configure.log
+
+      - name: Report configure error
+        if: failure()
+        shell: bash
+        run: |
+          if grep -qi "CMake Error" configure.log; then
+            grep -A8 -i "CMake Error" configure.log | head -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          else
+            tail -25 configure.log | while IFS= read -r line; do echo "::error::$line"; done
+          fi
 
       - name: Build
         run: cmake --build build/ci --config Release --parallel
