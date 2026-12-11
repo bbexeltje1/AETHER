@@ -182,12 +182,12 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          # Truncate first: appending to a log and then clearing it would throw
+          # away everything the diagnostics wrote.
+          : > ctest.log
           echo "--- test binaries found ---" | tee -a ctest.log
           find build/rt -name "AetherTests_*.exe" | tee -a ctest.log
-          echo "--- ctest ---" | tee -a ctest.log
-          ctest --test-dir build/rt -C Release -N | tee -a ctest.log
           status=0
-          : > ctest.log
           for suite in Core Assets Physics Game Renderer; do
             echo "===== AetherTests_$suite =====" | tee -a ctest.log
             exe="build/rt/bin/tests/Release/AetherTests_$suite.exe"
