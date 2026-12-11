@@ -95,6 +95,18 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ASSETS.md`, `CONTRIBUTING.md`, `ROADMAP.md`.
 
 ### Fixed
+- **MSVC runtime library mismatch (`LNK2038`/`LNK2005`/`LNK1169` on Windows)**:
+  Jolt defaults `USE_STATIC_MSVC_RUNTIME_LIBRARY` to `ON` for MSVC, so it was
+  compiled with `/MT` while every AETHER target used `/MD`. The vendored
+  integration never overrode the option, and the linker refused to combine the
+  two. The runtime is now chosen once project-wide (`CMP0091` + a normal
+  `CMAKE_MSVC_RUNTIME_LIBRARY` variable in the top-level scope, so it survives
+  the `project()` calls inside vendored dependencies), Jolt's option is forced
+  `OFF` before `add_subdirectory`, and `aether_verify_msvc_runtime` fails
+  configure with the offending target names if any target disagrees. A dedicated
+  CI job verifies the whole chain on real MSVC. The `/EHs-c-` exception settings
+  and their `C4530`/`C4577` warnings are documented as a separate concern and
+  silenced in that one target.
 - **Colour pipeline**: palettes, fog and sky colours were authored in sRGB but
   consumed as linear, so every dark value rendered too bright (0.42 became 0.68
   after output encoding). Lighting inputs are now decoded to linear exactly once

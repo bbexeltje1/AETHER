@@ -77,6 +77,95 @@ cmake --build build/win --parallel
 ctest --test-dir build/win --output-on-failure
 ```
 
+## MSVC runtime library
+
+Every target in this project, including all vendored dependencies, is compiled
+against the **dynamic** MSVC runtime:
+
+| Configuration | Runtime | Flag |
+|---|---|---|
+| Debug | `MultiThreadedDebugDLL` | `/MDd` |
+| Release / RelWithDebInfo | `MultiThreadedDLL` | `/MD` |
+
+This is not a preference. All the vendored libraries are *static* libraries that
+get linked into the same executables, so they must agree on the C runtime. Mixing
+`/MT` and `/MD` does not merely warn — the linker refuses:
+
+```
+LNK2038: mismatch detected for 'RuntimeLibrary': value 'MT_StaticRelease'
+         doesn't match value 'MD_DynamicRelease'
+```
+
+followed by a screen of `LNK2005` duplicate symbols and a final `LNK1169`. If it
+ever did link, the process would contain two independent copies of the CRT, with
+two heaps and two sets of static state, which corrupts memory in ways that are
+extremely hard to diagnose.
+
+### How it is enforced
+
+Three layers, because this failure is invisible until link time:
+
+1. **Root `CMakeLists.txt`** sets `CMP0091` to `NEW` and
+   `CMAKE_MSVC_RUNTIME_LIBRARY` to `MultiThreaded$<$<CONFIG:Debug>:Debug>DLL`.
+   It is set as a normal variable in the top-level scope, so every subdirectory
+   inherits it and it survives the `project()` calls inside vendored
+   dependencies — a cache entry would be reset by those.
+
+2. **`ThirdParty/CMakeLists.txt`** sets
+   `USE_STATIC_MSVC_RUNTIME_LIBRARY=OFF` **before** `add_subdirectory(jolt/Build)`.
+   Jolt's own `CMakeLists.txt` defaults this to `ON` for MSVC, and when it is on
+   Jolt sets `CMAKE_MSVC_RUNTIME_LIBRARY` to the static runtime in its own scope.
+   That was the direct cause of the `LNK2038` errors: Jolt compiled `/MT` while
+   everything else compiled `/MD`.
+
+3. **`aether_verify_msvc_runtime`** runs at the end of configure, after every
+   target exists, and fails configuration with the offending target names if any
+   of them resolves to something other than the DLL runtime. A mismatch becomes a
+   readable configure error instead of a wall of linker output.
+
+To confirm on a configured tree:
+
+```powershell
+Select-String USE_STATIC_MSVC_RUNTIME_LIBRARY build\vs2022\CMakeCache.txt
+# USE_STATIC_MSVC_RUNTIME_LIBRARY:INTERNAL=OFF
+```
+
+On a correct build the configure output ends with:
+
+```
+-- AETHER: MSVC runtime library = MultiThreadedDLL (/MD, /MDd in Debug)
+-- AETHER: verified the MSVC runtime library is consistent
+```
+
+CI enforces the same thing in a dedicated `Windows MSVC runtime consistency` job
+that configures with the Visual Studio generator, asserts the cache value, links
+the game and all five test executables, and runs the whole suite.
+
+### If you still see LNK2038
+
+The message names the conflict, for example `'MT_StaticRelease'` against
+`'MD_DynamicRelease'`. Find which library is `/MT` by searching its project file
+for `/MT`, then check whether that dependency honours
+`USE_STATIC_MSVC_RUNTIME_LIBRARY` (Jolt) or whether it calls `project()` without
+inheriting `CMAKE_MSVC_RUNTIME_LIBRARY`. Do not "fix" it by adding `/NODEFAULTLIB`
+or `/FORCE` — that defers the corruption instead of removing it.
+
+### Exceptions and `/EHs-c-`
+
+`AetherEngine` compiles with `/GR-` (no RTTI) and `/EHs-c-` (no C++ exception
+unwinding) to match how Jolt is built, since engine headers include Jolt types by
+value. This is independent of the runtime library and is not related to
+`LNK2038`.
+
+Because exceptions are off in those translation units, MSVC reports **C4530**
+("C++ exception handler used, but unwind semantics are not enabled") when
+standard headers instantiate a throw path, and **C4577** ("`noexcept` used with no
+exception handling mode specified"). Both are silenced with `/wd4530 /wd4577` in
+that target only, with the reasoning recorded next to the flag. The consequence to
+keep in mind: nothing that must throw — `std::function`, `nlohmann::json`,
+Catch2 — may be instantiated from an `AetherEngine` translation unit; throwing
+work is caught at a boundary in a normally-compiled unit.
+
 ## Toolset detection
 
 `run.bat` does not guess from directory names. It asks **vswhere**, the tool the
@@ -189,3 +278,5 @@ Recommended for CI and for anyone touching the engine: `-DAETHER_WARNINGS_AS_ERR
 | `unable to find executable` from ctest | Stale configure | Re-run the configure step; test binaries are forced into `bin/tests/` |
 | `cannot open configuration file` | Running outside the build | `Aether.World.json` is copied next to the exe; run from `build/<preset>/bin` |
 | Link error on `Jolt` symbols | Physics lib not rebuilt after a header change | `cmake --build ... --target clean` then rebuild |
+| `LNK2038: mismatch detected for 'RuntimeLibrary'` with `MT_StaticRelease` | A dependency compiled with the static runtime (`/MT`) while the rest use `/MD` | Check `USE_STATIC_MSVC_RUNTIME_LIBRARY:INTERNAL=OFF` in `CMakeCache.txt`; wipe `build/` if the cache predates the fix. See *MSVC runtime library* above |
+| `LNK2005` duplicate CRT symbols, then `LNK1169` | Usually the same cause as `LNK2038` | Do not add `/FORCE` or `/NODEFAULTLIB`; fix the runtime selection |

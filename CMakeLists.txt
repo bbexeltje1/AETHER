@@ -27,6 +27,27 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 # ---------------------------------------------------------------------------
+# MSVC runtime library.
+#
+# The dynamic runtime (/MD, /MDd in Debug) is used project-wide: the MSVC
+# default, what CMake assumes, and the only choice that cannot put two CRTs in
+# one process. Every dependency must agree, because they are all linked into the
+# same executables -- a /MT static library produces LNK2038 against /MD objects.
+#
+# set() here rather than a cache entry on purpose: it is a normal variable in the
+# top-level scope, so it is inherited by every subdirectory and survives the
+# project() calls in vendored dependencies, which would reset a cache entry.
+#
+# ThirdParty/CMakeLists.txt turns Jolt's USE_STATIC_MSVC_RUNTIME_LIBRARY off for
+# the same reason; this is the project-wide default it falls back onto.
+# ---------------------------------------------------------------------------
+if (MSVC)
+    cmake_policy(SET CMP0091 NEW)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    message(STATUS "AETHER: MSVC runtime library = MultiThreadedDLL (/MD, /MDd in Debug)")
+endif()
+
+# ---------------------------------------------------------------------------
 # Platform detection. Windows x64 is the shipping target; Linux is the CI and
 # development environment. The headless build has no GPU/window dependency.
 # ---------------------------------------------------------------------------
@@ -35,6 +56,58 @@ message(STATUS "AETHER: configuring for ${CMAKE_SYSTEM_NAME} (${CMAKE_SYSTEM_PRO
 # ---------------------------------------------------------------------------
 # Common compile options applied to all AETHER targets
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# aether_verify_msvc_runtime [target...]
+#
+# Fails configure if any target resolves MSVC_RUNTIME_LIBRARY to something other
+# than the project-wide DLL runtime. This is the check that turns a link-time
+# LNK2038 (or, worse, a silent mixed-CRT executable) into an immediate, readable
+# configure error naming the offending target.
+#
+# It is a no-op everywhere except MSVC.
+# ---------------------------------------------------------------------------
+function(aether_verify_msvc_runtime)
+    if (NOT MSVC)
+        return()
+    endif()
+
+    # Compare against the generator-expression form, not against the expanded
+    # per-configuration name. A multi-config generator (Visual Studio) keeps the
+    # expression, and a single-config generator with an empty CMAKE_BUILD_TYPE
+    # does too, so this avoids having to know which configuration we are in.
+    # Both spellings of the same setting are accepted: the expression, and the
+    # expanded name CMake derives for a specific configuration.
+    set(_expected_expr "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    set(_expected_dll  "MultiThreadedDLL")
+    set(_expected_dbg  "MultiThreadedDebugDLL")
+
+    set(offenders "")
+    foreach (target IN LISTS ARGN)
+        if (NOT TARGET ${target})
+            continue()
+        endif()
+        get_target_property(actual ${target} MSVC_RUNTIME_LIBRARY)
+        if (NOT actual)
+            list(APPEND offenders "${target}: <unset>")
+        elseif (NOT actual STREQUAL _expected_expr
+                AND NOT actual STREQUAL _expected_dll
+                AND NOT actual STREQUAL _expected_dbg)
+            list(APPEND offenders "${target}: ${actual}")
+        endif()
+    endforeach()
+
+    if (offenders)
+        string(REPLACE ";" "\n    " detail "${offenders}")
+        message(FATAL_ERROR
+            "MSVC runtime library mismatch. Every target must use the dynamic "
+            "MSVC runtime (/MD, /MDd in Debug), but these do not:\n    ${detail}\n"
+            "A /MT static library linked into /MD executables fails with "
+            "LNK2038 'mismatch detected for RuntimeLibrary'. Check that each "
+            "dependency honours USE_STATIC_MSVC_RUNTIME_LIBRARY=OFF, or that "
+            "CMAKE_MSVC_RUNTIME_LIBRARY is visible in its scope.")
+    endif()
+endfunction()
+
 function(aether_apply_common_options target)
     target_compile_features(${target} PUBLIC cxx_std_20)
     if(MSVC)
@@ -68,6 +141,38 @@ add_subdirectory(Game)
 if(AETHER_BUILD_TESTS)
     enable_testing()
     add_subdirectory(Tests)
+endif()
+
+# ---------------------------------------------------------------------------
+# MSVC runtime check. Runs after every target exists and before anything is
+# compiled, so a mismatched dependency fails configure with a clear message
+# instead of failing at link time with LNK2038.
+# ---------------------------------------------------------------------------
+if (MSVC)
+    set(_aether_runtime_targets
+        AetherEngine
+        AetherGameWorld
+        AetherGame
+        Jolt
+        Catch2
+        Catch2WithMain
+        meshoptimizer
+        simdjson
+        aether_simdjson
+        aether_simdutf
+        fastgltf
+    )
+    if (AETHER_BUILD_TESTS)
+        list(APPEND _aether_runtime_targets
+            AetherTests_Core
+            AetherTests_Assets
+            AetherTests_Physics
+            AetherTests_Game
+            AetherTests_Renderer
+        )
+    endif()
+    aether_verify_msvc_runtime(${_aether_runtime_targets})
+    message(STATUS "AETHER: verified the MSVC runtime library is consistent")
 endif()
 
 # ---------------------------------------------------------------------------

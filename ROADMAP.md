@@ -18,11 +18,33 @@ Legend: **Done** = implemented + tested · **Partial** = real code, incomplete �
 | Clocks + fixed-step accumulator + interpolation alpha | Done | 60 Hz fixed step |
 | JSON configuration with typed accessors | Done | `Assets/Config/Aether.World.json` |
 | Math: transform, AABB, ray, frustum, camera | Done | `MathTests.cpp` |
-| CI (Windows x64 + Linux) | Partial | workflow file present, needs a push to run |
+| CI (Windows x64 + Linux) | Partial | Linux job green; Windows jobs pinned to `windows-2022` and run on every push |
+| MSVC runtime consistency (`/MD` everywhere) | Done | `CMP0091` + `CMAKE_MSVC_RUNTIME_LIBRARY`; Jolt's `USE_STATIC_MSVC_RUNTIME_LIBRARY` forced `OFF`; configure-time verification; dedicated CI job |
 | Docs: README, ROADMAP, ARCHITECTURE, ADRs, TESTING | Done | this repo |
 | Docs: CHANGELOG, CONTRIBUTING, ASSETS, PERFORMANCE | Done | |
 
 ## Phase 1 — Renderer and window — **Partial**
+
+> **Status note (MSVC).** The renderer itself is implemented and tested on Linux.
+> The first native Windows/MSVC build exposed a linker configuration fault that
+> had nothing to do with the renderer: Jolt compiled with the static MSVC runtime
+> (`/MT`) while every AETHER target used the dynamic one (`/MD`), producing
+> `LNK2038` and then `LNK2005`/`LNK1169`. The cause was Jolt's
+> `USE_STATIC_MSVC_RUNTIME_LIBRARY`, which defaults to `ON` for MSVC and which the
+> vendored integration never overrode.
+>
+> That is now fixed at the configuration level: the runtime is set once
+> project-wide, the Jolt option is forced `OFF` before its subdirectory is added,
+> and a configure-time check fails the build if any target disagrees. The fix was
+> verified against Jolt's exact CMake logic — with the option `OFF`, Jolt no
+> longer overrides the runtime, and both Jolt's and AETHER's targets resolve to
+> `MultiThreadedDLL`. See `Docs/BUILD_WINDOWS.md`.
+>
+> **The Windows build itself has not been verified in this environment** — there
+> is no Windows or MSVC toolchain available here, so the batch of expectations
+> that require a real MSVC link has not been confirmed. The dedicated CI job
+> (`Windows MSVC runtime consistency`) performs that verification on every push;
+> until it reports green, Windows should be treated as unverified.
 
 The renderer is real: a from-scratch software rasteriser with its own
 framebuffer, depth buffer, PNG output, culling, fog and debug lines. The window

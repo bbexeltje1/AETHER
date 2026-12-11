@@ -47,11 +47,28 @@ target_link_libraries(AetherEngine
 aether_apply_common_options(AetherEngine)
 target_compile_definitions(AetherEngine PUBLIC GLM_ENABLE_EXPERIMENTAL=1)
 
-# Jolt compiles without RTTI/exceptions in our configuration; match that so
-# engine code that includes Jolt headers privately stays ABI compatible.
+# Jolt is compiled without RTTI; match that so engine code that includes Jolt
+# headers stays ABI compatible. Both settings must agree with ThirdParty/'s
+# Jolt options (CPP_RTTI_ENABLED=OFF, CPP_EXCEPTIONS_ENABLED=OFF).
+#
+# Exceptions are a separate concern from the runtime library (see the MSVC
+# runtime notes in the root CMakeLists): /EHs-c- disables C++ exceptions for
+# these translation units only. That means std::function, nlohmann::json and
+# Catch2 -- which need exceptions -- must not be instantiated from them, so
+# anything that throws is caught at a boundary in a unit compiled normally.
+#
+# C4530 ("C++ exception handler used, but unwind semantics are not enabled") is
+# expected from the standard library headers in these units. It is silenced
+# here rather than globally, because it is information about this file's
+# configuration rather than a defect: no exception can cross this boundary by
+# construction. The alternative -- plain /EHsc -- would not match Jolt's ABI.
 if(MSVC)
     target_compile_options(AetherEngine PRIVATE /GR-)
     target_compile_options(AetherEngine PRIVATE /EHs-c-)
+    # /wd4530: unwind semantics warning, as explained above.
+    # /wd4577: 'noexcept' used with no exception handling mode specified, which
+    #          follows directly from disabling exceptions.
+    target_compile_options(AetherEngine PRIVATE /wd4530 /wd4577)
 else()
     target_compile_options(AetherEngine PRIVATE -fno-rtti)
 endif()

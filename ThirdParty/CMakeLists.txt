@@ -11,8 +11,47 @@
 include_guard(GLOBAL)
 
 # ---------------------------------------------------------------------------
+# MSVC runtime library: one choice for the whole build.
+#
+# Every static library in this project is linked into the same executables, so
+# they must all agree on the C runtime. Mixing /MT and /MD does not merely warn:
+# the linker refuses with LNK2038 ("mismatch detected for 'RuntimeLibrary'") and
+# the duplicate CRT symbols that follow produce LNK2005/LNK1169.
+#
+# The dynamic runtime (/MD) is used because it is the MSVC default, it is what
+# CMake and most third-party projects assume, and a process must not end up with
+# two CRTs. Both AETHER and every dependency below therefore use:
+#
+#     Release / RelWithDebInfo / Distribution  -> /MD   MultiThreadedDLL
+#     Debug                                    -> /MDd  MultiThreadedDebugDLL
+#
+# Two mechanism details matter here:
+#
+#  * CMP0091 must be NEW, otherwise CMAKE_MSVC_RUNTIME_LIBRARY is ignored and
+#    the runtime flags fall back to whatever is baked into CMAKE_CXX_FLAGS.
+#    Our root CMakeLists already sets it for its own scope; it is set again here
+#    so this file is correct in isolation.
+#
+#  * The variable is set as a *normal* variable, not a cache entry. A subproject
+#    that calls project() (Jolt does) re-derives the per-configuration defaults
+#    and would overwrite a cache entry, but a normal variable in the parent scope
+#    survives that and is inherited, which is verified below by a configure-time
+#    assertion.
+# ---------------------------------------------------------------------------
+if(MSVC)
+    cmake_policy(SET CMP0091 NEW)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+endif()
+
+# ---------------------------------------------------------------------------
 # Jolt Physics (MIT) -- rigid body physics
 # ---------------------------------------------------------------------------
+# Jolt defaults USE_STATIC_MSVC_RUNTIME_LIBRARY to ON for MSVC, which compiles
+# it with /MT and sets CMAKE_MSVC_RUNTIME_LIBRARY itself in the process. That is
+# the direct cause of LNK2038 against every /MD target in this project, so the
+# option is turned off explicitly *before* the subdirectory is added. It is a
+# cmake_dependent_option, which honours a value already present in the cache.
+set(USE_STATIC_MSVC_RUNTIME_LIBRARY        OFF CACHE BOOL "Use the static MSVC runtime library (must match AETHER: dynamic)" FORCE)
 set(USE_ASSERTS                            OFF CACHE BOOL "" FORCE)
 set(DOUBLE_PRECISION                       OFF CACHE BOOL "" FORCE)
 set(OVERRIDE_CXX_FLAGS                     OFF CACHE BOOL "" FORCE)
