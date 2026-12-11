@@ -5,14 +5,52 @@ convenience, not a port.
 
 ## Prerequisites
 
-* **Visual Studio 2022** (17.8 or newer) with the *Desktop development with C++*
-  workload — MSVC v143 toolset and the Windows 10/11 SDK.
+Either of the following, both with the *Desktop development with C++* workload
+(MSVC v143 toolset and the Windows 10/11 SDK). They are equivalent for building
+AETHER; the IDE is only needed if you want one.
+
+* **Visual Studio 2022 Build Tools** — smallest option, no IDE. Installs to
+  `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` by default:
+
+  ```powershell
+  winget install -e --id Microsoft.VisualStudio.2022.BuildTools
+  ```
+
+  During setup, tick **Desktop development with C++**. The installer can also be
+  driven unattended:
+
+  ```powershell
+  winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override `
+    "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+  ```
+
+* **Visual Studio 2022** (17.8 or newer), any edition, which includes the same
+  toolset when you select the C++ workload.
 * **CMake 3.24 or newer** — the copy shipped with VS2022 works.
 * **Ninja** (optional; the MSVC generator works without it).
 * A GPU with D3D11 support for the renderer (phase 1). The current build is
   headless and needs none.
 
 No dependency downloads are required: everything is vendored.
+
+## Quick start
+
+From a normal (non-developer) Command Prompt or by double-clicking:
+
+```bat
+run.bat
+```
+
+It locates the toolset, configures and builds `build\win`, runs the tests,
+simulates ten minutes of world time and renders frames into `output\`. It handles
+Build Tools and full Visual Studio alike — see *Toolset detection* below.
+
+Useful switches:
+
+```bat
+set AETHER_DRY_RUN=1 & run.bat     REM report the detected toolset, build nothing
+set AETHER_VSWHERE=C:\path\to\vswhere.exe & run.bat   REM force a specific vswhere
+```
 
 ## Build (PowerShell)
 
@@ -38,6 +76,70 @@ cmake -S . -B build/win -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo `
 cmake --build build/win --parallel
 ctest --test-dir build/win --output-on-failure
 ```
+
+## Toolset detection
+
+`run.bat` does not guess from directory names. It asks **vswhere**, the tool the
+Visual Studio Installer ships at:
+
+```
+%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe
+```
+
+This matters because vswhere's `-products` option **defaults to Community,
+Professional and Enterprise** — a Build Tools installation is silently omitted
+unless it is requested explicitly. That is the single most common reason a
+working compiler "is not found" by a build script, and it is why this repository
+does not test `%ProgramFiles%\Microsoft Visual Studio\2022`, which is both the
+wrong Program Files root for Build Tools and no evidence that a C++ compiler is
+present.
+
+The queries, in order, are equivalent to:
+
+```bat
+vswhere -latest -version "[17.0,18.0)" -products ^
+        Microsoft.VisualStudio.Product.Community ^
+        Microsoft.VisualStudio.Product.Professional ^
+        Microsoft.VisualStudio.Product.Enterprise ^
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 ^
+        -property installationPath
+
+vswhere -latest -version "[17.0,18.0)" ^
+        -products Microsoft.VisualStudio.Product.BuildTools ^
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 ^
+        -property installationPath
+
+vswhere -latest -version "[17.0,18.0)" -products * ^
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 ^
+        -property installationPath
+```
+
+The IDE is tried first so the result is predictable when both are installed.
+`-requires` ensures an installation without the C++ workload is never selected,
+and after choosing an instance the script confirms `cl.exe` actually exists:
+
+```bat
+vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 ^
+        -find VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe
+```
+
+verifying the compiler rather than trusting the installation directory, and the
+reason an installation missing the workload produces a clear message pointing at
+*Desktop development with C++* instead of failing inside CMake. The instance is
+then pinned for CMake with `-DCMAKE_GENERATOR_INSTANCE=<path>` and
+`-G "Visual Studio 17 2022" -A x64`, so a machine with several installations
+configures against the detected one.
+
+To check detection on a specific machine without building anything:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File Tests\Windows\TestRunBatDetection.ps1
+```
+
+It runs the real detection code against simulated installations — Build Tools only,
+IDE only, both, a custom install path, and a missing C++ workload — using a stub
+for vswhere, so it works on any machine. When a real installation is present it
+additionally reports the `cl.exe` it finds.
 
 ## Targets
 
@@ -80,6 +182,9 @@ Recommended for CI and for anyone touching the engine: `-DAETHER_WARNINGS_AS_ERR
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `could not find any instance of Visual Studio` | The C++ workload is missing, or the generator/version does not match the install | `run.bat` names the installation it found and what is missing; add *Desktop development with C++* |
+| `run.bat` says no toolset found but Build Tools are installed | A `vswhere` query without `-products *` omits Build Tools | This repository queries Build Tools explicitly; run `AETHER_DRY_RUN=1 run.bat` to see what was detected |
+| Build Tools installed somewhere unusual (`--installPath`) | Hard-coded paths miss it | Not a problem here: the installation is found through vswhere rather than by path |
 | `Jolt ... Version mismatch` at startup | Different `JPH_*` macros between Jolt and AETHER | Do not override `JPH_DEBUG_RENDERER` / `JPH_PROFILE_ENABLED` / `JPH_ENABLE_ASSERTS`; `ThirdParty/CMakeLists.txt` sets them for both |
 | `unable to find executable` from ctest | Stale configure | Re-run the configure step; test binaries are forced into `bin/tests/` |
 | `cannot open configuration file` | Running outside the build | `Aether.World.json` is copied next to the exe; run from `build/<preset>/bin` |

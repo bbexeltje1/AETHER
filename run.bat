@@ -6,7 +6,7 @@ REM  Double-click this file, or run it from a terminal:
 REM      run.bat
 REM
 REM  It will:
-REM    1. find CMake and a C++ compiler
+REM    1. find CMake and an MSVC x64 toolset
 REM    2. configure and build Release into build\win
 REM    3. run the test suite (5 suites, ~290 cases)
 REM    4. play the simulation for 10 minutes of world time and print a report
@@ -18,6 +18,12 @@ REM  "Running the game" today means the fixed-step world simulation plus frames.
 REM
 REM  Everything is vendored, so no network access is needed after git pull.
 REM  Delete build\win at any point to force a clean rebuild.
+REM
+REM  Environment hooks (diagnostics and the repository's own tests):
+REM    AETHER_DRY_RUN=1    stop after toolset detection and print what was found
+REM    AETHER_VSWHERE      use this vswhere.exe instead of the default location
+REM    FIX_NO_PAUSE=1      exit instead of waiting for a keypress
+REM    FIX_EXPECT_TOOLSET  fail unless detection settles on this cl.exe path
 REM ===========================================================================
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
@@ -26,6 +32,11 @@ set "BUILD_DIR=build\win"
 set "OUT_DIR=output"
 set "EXE=%BUILD_DIR%\bin\AetherGame.exe"
 set "FAILED=0"
+
+REM Captured here, outside any block: referencing %ProgramFiles(x86)% directly
+REM inside a parenthesised block makes cmd fail with "was unexpected at this
+REM time", because of the unescaped closing parenthesis in the variable name.
+set "PF86=%ProgramFiles(x86)%"
 
 echo.
 echo ===========================================================================
@@ -58,39 +69,71 @@ if not defined CMAKE_VER (
 echo   CMake    : %CMAKE_VER%
 
 REM ---------------------------------------------------------------------------
-REM 2. Choose a generator.
-REM    Visual Studio 2022 is preferred because it needs no preconfigured shell.
-REM    If it is absent but an MSVC environment is already active, use Ninja.
+REM 2. Find an MSVC x64 toolset.
+REM
+REM    vswhere is the authoritative source: it enumerates full Visual Studio
+REM    installations and standalone Build Tools, wherever they live, and reports
+REM    which components are installed. Testing for a directory such as
+REM    %ProgramFiles%\Microsoft Visual Studio\2022 is not sufficient: Build Tools
+REM    install under Program Files (x86), and either kind of installation can
+REM    exist without the C++ workload.
+REM
+REM    Both layers are used: vswhere to find the installation, and the presence
+REM    of cl.exe to prove it can actually compile for x64.
 REM ---------------------------------------------------------------------------
-set "VS2022_DIR=%ProgramFiles%\Microsoft Visual Studio\2022"
-set "CFG_GEN_ARGS="
+set "VSWHERE=%PF86%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" set "VSWHERE=%ProgramFiles%\Microsoft Visual Studio\Installer\vswhere.exe"
+REM Overridable so the detection logic can be exercised with a stub on a machine
+REM without Visual Studio (see Tests\Windows\TestRunBatDetection.ps1).
+if defined AETHER_VSWHERE set "VSWHERE=%AETHER_VSWHERE%"
+set "VSQ_RESULT="
+set "VSQ_FILE=%TEMP%\aether_vswhere.txt"
+set "VSQ_CMD="
+set "VSQ_BASE="
+set "VSQ_REQ="
+set "VSQ_PROPS="
+set "VS_INSTALL="
+set "VS_IS_BT="
+set "VC_CL="
 set "USE_VS=0"
-if exist "%VS2022_DIR%" set "USE_VS=1"
+if exist "%VSQ_FILE%" del "%VSQ_FILE%" >nul 2>&1
 
-if "%USE_VS%"=="1" (
-    echo   Compiler : Visual Studio 2022, x64
-    echo.
-    echo            If configure fails with "could not find any instance of Visual
-    echo            Studio", the C++ workload is missing. Open Visual Studio
-    echo            Installer, choose Modify, and tick "Desktop development with C++".
-) else (
-    where cl >nul 2>&1
-    if errorlevel 1 (
-        echo.
-        echo [ERROR] No C++ compiler found.
-        echo.
-        echo   Neither Visual Studio 2022 with the C++ workload nor an MSVC
-        echo   environment is available. The simplest fix:
-        echo.
-        echo       winget install -e --id Microsoft.VisualStudio.2022.BuildTools
-        echo.
-        echo   In the installer tick "Desktop development with C++", then close
-        echo   this window and run run.bat again.
-        echo.
-        pause
-        exit /b 1
+if not exist "%VSWHERE%" goto :no_vswhere
+call :detect_toolset
+if errorlevel 1 exit /b 1
+if "%USE_VS%"=="1" goto :toolset_found
+
+REM No usable Visual Studio: fall back to an MSVC environment that is already
+REM active, for example a "Developer Command Prompt for VS 2022" window.
+where cl >nul 2>&1
+if errorlevel 1 goto :fail_no_toolset
+echo   Toolset  : MSVC x64 from the current environment ^(Ninja^)
+goto :toolset_chosen
+
+:toolset_found
+echo   Toolset  : MSVC x64
+echo   Instance : %VS_INSTALL%
+if "%VS_IS_BT%"=="1" echo              ^(standalone Build Tools^)
+echo   MSVC     : %VC_CL%
+
+:toolset_chosen
+
+REM A hook for the repository's tests: assert which compiler was picked.
+if defined FIX_EXPECT_TOOLSET (
+    if /i not "%VC_CL%"=="%FIX_EXPECT_TOOLSET%" (
+        echo [TEST FAILURE] expected toolset "%FIX_EXPECT_TOOLSET%"
+        echo                   detected "%VC_CL%"
+        exit /b 3
     )
-    echo   Compiler : MSVC via Ninja, Release
+    echo   ^(toolset matches FIX_EXPECT_TOOLSET^)
+)
+
+REM AETHER_DRY_RUN stops here: useful for checking detection without building.
+if "%AETHER_DRY_RUN%"=="1" (
+    echo.
+    echo   dry run: detection finished, nothing was configured or built.
+    echo.
+    exit /b 0
 )
 
 REM ---------------------------------------------------------------------------
@@ -98,8 +141,11 @@ REM 3. Configure
 REM ---------------------------------------------------------------------------
 echo.
 echo [1/5] Configuring...
+REM CMAKE_GENERATOR_INSTANCE pins the exact installation, so a machine with both
+REM the IDE and Build Tools configures against the instance detected above
+REM instead of whichever one CMake happens to pick.
 if "%USE_VS%"=="1" (
-    call :do_configure -G "Visual Studio 17 2022" -A x64
+    call :do_configure -G "Visual Studio 17 2022" -A x64 -DCMAKE_GENERATOR_INSTANCE="%VS_INSTALL%"
 ) else (
     call :do_configure -G Ninja -DCMAKE_BUILD_TYPE=Release
 )
@@ -175,14 +221,141 @@ echo   Opening the clear and sunset frames...
 if exist "%OUT_DIR%\outpost_clear.png"  start "" "%OUT_DIR%\outpost_clear.png"
 if exist "%OUT_DIR%\outpost_sunset.png" start "" "%OUT_DIR%\outpost_sunset.png"
 echo.
+if "%FIX_NO_PAUSE%"=="1" exit /b %FAILED%
 echo   Press any key to close this window.
 pause >nul
 exit /b %FAILED%
 
+REM ===========================================================================
+REM  Subroutines
+REM ===========================================================================
+
+REM ---------------------------------------------------------------------------
+REM :capture
+REM
+REM  Runs the vswhere command line held in VSQ_CMD, writing stdout to VSQ_FILE,
+REM  then reads the first line back into VSQ_RESULT.
+REM
+REM  Redirection instead of a for /f is deliberate: the executable path and the
+REM  version range both contain characters cmd.exe treats specially -- the
+REM  parentheses in "Program Files (x86)" and "[17.0,18.0)". A quoted direct
+REM  invocation passes them through literally, whereas a for /f backquote line
+REM  would need nested quoting that is easy to get subtly wrong.
+REM ---------------------------------------------------------------------------
+:capture
+set "VSQ_RESULT="
+!VSQ_CMD! > "%VSQ_FILE%" 2>nul
+if not exist "%VSQ_FILE%" exit /b 0
+set /p VSQ_RESULT=<"%VSQ_FILE%"
+exit /b 0
+
+REM ---------------------------------------------------------------------------
+REM :detect_toolset
+REM
+REM  Sets VS_INSTALL (installation root), VC_CL (path to x64 cl.exe) and
+REM  VS_IS_BT (1 for standalone Build Tools). USE_VS=1 on success.
+REM  Returns 1 only when an installation exists but cannot compile for x64;
+REM  returns 0 with USE_VS=0 when nothing at all was found, so the caller can
+REM  fall back to an already-active developer environment.
+REM
+REM  Why not just probe a directory: vswhere's -products option defaults to
+REM  Community, Professional and Enterprise, so a Build Tools installation is
+REM  silently omitted unless it is asked for explicitly. Build Tools also install
+REM  to Program Files (x86) by default and can be placed anywhere with
+REM  --installPath, so a hard-coded path cannot be relied upon. vswhere reads the
+REM  installer's own state instead.
+REM
+REM  Candidates are tried in a fixed order so the result is predictable when
+REM  several installations coexist:
+REM    1. full Visual Studio 2022 IDE (Community / Professional / Enterprise)
+REM    2. standalone Visual Studio 2022 Build Tools
+REM    3. any 17.x product reporting the x64 C++ toolset component
+REM  Every candidate must also satisfy -requires <VC.Tools.x86.x64>, so an
+REM  installation without the C++ compiler is never selected.
+REM ---------------------------------------------------------------------------
+:detect_toolset
+set "VS_INSTALL="
+set "VS_IS_BT="
+set "VC_CL="
+set "USE_VS=0"
+set "VSQ_BASE="%VSWHERE%" -nologo -latest -version "[17.0,18.0)""
+set "VSQ_REQ=-requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+set "VSQ_PROPS=-property installationPath"
+
+REM -- 1. Full Visual Studio 2022 IDE with the x64 C++ toolset.
+set "VSQ_CMD=!VSQ_BASE! -products Microsoft.VisualStudio.Product.Community Microsoft.VisualStudio.Product.Professional Microsoft.VisualStudio.Product.Enterprise !VSQ_REQ! !VSQ_PROPS!"
+call :capture
+if defined VSQ_RESULT set "VS_INSTALL=!VSQ_RESULT!"
+
+REM -- 2. Standalone Build Tools.
+if not defined VS_INSTALL (
+    set "VSQ_CMD=!VSQ_BASE! -products Microsoft.VisualStudio.Product.BuildTools !VSQ_REQ! !VSQ_PROPS!"
+    call :capture
+    if defined VSQ_RESULT set "VS_INSTALL=!VSQ_RESULT!"
+)
+
+REM -- 3. Any 17.x product reporting the C++ toolset component.
+if not defined VS_INSTALL (
+    set "VSQ_CMD=!VSQ_BASE! -products * !VSQ_REQ! !VSQ_PROPS!"
+    call :capture
+    if defined VSQ_RESULT set "VS_INSTALL=!VSQ_RESULT!"
+)
+
+if not defined VS_INSTALL exit /b 0
+
+REM Reject a pre-2022 installation if the machine also has one: every VS2022
+REM instance path contains the "\2022\" segment and older versions do not.
+REM Substring matching is used rather than a pipe into find, because the exit
+REM code of a piped command is lost inside a parenthesised block.
+set "VS_IS2022="
+if not "!VS_INSTALL:\2022\=!"=="!VS_INSTALL!" set "VS_IS2022=1"
+if not defined VS_IS2022 exit /b 0
+
+REM -- 3b. Report the kind of installation from its real product id instead of
+REM        assuming it, so "(standalone Build Tools)" is only printed when true.
+set "VSQ_CMD=!VSWHERE! -nologo -latest -products * !VSQ_REQ! -property productId"
+call :capture
+set "VS_IS_BT=0"
+if /i "!VSQ_RESULT!"=="Microsoft.VisualStudio.Product.BuildTools" set "VS_IS_BT=1"
+
+REM -- 4. Verify the compiler exists, not just the installation. vswhere can
+REM       locate cl.exe directly; -requires already constrains the instance to
+REM       one that carries the x64 toolset, which is what makes this meaningful.
+set "VSQ_CMD=!VSWHERE! -nologo -latest !VSQ_REQ! -find VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe"
+call :capture
+if defined VSQ_RESULT (
+    set "VC_CL=!VSQ_RESULT!"
+    set "USE_VS=1"
+    exit /b 0
+)
+
+REM -- 5. Fall back to the newest toolset directory inside the instance.
+set "VC_VER="
+for /f "usebackq delims=" %%V in (`dir /b /ad /o-n "!VS_INSTALL!\VC\Tools\MSVC" 2^>nul`) do if not defined VC_VER set "VC_VER=%%V"
+if defined VC_VER (
+    if exist "!VS_INSTALL!\VC\Tools\MSVC\!VC_VER!\bin\Hostx64\x64\cl.exe" (
+        set "VC_CL=!VS_INSTALL!\VC\Tools\MSVC\!VC_VER!\bin\Hostx64\x64\cl.exe"
+        set "USE_VS=1"
+        exit /b 0
+    )
+)
+
+REM -- 6. The installation exists but has no x64 compiler.
+echo.
+echo [ERROR] Found a Visual Studio 2022 installation without an x64 C++ compiler:
+echo           !VS_INSTALL!
+echo.
+echo   The "Desktop development with C++" workload is not installed for it.
+echo   Open Visual Studio Installer, choose Modify on that installation, tick
+echo   "Desktop development with C++" and apply. Then run run.bat again.
+echo   See Docs\BUILD_WINDOWS.md.
+echo.
+exit /b 1
+
 REM ---------------------------------------------------------------------------
 REM :do_configure [generator args...]
-REM The generator arguments arrive in %*, so quoted values with spaces survive
-REM intact. One cmake invocation, no nested-quote guessing.
+REM The generator arguments arrive in %*, so quoted values containing spaces
+REM survive intact. One cmake invocation, no nested-quote guessing.
 REM ---------------------------------------------------------------------------
 :do_configure
 cmake -S . -B "%BUILD_DIR%" %* -DAETHER_BUILD_TESTS=ON -DAETHER_BUILD_EDITOR=OFF -DAETHER_BUILD_TOOLS=OFF
@@ -204,13 +377,65 @@ if errorlevel 1 (
 )
 exit /b 0
 
+REM ===========================================================================
+REM  Failure paths
+REM ===========================================================================
+
+REM ---------------------------------------------------------------------------
+REM :no_vswhere -- the Visual Studio Installer is absent, so neither the IDE nor
+REM Build Tools has ever been installed on this machine.
+REM ---------------------------------------------------------------------------
+:no_vswhere
+echo.
+echo [ERROR] The Visual Studio Installer was not found, so no MSVC toolset is
+echo         available. Expected it at one of:
+echo           %PF86%\Microsoft Visual Studio\Installer\vswhere.exe
+echo           %ProgramFiles%\Microsoft Visual Studio\Installer\vswhere.exe
+echo.
+echo   Install the Build Tools ^(smallest option, includes the compiler^):
+echo       winget install -e --id Microsoft.VisualStudio.2022.BuildTools
+echo.
+echo   Tick "Desktop development with C++" in the installer, then close this
+echo   window and run run.bat again. See Docs\BUILD_WINDOWS.md.
+echo.
+if "%FIX_NO_PAUSE%"=="1" exit /b 1
+pause
+exit /b 1
+
+REM ---------------------------------------------------------------------------
+REM :fail_no_toolset -- vswhere exists but reported nothing usable, and no
+REM developer environment is active in this window.
+REM ---------------------------------------------------------------------------
+:fail_no_toolset
+echo.
+echo [ERROR] No MSVC x64 C++ compiler found.
+echo.
+echo   Neither Visual Studio 2022 nor the standalone Build Tools were found with
+echo   the "Desktop development with C++" workload. Two options:
+echo.
+echo     a^) Install the Build Tools:
+echo          winget install -e --id Microsoft.VisualStudio.2022.BuildTools
+echo        Tick "Desktop development with C++" during installation.
+echo.
+echo     b^) If a toolset is installed, open "Developer Command Prompt for VS 2022"
+echo        and run run.bat from there.
+echo.
+echo   See Docs\BUILD_WINDOWS.md.
+echo.
+if "%FIX_NO_PAUSE%"=="1" exit /b 1
+pause
+exit /b 1
+
 REM ---------------------------------------------------------------------------
 :fail_configure
 echo.
 echo [ERROR] CMake could not configure the project. The reason is above.
-echo         If the build folder is stale or half-written, wipe it and retry:
-echo             rmdir /s /q %BUILD_DIR%
 echo.
+echo   If the build folder was created by a different compiler or generator,
+echo   configure cannot reuse it. Wipe it and retry:
+echo       rmdir /s /q %BUILD_DIR%
+echo.
+if "%FIX_NO_PAUSE%"=="1" exit /b 1
 pause
 exit /b 1
 
@@ -221,5 +446,6 @@ echo [ERROR] The build failed. The compiler error is above.
 echo         A clean rebuild fixes most stale-cache problems:
 echo             rmdir /s /q %BUILD_DIR%
 echo.
+if "%FIX_NO_PAUSE%"=="1" exit /b 1
 pause
 exit /b 1
