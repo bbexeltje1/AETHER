@@ -15,6 +15,10 @@ set(AETHER_TEST_OUTPUT_DIR ${CMAKE_BINARY_DIR}/bin/tests)
 function(aether_add_test_suite name)
     add_executable(${name} ${ARGN})
     target_link_libraries(${name} PRIVATE AetherEngine Catch2::Catch2WithMain)
+    # Tests need the authoritative runtime configuration, not a copy of it.
+    target_compile_definitions(${name} PRIVATE
+        AETHER_TEST_CONFIG_PATH="${PROJECT_SOURCE_DIR}/Assets/Config/Aether.World.json"
+    )
     aether_apply_common_options(${name})
     set_target_properties(${name} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${AETHER_TEST_OUTPUT_DIR}
@@ -52,6 +56,19 @@ aether_add_test_suite(AetherTests_Physics
     Physics/PhysicsWorldTests.cpp
     Physics/PhysicsInteractionTests.cpp
 )
+
+# ---------------------------------------------------------------------------
+# Game: gameplay systems that ship with AETHER: OUTPOST
+#   ElectricalNetwork -- power graph, cable interaction, batteries, brownouts
+#   WorldSimulation   -- time of day, weather, wind, solar efficiency
+#   Terrain           -- chunked heightfield, deformation, materials, saves
+# ---------------------------------------------------------------------------
+aether_add_test_suite(AetherTests_Game
+    Game/ElectricalTests.cpp
+    Game/WorldSimulationTests.cpp
+    Game/TerrainTests.cpp
+)
+target_link_libraries(AetherTests_Game PRIVATE AetherGameWorld)
 
 # Give the physics tests headroom: they run real simulations.
 set_tests_properties(AetherTests_Physics PROPERTIES TIMEOUT 300)

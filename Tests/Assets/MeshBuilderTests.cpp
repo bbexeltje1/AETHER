@@ -270,3 +270,98 @@ TEST_CASE("Mesh statistics report memory and size", "[assets][mesh]") {
     REQUIRE(json.find("\"triangles\":12") != std::string::npos);
     REQUIRE(json.find("\"finite\":true") != std::string::npos);
 }
+
+// Regression: add_cylinder, add_sphere, add_torus, add_capsule and add_cone all
+// used to end with `(void)material;` and never record their per-triangle
+// material. Every one of their triangles silently joined the preceding submesh,
+// so a battery housing could inherit a wall's material. These cases lock the
+// fix: materials must be recorded, and the submesh ranges must stay exact.
+TEST_CASE("Every curved primitive records its material", "[assets][mesh]") {
+    const auto triangle_count_of = [](const MeshBuilder& builder) {
+        return builder.build().indices.size() / 3;
+    };
+
+    SECTION("cylinder") {
+        MeshBuilder builder;
+        builder.begin_submesh(kDefaultMaterial + 1);
+        builder.add_cylinder(0.5f, 0.5f, 1.0f, 8, Transform{}, kDefaultMaterial + 5);
+        builder.end_submesh();
+        const MeshData mesh = builder.build();
+        // 8 side quads (16 tris) + 2 caps of 8 triangles each.
+        REQUIRE(mesh.triangle_count() == 16u + 16u);
+        REQUIRE(mesh.submeshes.size() == 1);
+        REQUIRE(mesh.submeshes[0].material == kDefaultMaterial + 5);
+        REQUIRE(mesh.submeshes[0].index_count == mesh.indices.size());
+        (void)triangle_count_of;
+    }
+
+    SECTION("sphere") {
+        MeshBuilder builder;
+        builder.add_sphere(1.0f, 8, 4, Transform{}, kDefaultMaterial + 7);
+        const MeshData mesh = builder.build();
+        // A UV sphere emits segments*rings*2 quads-worth of triangles, but the
+        // two pole rings contribute one degenerate triangle per column. Those are
+        // dropped by validation on purpose, so the real count is 48, not 64.
+        REQUIRE(mesh.triangle_count() == 8u * 4u * 2u - 2u * 8u);
+        REQUIRE(mesh.triangle_count() == 48u);
+        REQUIRE(mesh.submeshes.size() == 1);
+        REQUIRE(mesh.submeshes[0].material == kDefaultMaterial + 7);
+    }
+
+    SECTION("torus") {
+        MeshBuilder builder;
+        builder.add_torus(1.0f, 0.2f, 8, 4, Transform{}, kDefaultMaterial + 9);
+        const MeshData mesh = builder.build();
+        REQUIRE(mesh.triangle_count() == 8u * 4u * 2u);
+        REQUIRE(mesh.submeshes.size() == 1);
+        REQUIRE(mesh.submeshes[0].material == kDefaultMaterial + 9);
+    }
+
+    SECTION("capsule") {
+        MeshBuilder builder;
+        builder.add_capsule(0.4f, 0.6f, 8, 2, Transform{}, kDefaultMaterial + 11);
+        const MeshData mesh = builder.build();
+        REQUIRE(mesh.triangle_count() > 0);
+        REQUIRE(mesh.submeshes.size() == 1);
+        REQUIRE(mesh.submeshes[0].material == kDefaultMaterial + 11);
+    }
+
+    SECTION("cone") {
+        MeshBuilder builder;
+        builder.add_cone(0.5f, 1.0f, 8, Transform{}, kDefaultMaterial + 13);
+        const MeshData mesh = builder.build();
+        REQUIRE(mesh.triangle_count() > 0);
+        REQUIRE(mesh.submeshes.size() == 1);
+        REQUIRE(mesh.submeshes[0].material == kDefaultMaterial + 13);
+    }
+}
+
+TEST_CASE("Curved primitives honour the active submesh material", "[assets][mesh]") {
+    MeshBuilder builder;
+    builder.begin_submesh(kDefaultMaterial + 3);
+    // Pass kDefaultMaterial: the active submesh material must win, as it does
+    // for boxes.
+    builder.add_cylinder(0.5f, 0.5f, 0.5f, 8, Transform{});
+    builder.add_sphere(0.5f, 8, 4, Transform{});
+    builder.end_submesh();
+    const MeshData mesh = builder.build();
+    REQUIRE(mesh.submeshes.size() == 1);
+    REQUIRE(mesh.submeshes[0].material == kDefaultMaterial + 3);
+    REQUIRE(mesh.submeshes[0].index_count == mesh.indices.size());
+}
+
+TEST_CASE("Mixed primitives produce contiguous material runs", "[assets][mesh]") {
+    MeshBuilder builder;
+    builder.add_box(Vec3(0.5f), Transform{}, kDefaultMaterial + 1);
+    builder.add_cylinder(0.4f, 0.4f, 0.5f, 8, Transform{}, kDefaultMaterial + 2);
+    builder.add_sphere(0.4f, 8, 4, Transform{}, kDefaultMaterial + 1);
+    const MeshData mesh = builder.build();
+    // Flattened runs: material+1, material+2, material+1 -> three submeshes.
+    REQUIRE(mesh.submeshes.size() == 3);
+    REQUIRE(mesh.submeshes[0].material == kDefaultMaterial + 1);
+    REQUIRE(mesh.submeshes[1].material == kDefaultMaterial + 2);
+    REQUIRE(mesh.submeshes[2].material == kDefaultMaterial + 1);
+    usize covered = 0;
+    for (const SubMesh& submesh : mesh.submeshes) covered += submesh.index_count;
+    REQUIRE(covered == mesh.indices.size());
+}

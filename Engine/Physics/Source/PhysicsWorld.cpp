@@ -449,7 +449,7 @@ struct PhysicsWorld::Impl {
 // Construction / destruction
 // ---------------------------------------------------------------------------
 PhysicsWorld::PhysicsWorld(const PhysicsWorldSettings& settings)
-    : settings_(settings), impl_(std::make_unique<Impl>(settings)) {
+    : impl_(std::make_unique<Impl>(settings)), settings_(settings) {
     AETHER_ASSERT(settings_.fixed_timestep > 0.0f);
     AETHER_INFO("physics") << "Jolt physics world created (gravity " << settings_.gravity.y
                            << " m/s^2, dt " << settings_.fixed_timestep << "s)";

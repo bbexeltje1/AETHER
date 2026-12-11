@@ -53,7 +53,6 @@ void require_valid_asset(const proc::GeneratedAsset& asset) {
     }
 }
 
-MeshData mesh_of(const proc::GeneratedAsset& asset) { return asset.mesh; }
 
 }  // namespace
 

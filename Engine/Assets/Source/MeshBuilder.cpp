@@ -407,6 +407,15 @@ void MeshBuilder::add_box(const Vec3& half_extents, const Transform& transform,
 void MeshBuilder::add_cylinder(f32 radius_bottom, f32 radius_top, f32 half_height,
                                u32 segments, const Transform& transform, MaterialIndex material,
                                const Vec4& color, bool caps) {
+    // Resolve the material once, exactly like add_box does. This used to be
+    // dropped entirely, so every cylinder quietly joined the preceding
+    // submesh: a battery housing could inherit a wall's material.
+    if (material == kDefaultMaterial && active_material_ != kDefaultMaterial) {
+        material = active_material_;
+    }
+    const auto push_triangle_material = [this, material]() {
+        triangle_materials_.push_back(material);
+    };
     segments = std::max<u32>(segments, 3);
     const f32 two_pi = static_cast<f32>(kPi) * 2.0f;
     const f32 slope =
@@ -437,6 +446,8 @@ void MeshBuilder::add_cylinder(f32 radius_bottom, f32 radius_top, f32 half_heigh
                                           transform.transform_direction(n0), Vec2(u0, 0.0f),
                                           Vertex::pack_color(color)});
         indices_.insert(indices_.end(), {i0, i1, i2, i0, i2, i3});
+        push_triangle_material();
+        push_triangle_material();
     }
 
     if (!caps) return;
@@ -461,6 +472,7 @@ void MeshBuilder::add_cylinder(f32 radius_bottom, f32 radius_top, f32 half_heigh
         for (u32 i = 0; i < segments; ++i) {
             indices_.insert(indices_.end(),
                             {center, ring[i], ring[(i + 1) % segments]});
+            push_triangle_material();
         }
     }
     if (radius_bottom > 1e-5f) {
@@ -478,12 +490,19 @@ void MeshBuilder::add_cylinder(f32 radius_bottom, f32 radius_top, f32 half_heigh
         for (u32 i = 0; i < segments; ++i) {
             indices_.insert(indices_.end(),
                             {center, ring[(i + 1) % segments], ring[i]});
+            push_triangle_material();
         }
     }
 }
 
 void MeshBuilder::add_sphere(f32 radius, u32 segments, u32 rings, const Transform& transform,
                              MaterialIndex material, const Vec4& color) {
+    // Same material resolution as every other primitive. The `(void)material;`
+    // that used to sit at the end of this function was hiding the fact that
+    // spheres never recorded their material at all.
+    if (material == kDefaultMaterial && active_material_ != kDefaultMaterial) {
+        material = active_material_;
+    }
     segments = std::max<u32>(segments, 3);
     rings = std::max<u32>(rings, 2);
     const f32 pi = static_cast<f32>(kPi);
@@ -505,9 +524,10 @@ void MeshBuilder::add_sphere(f32 radius, u32 segments, u32 rings, const Transfor
             const u32 i2 = push_vertex(point(phi1, theta1));
             const u32 i3 = push_vertex(point(phi1, theta0));
             indices_.insert(indices_.end(), {i0, i1, i2, i0, i2, i3});
+            triangle_materials_.push_back(material);
+            triangle_materials_.push_back(material);
         }
     }
-    (void)material;
 }
 
 void MeshBuilder::add_cone(f32 radius, f32 half_height, u32 segments, const Transform& transform,
@@ -552,10 +572,15 @@ void MeshBuilder::add_capsule(f32 radius, f32 half_height, u32 segments, u32 cap
                 } else {
                     indices_.insert(indices_.end(), {i0, i2, i1, i0, i3, i2});
                 }
+                const MaterialIndex resolved =
+                    material == kDefaultMaterial && active_material_ != kDefaultMaterial
+                        ? active_material_
+                        : material;
+                triangle_materials_.push_back(resolved);
+                triangle_materials_.push_back(resolved);
             }
         }
     }
-    (void)material;
 }
 
 void MeshBuilder::add_torus(f32 major_radius, f32 minor_radius, u32 major_segments,
@@ -583,9 +608,13 @@ void MeshBuilder::add_torus(f32 major_radius, f32 minor_radius, u32 major_segmen
             const u32 c = push_vertex(point(u1, v1));
             const u32 d = push_vertex(point(u0, v1));
             indices_.insert(indices_.end(), {a, b, c, a, c, d});
+            triangle_materials_.push_back(
+                material == kDefaultMaterial && active_material_ != kDefaultMaterial
+                    ? active_material_
+                    : material);
+            triangle_materials_.push_back(triangle_materials_.back());
         }
     }
-    (void)material;
 }
 
 void MeshBuilder::add_polygon_fan(const std::vector<Vec3>& positions, MaterialIndex material,

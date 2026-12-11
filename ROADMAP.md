@@ -1,0 +1,142 @@
+# AETHER: OUTPOST — Roadmap
+
+Honest status. An item is only marked **Done** when it is implemented, builds, and
+is covered by a passing test. Anything else is marked as not started or partial.
+
+Legend: **Done** = implemented + tested · **Partial** = real code, incomplete ·
+**Not started** = no code yet.
+
+---
+
+## Phase 0 — Project foundation — **Done**
+
+| Item | State | Notes |
+|---|---|---|
+| CMake build (Ninja + VS2022), presets | Done | `CMakePresets.json`, C++20 |
+| Vendored pinned dependencies, offline build | Done | 9 libraries, licences kept |
+| Logging (levels, sinks, ring buffer, compile-time strip) | Done | `Tests/Unit/Core/LogTests.cpp` |
+| Clocks + fixed-step accumulator + interpolation alpha | Done | 60 Hz fixed step |
+| JSON configuration with typed accessors | Done | `Assets/Config/Aether.World.json` |
+| Math: transform, AABB, ray, frustum, camera | Done | `MathTests.cpp` |
+| CI (Windows x64 + Linux) | Partial | workflow file present, needs a push to run |
+| Docs: README, ROADMAP, ARCHITECTURE, ADRs, TESTING | Done | this repo |
+| Docs: CHANGELOG, CONTRIBUTING, ASSETS, PERFORMANCE | Done | |
+
+## Phase 1 — Renderer and window — **Not started**
+
+This is the next large piece of work and it is deliberately *not* faked: the game
+currently runs headless and says so.
+
+| Item | State |
+|---|---|
+| SDL3 window + input, vendored | Not started |
+| bgfx renderer, shader pipeline, camera | Not started |
+| Mesh upload from `MeshData`, instancing | Not started |
+| Terrain chunk rendering, fog/dust integration | Not started |
+| Dear ImGui developer overlay (power, weather, perf) | Not started |
+| Debug draw (collision shapes, raycasts) | Not started |
+
+Planned order: SDL3 window and input → bgfx init and triangle → mesh upload →
+terrain render → ImGui overlay → debug draw.
+
+## Phase 2 — Asset pipeline — **Partial**
+
+| Item | State |
+|---|---|
+| `MeshBuilder` (vertex/index/normal/UV/colour/material/bounds/submeshes) | Done |
+| Deterministic procedural generators (~40 assets) | Done |
+| Separate collision proxies (box/sphere/capsule/cylinder/convex/compound) | Done |
+| Triangle-budget validation per asset class | Done |
+| Mesh validation (finites, index range, degenerate removal, mass props) | Done |
+| glTF/GLB loading via fastgltf | Not started |
+| meshoptimizer vertex-cache/simplification/LOD | Not started |
+| `AetherAssetTool` CLI (gen/validate/optimise/pack/stats) | Not started |
+| Binary asset format + loader | Not started |
+
+`Tests/Assets/*` covers 66 cases over the finished parts.
+
+## Phase 3 — Physics — **Done (core) / Partial (gameplay bodies)**
+
+| Item | State |
+|---|---|
+| Jolt integration behind an engine-only API | Done |
+| Configurable gravity (moon 1.62 m/s² default) | Done |
+| Static / kinematic / dynamic bodies, sleep, interpolation | Done |
+| Layer filtering, sensors, raycasts, overlap queries | Done |
+| Contact callbacks mapped to stable AETHER ids | Done |
+| Kinematic doors and elevators with velocity limits | Done |
+| Character controller (player capsule, step-up, slopes) | Not started |
+| Vehicle (Jolt wheeled vehicle: rover) | Not started |
+| Spring-grab carry interaction | Partial — force model tested, needs a held body |
+
+## Phase 4 — World simulation — **Partial**
+
+| Item | State |
+|---|---|
+| Electrical network graph, power/charge/brownout model | Done |
+| Cable plug/unplug interaction, switches, isolation | Done |
+| Generators with load-scaled fuel burn | Done |
+| Batteries: charge/discharge, round-trip losses, caps | Done |
+| Weather state machine, deterministic per seed | Done |
+| Weather → solar efficiency coupling (dust, shading, daylight) | Done |
+| Time of day, day length, daylight curve | Done |
+| Wind direction/speed with storm coupling | Done |
+| Triggered doors/elevators/lights from power state | Partial — network state is real, the actors are not spawned yet |
+| Outpost layout and prop placement | Not started |
+| Rover driving + cargo | Not started |
+
+## Phase 5 — Terrain — **Done (heightfield) / Not started (voxel)**
+
+| Item | State |
+|---|---|
+| Chunked heightfield, seamless borders | Done |
+| Procedural generation (deterministic, seeded) | Done |
+| Dig / deposit / compact with material conservation | Done |
+| Material transfer for digging, pads and tracks | Done |
+| Persistent vehicle tracks | Done |
+| Wind erosion tied to weather | Done |
+| Per-chunk render meshes, dirty-only rebuild | Done |
+| Per-chunk collision meshes (separate from render) | Done |
+| Save/load of heights, materials, loose volume | Done |
+| Voxel/volumetric terrain | Not started — storage is isolated for this purpose |
+
+## Phase 6 — Persistence — **Partial**
+
+| Item | State |
+|---|---|
+| Versioned, validated save format per system | Done (electrical, weather, terrain) |
+| Corruption rejected with a reason, never a crash | Done |
+| Atomic write (temp + rename) | Not started — needs the world save aggregator |
+| Migration from older versions | Not started |
+| Stable ids, no raw pointers in saved state | Done |
+
+## Phase 7 — Game layer — **Not started**
+
+Player controller and camera, interaction raycast + held items, inventory,
+power HUD, objectives/tutorial, audio, save/load UI.
+
+---
+
+## Test status (today)
+
+| Suite | Cases | Assertions |
+|---|---|---|
+| `AetherTests_Core` | 36 | 131 |
+| `AetherTests_Assets` | 66 | 62 654 |
+| `AetherTests_Physics` | 38 | 286 |
+| `AetherTests_Game` | 85 | 3 656 |
+| **Total** | **225** | **66 727** |
+
+All passing on Linux/GCC 12.2 (RelWithDebInfo). The Windows/MSVC configuration is
+defined but has not been run in this environment.
+
+## Next implementation steps, in order
+
+1. SDL3 window + input + bgfx renderer, drawing a lit triangle from procedural data.
+2. Mesh upload path and a visible outpost module.
+3. Terrain chunk rendering with fog driven by `WorldSimulation::dust_density()`.
+4. Dear ImGui overlay showing power buses, weather, timings.
+5. Player capsule character controller over terrain collision.
+6. Rover with Jolt vehicle constraints and terrain friction/tracks.
+7. Spring-grab carry + battery/cable placement gameplay.
+8. World save aggregator with atomic writes and migration.
