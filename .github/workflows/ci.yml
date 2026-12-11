@@ -176,11 +176,25 @@ jobs:
           # Linking is the real test: LNK2038/LNK2005/LNK1169 surface here.
           cmake --build build/rt --config Release --parallel 2
 
+      # Run each suite separately so a fail-fast crash (0xc0000409) can be
+      # attributed to one binary and one test, not just "a test crashed".
       - name: Run all test suites
         shell: bash
         run: |
           set -o pipefail
-          ctest --test-dir build/rt -C Release --output-on-failure 2>&1 | tee ctest.log
+          status=0
+          : > ctest.log
+          for suite in Core Assets Physics Game Renderer; do
+            echo "===== AetherTests_$suite =====" | tee -a ctest.log
+            exe="build/rt/bin/tests/Release/AetherTests_$suite.exe"
+            [ -f "$exe" ] || exe="build/rt/bin/tests/AetherTests_$suite.exe"
+            echo "--- $exe" | tee -a ctest.log
+            if ! "$exe" --reporter compact 2>&1 | tee -a ctest.log; then
+              echo "::error::AetherTests_$suite failed (exit $?)"
+              status=1
+            fi
+          done
+          exit $status
 
       # The Actions log is not readable through the API, so a failure is
       # re-emitted as annotations. This is how the MSVC-specific test failures
@@ -190,8 +204,8 @@ jobs:
         shell: bash
         run: |
           if [ -f ctest.log ]; then
-            grep -E "Failed|failed|FAILED|assertion|with expansion|REQUIRE|error:" ctest.log \
-              | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            grep -E "failed|FAILED|assertion|with expansion|error:|=====|----.*exe" ctest.log \
+              | head -60 | while IFS= read -r line; do echo "::error::$line"; done
             echo "::error::---- last 30 lines ----"
             tail -30 ctest.log | while IFS= read -r line; do echo "::error::$line"; done
           else
