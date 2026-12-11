@@ -58,23 +58,55 @@ jobs:
 
   windows:
     name: Windows x64 (MSVC Release)
-    runs-on: windows-latest
+    # Pinned rather than `windows-latest`: the latest image rolled forward and no
+    # longer provides the Visual Studio 17 2022 generator, which made configure
+    # fail before anything compiled. The generator is also detected below, so a
+    # future image change degrades to Ninja instead of breaking the job.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      # The configure log is only readable from the Actions UI, so on failure the
-      # CMake error is re-emitted as an annotation. That makes a broken configure
-      # visible through the API and in the PR checks summary.
+      # Detects the installed Visual Studio with the C++ toolset via vswhere.
+      # `cmake --help` is not a valid test: it lists generators CMake supports,
+      # not ones that are actually installed, which is what produced the original
+      # "could not find any instance of Visual Studio" failure.
       - name: Configure
         shell: bash
         run: |
           set -o pipefail
-          cmake -S . -B build/ci -G "Visual Studio 17 2022" -A x64 \
-                -DAETHER_BUILD_TESTS=ON \
-                -DAETHER_BUILD_EDITOR=OFF \
-                -DAETHER_BUILD_TOOLS=OFF 2>&1 | tee configure.log
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          install=""
+          if [ -x "$vswhere" ]; then
+            install=$("$vswhere" -latest -products '*' \
+                      -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+                      -property installationPath 2>/dev/null | tr -d '\r')
+          fi
+
+          args=(-S . -B build/ci
+                -DAETHER_BUILD_TESTS=ON
+                -DAETHER_BUILD_EDITOR=OFF
+                -DAETHER_BUILD_TOOLS=OFF)
+
+          if [ -n "$install" ]; then
+            vc="$install/VC/Auxiliary/Build/vcvars64.bat"
+            echo "Visual Studio at: $install"
+            echo "vcvars: $vc"
+            cmd //c "\"$(cygpath -w "$vc")\" >nul && set" | tr -d '\r' > vcenv.txt
+            # Bring the MSVC environment into this shell.
+            while IFS='=' read -r key value; do
+              if [ -n "$key" ] && [ "$key" != "$value" ]; then
+                echo "$key=$value" >> "$GITHUB_ENV"
+              fi
+            done < vcenv.txt
+            args+=(-G "Ninja Multi-Config")
+          else
+            echo "no Visual Studio toolset found; trying Visual Studio 17 2022"
+            args+=(-G "Visual Studio 17 2022" -A x64)
+          fi
+
+          cmake "${args[@]}" 2>&1 | tee configure.log
 
       - name: Report configure error
         if: failure()
