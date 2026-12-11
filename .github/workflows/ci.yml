@@ -189,8 +189,14 @@ jobs:
             exe="build/rt/bin/tests/Release/AetherTests_$suite.exe"
             [ -f "$exe" ] || exe="build/rt/bin/tests/AetherTests_$suite.exe"
             echo "--- $exe" | tee -a ctest.log
-            if ! "$exe" --reporter compact 2>&1 | tee -a ctest.log; then
-              echo "::error::AetherTests_$suite failed (exit $?)"
+            # --success shows which case passed last, which localises a crash.
+            "$exe" --reporter compact --success > "raw_$suite.log" 2>&1
+            rc=$?
+            cat "raw_$suite.log" >> ctest.log
+            if [ $rc -ne 0 ]; then
+              echo "::error::AetherTests_$suite exited with code $rc"
+              echo "--- last 15 lines of raw_$suite.log ---" >> ctest.log
+              tail -15 "raw_$suite.log" >> ctest.log
               status=1
             fi
           done
