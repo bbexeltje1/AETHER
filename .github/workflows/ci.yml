@@ -178,7 +178,25 @@ jobs:
 
       - name: Run all test suites
         shell: bash
-        run: ctest --test-dir build/rt -C Release --output-on-failure
+        run: |
+          set -o pipefail
+          ctest --test-dir build/rt -C Release --output-on-failure 2>&1 | tee ctest.log
+
+      # The Actions log is not readable through the API, so a failure is
+      # re-emitted as annotations. This is how the MSVC-specific test failures
+      # become diagnosable without a Windows machine.
+      - name: Report test failures
+        if: failure()
+        shell: bash
+        run: |
+          if [ -f ctest.log ]; then
+            grep -E "Failed|failed|FAILED|assertion|with expansion|REQUIRE|error:" ctest.log \
+              | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            echo "::error::---- last 30 lines ----"
+            tail -30 ctest.log | while IFS= read -r line; do echo "::error::$line"; done
+          else
+            echo "::error::no ctest.log was produced"
+          fi
 
       - name: Game self-test
         shell: bash
