@@ -34,6 +34,25 @@ Early foundation. What actually works today (verified by automated tests):
 
 See [ROADMAP.md](ROADMAP.md) for the detailed, honest status of every phase.
 
+## Quick start (Windows)
+
+```bat
+git pull
+run.bat
+```
+
+`run.bat` finds a compiler, configures and builds `build\win`, runs the tests,
+simulates ten minutes of world time, renders five frames of the outpost into
+`output\` and opens them. It is idempotent: run it again after a `git pull` and it
+only rebuilds what changed. Delete `build\win` to force a clean build.
+
+It needs CMake and a C++ compiler. If either is missing it prints the exact
+`winget` command to install it and exits without a cryptic error. Everything else
+is vendored, so no network access is required.
+
+There is no game window yet — see the roadmap. "Running the game" today means the
+fixed-step world simulation plus offline frames.
+
 ## Build
 
 Requires CMake >= 3.24 and a C++20 compiler. All dependencies are vendored under

@@ -7,6 +7,12 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **`run.bat` (Windows one-step build and run)**: finds CMake and a C++ compiler,
+  configures and builds `build\win`, runs the test suite, simulates ten minutes of
+  world time, renders five reference frames into `output\` and opens them. Missing
+  prerequisites produce an install command rather than a cryptic CMake error, and
+  re-running after a pull is incremental. Paired with `.gitattributes` rules that
+  keep `*.bat` at CRLF, since LF-only batch files break `goto` and labels.
 - **Software renderer** (`AetherEngine`): complete offline renderer with no GPU,
   window or external image library. Perspective camera with look-at and
   projection matrices; edge-function triangle rasteriser with barycentric

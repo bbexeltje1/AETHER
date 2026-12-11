@@ -1,11 +1,10 @@
 // AETHER: OUTPOST entry point.
 //
-// Milestone 2 state: the engine boots, loads configuration, generates terrain
-// and the outpost's electrical network, then runs a real fixed-step simulation.
-// Rendering is not implemented yet -- this is honest about that: the game runs a
-// headless simulation and reports what the simulation did. `--simulate SECONDS`
-// runs a deterministic session and prints a report; `--selftest` runs assertions
-// and exits non-zero on failure (used by CI on machines without a GPU).
+// The engine boots, loads configuration, generates terrain and the outpost, and
+// runs a real fixed-step simulation. Rendering is offline: `--render PATH.png`
+// runs the same simulation and rasterises one frame with the software renderer,
+// which needs no GPU, window or display. `--simulate SECONDS` prints a report;
+// `--selftest` runs assertions and exits non-zero on failure (used by CI).
 
 #include <Aether/Core/Log.h>
 #include <Aether/Core/Platform.h>
@@ -548,7 +547,7 @@ int main(int argc, char** argv) {
     std::printf("ground at spawn    : %.2f m\n", terrain.height_at_world(pad_x, pad_z));
     std::printf("============================================\n");
     std::printf(
-        "Note: rendering is not implemented yet, so this build runs the simulation\n"
-        "headless. See ROADMAP.md phase 1.\n");
+        "Note: frames are rendered offline with the built-in software renderer.\n"
+        "Run with --render PATH.png to write one (see Docs/RENDERING.md).\n");
     return 0;
 }
