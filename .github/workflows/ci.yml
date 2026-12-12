@@ -193,10 +193,14 @@ jobs:
           # to a whole tag.
           coreexe="build/rt/bin/tests/AetherTests_Core.exe"
           if [ -f "$coreexe" ]; then
-            "$coreexe" --list-tests 2>/dev/null | grep -A1 "^  " | grep -v "^--" \
-              | head -40 | tee core_list.txt
-            # Run each test by exact name.
-            grep -E "^  " core_list.txt | sed 's/^  //' | while IFS= read -r tname; do
+            # --list-tests prints "  <name>" followed by "      [tags]".
+            # Keep only lines indented exactly two spaces, which are the names.
+            "$coreexe" --list-tests 2>/dev/null \
+              | grep -E "^  [^ ]" | sed 's/^  //' > core_list.txt || true
+            echo "--- $(wc -l < core_list.txt) cases ---"
+            head -30 core_list.txt | tee -a ctest.log
+            while IFS= read -r tname; do
+              [ -n "$tname" ] || continue
               set +e
               "$coreexe" "$tname" --reporter compact > one.log 2>&1
               rc=$?
