@@ -1,0 +1,1051 @@
+// Dear ImGui: standalone example application for SDL3 + Vulkan
+
+// Learn about Dear ImGui:
+// - FAQ                  https://dearimgui.com/faq
+// - Getting Started      https://dearimgui.com/getting-started
+// - Documentation        https://dearimgui.com/docs (same as your local docs/ folder).
+// - Introduction, links and more at the top of imgui.cpp
+
+// Important note to the reader who wish to integrate imgui_impl_vulkan.cpp/.h in their own engine/app.
+// - Common ImGui_ImplVulkan_XXX functions and structures are used to interface with imgui_impl_vulkan.cpp/.h.
+//   You will use those if you want to use this rendering backend in your engine/app.
+// - Helper ImGui_ImplVulkanH_XXX functions and structures are only used by this example (main.cpp) and by
+//   the backend itself (imgui_impl_vulkan.cpp), but should PROBABLY NOT be used by your own engine/app code.
+// Read comments in imgui_impl_vulkan.h.
+
+#include "imgui.h"
+#include "imgui_impl_sdl3.h"
+#include "imgui_impl_vulkan.h"
+#ifdef IMGUI_IMPL_VULKAN_USE_VOLK
+#include <volk.h>
+#endif
+#include <Aether/Renderer/VulkanBootstrap.h>
+#include <vk_mem_alloc.h>
+#include <vector>
+#include <functional>
+#include <stdio.h>          // printf, fprintf
+#include <stdlib.h>         // abort
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include <cstring>
+#include <cmath>
+#include <fstream>
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <unordered_map>
+#include <unordered_set>
+#include <glm/glm.hpp>
+
+// This example doesn't compile with Emscripten yet! Awaiting SDL3 support.
+#ifdef __EMSCRIPTEN__
+#include "../libs/emscripten/emscripten_mainloop_stub.h"
+#endif
+
+//#define APP_USE_UNLIMITED_FRAME_RATE
+#ifndef NDEBUG
+#define APP_USE_VULKAN_DEBUG_REPORT
+static VkDebugReportCallbackEXT g_DebugReport = VK_NULL_HANDLE;
+#endif
+
+// Data
+static VkAllocationCallbacks*   g_Allocator = nullptr;
+static VkInstance               g_Instance = VK_NULL_HANDLE;
+static VkPhysicalDevice         g_PhysicalDevice = VK_NULL_HANDLE;
+static VkDevice                 g_Device = VK_NULL_HANDLE;
+static uint32_t                 g_QueueFamily = (uint32_t)-1;
+static VkQueue                  g_Queue = VK_NULL_HANDLE;
+static VkPipelineCache          g_PipelineCache = VK_NULL_HANDLE;
+static VkDescriptorPool         g_DescriptorPool = VK_NULL_HANDLE;
+static VmaAllocator              g_VmaAllocator = VK_NULL_HANDLE;
+
+static ImGui_ImplVulkanH_Window g_MainWindowData;
+static uint32_t                 g_MinImageCount = 2;
+static bool                     g_SwapChainRebuild = false;
+
+struct TerrainGpuPatch {
+    VkBuffer vertex_buffer = VK_NULL_HANDLE;
+    VmaAllocation vertex_allocation = VK_NULL_HANDLE;
+    VkBuffer index_buffer = VK_NULL_HANDLE;
+    VmaAllocation index_allocation = VK_NULL_HANDLE;
+    uint32_t index_count = 0;
+    uint64_t id = 0;
+    uint64_t last_used_frame = 0;
+    std::array<double, 3> origin_world_m{};
+};
+
+struct TerrainPushConstants {
+    glm::mat4 view_projection{1.0f};
+    glm::vec4 patch_origin_relative_m{0.0f};
+    glm::vec4 light_direction_and_height_scale{0.0f};
+};
+
+static VkPipeline g_TerrainPipeline = VK_NULL_HANDLE;
+static VkPipelineLayout g_TerrainPipelineLayout = VK_NULL_HANDLE;
+static std::unordered_map<uint64_t, TerrainGpuPatch> g_TerrainGpuPatches;
+static std::vector<uint64_t> g_TerrainDrawPatchIds;
+static std::vector<uint64_t> g_TerrainUploadCompletions;
+static bool g_CameraMouseLook = false;
+static uint64_t g_TerrainFrameSerial = 0;
+static float g_TerrainCameraDistanceM = 0.0f;
+static float g_TerrainPlanetRadiusM = 0.0f;
+static float g_TerrainReliefM = 1.0f;
+static aether::render::VulkanCameraState g_CameraState;
+
+#ifdef APP_USE_VULKAN_DEBUG_REPORT
+static bool                     g_DebugReportEnabled = false;
+#endif
+
+static void check_vk_result(VkResult err)
+{
+    if (err == VK_SUCCESS)
+        return;
+    fprintf(stderr, "[vulkan] Error: VkResult = %d\n", err);
+    if (err < 0)
+        abort();
+}
+
+#ifdef APP_USE_VULKAN_DEBUG_REPORT
+static VKAPI_ATTR VkBool32 VKAPI_CALL debug_report(VkDebugReportFlagsEXT flags, VkDebugReportObjectTypeEXT objectType, uint64_t object, size_t location, int32_t messageCode, const char* pLayerPrefix, const char* pMessage, void* pUserData)
+{
+    (void)flags; (void)object; (void)location; (void)messageCode; (void)pUserData; (void)pLayerPrefix; // Unused arguments
+    fprintf(stderr, "[vulkan] Debug report from ObjectType: %i\nMessage: %s\n\n", objectType, pMessage);
+    return VK_FALSE;
+}
+#endif // APP_USE_VULKAN_DEBUG_REPORT
+
+static bool IsExtensionAvailable(const ImVector<VkExtensionProperties>& properties, const char* extension)
+{
+    for (const VkExtensionProperties& p : properties)
+        if (strcmp(p.extensionName, extension) == 0)
+            return true;
+    return false;
+}
+
+static void SetupVulkan(ImVector<const char*> instance_extensions)
+{
+    VkResult err;
+#ifdef IMGUI_IMPL_VULKAN_USE_VOLK
+    err = volkInitialize();
+    check_vk_result(err);
+#endif
+
+    // Create Vulkan Instance
+    {
+        VkApplicationInfo application_info = {};
+        application_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        application_info.pApplicationName = "AETHER Planetary Sandbox";
+        application_info.applicationVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
+        application_info.pEngineName = "AETHER Engine";
+        application_info.engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
+        application_info.apiVersion = VK_API_VERSION_1_1;
+
+        VkInstanceCreateInfo create_info = {};
+        create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        create_info.pApplicationInfo = &application_info;
+
+        // Enumerate available extensions
+        uint32_t properties_count;
+        ImVector<VkExtensionProperties> properties;
+        vkEnumerateInstanceExtensionProperties(nullptr, &properties_count, nullptr);
+        properties.resize(properties_count);
+        err = vkEnumerateInstanceExtensionProperties(nullptr, &properties_count, properties.Data);
+        check_vk_result(err);
+
+        // Enable required extensions
+        if (IsExtensionAvailable(properties, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+            instance_extensions.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+#ifdef VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
+        if (IsExtensionAvailable(properties, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+        {
+            instance_extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+            create_info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        }
+#endif
+
+        // Validation is enabled only when both the Khronos layer and debug-report
+        // extension are available; release/dev machines without them still boot.
+#ifdef APP_USE_VULKAN_DEBUG_REPORT
+        uint32_t layer_count = 0;
+        ImVector<VkLayerProperties> layers;
+        vkEnumerateInstanceLayerProperties(&layer_count, nullptr);
+        layers.resize(layer_count);
+        vkEnumerateInstanceLayerProperties(&layer_count, layers.Data);
+        bool validation_layer_available = false;
+        for (const VkLayerProperties& layer : layers)
+            if (strcmp(layer.layerName, "VK_LAYER_KHRONOS_validation") == 0)
+                validation_layer_available = true;
+        if (validation_layer_available && IsExtensionAvailable(properties, VK_EXT_DEBUG_REPORT_EXTENSION_NAME))
+        {
+            static const char* validation_layers[] = { "VK_LAYER_KHRONOS_validation" };
+            create_info.enabledLayerCount = 1;
+            create_info.ppEnabledLayerNames = validation_layers;
+            instance_extensions.push_back(VK_EXT_DEBUG_REPORT_EXTENSION_NAME);
+            g_DebugReportEnabled = true;
+            fprintf(stdout, "[vulkan] Khronos validation enabled\n");
+        }
+        else
+        {
+            fprintf(stdout, "[vulkan] validation layer unavailable; continuing without it\n");
+        }
+#endif
+
+        // Create Vulkan Instance
+        create_info.enabledExtensionCount = (uint32_t)instance_extensions.Size;
+        create_info.ppEnabledExtensionNames = instance_extensions.Data;
+        err = vkCreateInstance(&create_info, g_Allocator, &g_Instance);
+        check_vk_result(err);
+#ifdef IMGUI_IMPL_VULKAN_USE_VOLK
+        volkLoadInstance(g_Instance);
+#endif
+
+        // Setup the debug report callback
+#ifdef APP_USE_VULKAN_DEBUG_REPORT
+        if (g_DebugReportEnabled)
+        {
+        auto f_vkCreateDebugReportCallbackEXT = (PFN_vkCreateDebugReportCallbackEXT)vkGetInstanceProcAddr(g_Instance, "vkCreateDebugReportCallbackEXT");
+        IM_ASSERT(f_vkCreateDebugReportCallbackEXT != nullptr);
+        VkDebugReportCallbackCreateInfoEXT debug_report_ci = {};
+        debug_report_ci.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+        debug_report_ci.flags = VK_DEBUG_REPORT_ERROR_BIT_EXT | VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_PERFORMANCE_WARNING_BIT_EXT;
+        debug_report_ci.pfnCallback = debug_report;
+        debug_report_ci.pUserData = nullptr;
+        err = f_vkCreateDebugReportCallbackEXT(g_Instance, &debug_report_ci, g_Allocator, &g_DebugReport);
+        check_vk_result(err);
+        }
+#endif
+    }
+
+    // Select Physical Device (GPU)
+    g_PhysicalDevice = ImGui_ImplVulkanH_SelectPhysicalDevice(g_Instance);
+    IM_ASSERT(g_PhysicalDevice != VK_NULL_HANDLE);
+
+    // Select graphics queue family
+    g_QueueFamily = ImGui_ImplVulkanH_SelectQueueFamilyIndex(g_PhysicalDevice);
+    IM_ASSERT(g_QueueFamily != (uint32_t)-1);
+
+    // Create Logical Device (with 1 queue)
+    {
+        ImVector<const char*> device_extensions;
+        device_extensions.push_back("VK_KHR_swapchain");
+
+        // Enumerate physical device extension
+        uint32_t properties_count;
+        ImVector<VkExtensionProperties> properties;
+        vkEnumerateDeviceExtensionProperties(g_PhysicalDevice, nullptr, &properties_count, nullptr);
+        properties.resize(properties_count);
+        vkEnumerateDeviceExtensionProperties(g_PhysicalDevice, nullptr, &properties_count, properties.Data);
+        if (!IsExtensionAvailable(properties, VK_KHR_SWAPCHAIN_EXTENSION_NAME))
+        {
+            fprintf(stderr, "Selected Vulkan device does not support VK_KHR_swapchain.\\n");
+            exit(EXIT_FAILURE);
+        }
+#ifdef VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+        if (IsExtensionAvailable(properties, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME))
+            device_extensions.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
+#endif
+
+        const float queue_priority[] = { 1.0f };
+        VkDeviceQueueCreateInfo queue_info[1] = {};
+        queue_info[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queue_info[0].queueFamilyIndex = g_QueueFamily;
+        queue_info[0].queueCount = 1;
+        queue_info[0].pQueuePriorities = queue_priority;
+        VkDeviceCreateInfo create_info = {};
+        create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        create_info.queueCreateInfoCount = sizeof(queue_info) / sizeof(queue_info[0]);
+        create_info.pQueueCreateInfos = queue_info;
+        create_info.enabledExtensionCount = (uint32_t)device_extensions.Size;
+        create_info.ppEnabledExtensionNames = device_extensions.Data;
+        err = vkCreateDevice(g_PhysicalDevice, &create_info, g_Allocator, &g_Device);
+        check_vk_result(err);
+        volkLoadDevice(g_Device);
+        vkGetDeviceQueue(g_Device, g_QueueFamily, 0, &g_Queue);
+
+        VmaAllocatorCreateInfo allocator_info = {};
+        allocator_info.instance = g_Instance;
+        allocator_info.physicalDevice = g_PhysicalDevice;
+        allocator_info.device = g_Device;
+        allocator_info.vulkanApiVersion = VK_API_VERSION_1_1;
+        VmaVulkanFunctions vma_functions{};
+        err = vmaImportVulkanFunctionsFromVolk(&allocator_info, &vma_functions);
+        check_vk_result(err);
+        allocator_info.pVulkanFunctions = &vma_functions;
+        err = vmaCreateAllocator(&allocator_info, &g_VmaAllocator);
+        check_vk_result(err);
+    }
+
+    // Create Descriptor Pool
+    // If you wish to load e.g. additional textures you may need to alter pools sizes and maxSets.
+    {
+        VkDescriptorPoolSize pool_sizes[] =
+        {
+            { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE },
+            { VK_DESCRIPTOR_TYPE_SAMPLER, IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE },
+        };
+        VkDescriptorPoolCreateInfo pool_info = {};
+        pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        pool_info.maxSets = 0;
+        for (VkDescriptorPoolSize& pool_size : pool_sizes)
+            pool_info.maxSets += pool_size.descriptorCount;
+        pool_info.poolSizeCount = (uint32_t)IM_COUNTOF(pool_sizes);
+        pool_info.pPoolSizes = pool_sizes;
+        err = vkCreateDescriptorPool(g_Device, &pool_info, g_Allocator, &g_DescriptorPool);
+        check_vk_result(err);
+    }
+}
+
+// All the ImGui_ImplVulkanH_XXX structures/functions are optional helpers used by the demo.
+// Your real engine/app may not use them.
+static void SetupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int width, int height)
+{
+    // Check for WSI support
+    VkBool32 res;
+    vkGetPhysicalDeviceSurfaceSupportKHR(g_PhysicalDevice, g_QueueFamily, surface, &res);
+    if (res != VK_TRUE)
+    {
+        fprintf(stderr, "Error no WSI support on physical device 0\n");
+        exit(-1);
+    }
+
+    // Select Surface Format
+    const VkFormat requestSurfaceImageFormat[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8_UNORM, VK_FORMAT_R8G8B8_UNORM };
+    const VkColorSpaceKHR requestSurfaceColorSpace = VK_COLORSPACE_SRGB_NONLINEAR_KHR;
+    wd->Surface = surface;
+    wd->SurfaceFormat = ImGui_ImplVulkanH_SelectSurfaceFormat(g_PhysicalDevice, wd->Surface, requestSurfaceImageFormat, (size_t)IM_COUNTOF(requestSurfaceImageFormat), requestSurfaceColorSpace);
+
+    // Select Present Mode
+#ifdef APP_USE_UNLIMITED_FRAME_RATE
+    VkPresentModeKHR present_modes[] = { VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_FIFO_KHR };
+#else
+    VkPresentModeKHR present_modes[] = { VK_PRESENT_MODE_FIFO_KHR };
+#endif
+    wd->PresentMode = ImGui_ImplVulkanH_SelectPresentMode(g_PhysicalDevice, wd->Surface, &present_modes[0], IM_COUNTOF(present_modes));
+    //printf("[vulkan] Selected PresentMode = %d\n", wd->PresentMode);
+
+    // Create SwapChain, RenderPass, Framebuffer, etc.
+    IM_ASSERT(g_MinImageCount >= 2);
+    ImGui_ImplVulkanH_CreateOrResizeWindow(g_Instance, g_PhysicalDevice, g_Device, wd, g_QueueFamily, g_Allocator, width, height, g_MinImageCount, 0);
+}
+
+static void CleanupVulkan()
+{
+    vkDestroyDescriptorPool(g_Device, g_DescriptorPool, g_Allocator);
+
+#ifdef APP_USE_VULKAN_DEBUG_REPORT
+    // Remove the debug report callback
+    if (g_DebugReportEnabled)
+    {
+    auto f_vkDestroyDebugReportCallbackEXT = (PFN_vkDestroyDebugReportCallbackEXT)vkGetInstanceProcAddr(g_Instance, "vkDestroyDebugReportCallbackEXT");
+    f_vkDestroyDebugReportCallbackEXT(g_Instance, g_DebugReport, g_Allocator);
+    }
+#endif // APP_USE_VULKAN_DEBUG_REPORT
+
+    if (g_VmaAllocator != VK_NULL_HANDLE)
+        vmaDestroyAllocator(g_VmaAllocator);
+    vkDestroyDevice(g_Device, g_Allocator);
+    vkDestroyInstance(g_Instance, g_Allocator);
+}
+
+static void CleanupVulkanWindow(ImGui_ImplVulkanH_Window* wd)
+{
+    ImGui_ImplVulkanH_DestroyWindow(g_Instance, g_Device, wd, g_Allocator);
+    vkDestroySurfaceKHR(g_Instance, wd->Surface, g_Allocator);
+}
+
+static std::vector<char> ReadShaderFile(const char* path)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) return {};
+    const std::streamsize size = file.tellg();
+    if (size <= 0 || size % 4 != 0) return {};
+    std::vector<char> bytes(static_cast<size_t>(size));
+    file.seekg(0);
+    if (!file.read(bytes.data(), size)) return {};
+    return bytes;
+}
+
+static VkShaderModule CreateShaderModule(const std::vector<char>& bytes)
+{
+    if (bytes.empty()) return VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = bytes.size();
+    info.pCode = reinterpret_cast<const uint32_t*>(bytes.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(g_Device, &info, g_Allocator, &module) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return module;
+}
+
+static bool CreateTerrainGpuBuffer(const void* data, VkDeviceSize bytes,
+                                   VkBufferUsageFlags usage,
+                                   VkBuffer* buffer, VmaAllocation* allocation)
+{
+    if (bytes == 0 || data == nullptr) return false;
+    VkBufferCreateInfo buffer_info{};
+    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_info.size = bytes;
+    buffer_info.usage = usage;
+    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo allocation_info{};
+    allocation_info.usage = VMA_MEMORY_USAGE_AUTO;
+    allocation_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                            VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo mapped{};
+    if (vmaCreateBuffer(g_VmaAllocator, &buffer_info, &allocation_info,
+                        buffer, allocation, &mapped) != VK_SUCCESS)
+        return false;
+    if (mapped.pMappedData == nullptr) {
+        vmaDestroyBuffer(g_VmaAllocator, *buffer, *allocation);
+        *buffer = VK_NULL_HANDLE;
+        *allocation = VK_NULL_HANDLE;
+        return false;
+    }
+    std::memcpy(mapped.pMappedData, data, static_cast<size_t>(bytes));
+    vmaFlushAllocation(g_VmaAllocator, *allocation, 0, bytes);
+    return true;
+}
+
+static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& scene,
+                                   VkRenderPass render_pass)
+{
+    const auto vert_bytes = ReadShaderFile(AETHER_TERRAIN_VERT_SPV);
+    const auto frag_bytes = ReadShaderFile(AETHER_TERRAIN_FRAG_SPV);
+    VkShaderModule vert = CreateShaderModule(vert_bytes);
+    VkShaderModule frag = CreateShaderModule(frag_bytes);
+    if (vert == VK_NULL_HANDLE || frag == VK_NULL_HANDLE) {
+        fprintf(stderr, "AETHER: failed to load compiled terrain SPIR-V shaders.\n");
+        if (vert != VK_NULL_HANDLE) vkDestroyShaderModule(g_Device, vert, g_Allocator);
+        if (frag != VK_NULL_HANDLE) vkDestroyShaderModule(g_Device, frag, g_Allocator);
+        return false;
+    }
+
+    VkPushConstantRange push_range{};
+    push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    push_range.offset = 0;
+    push_range.size = sizeof(TerrainPushConstants);
+    VkPipelineLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout_info.pushConstantRangeCount = 1;
+    layout_info.pPushConstantRanges = &push_range;
+    VkResult result = vkCreatePipelineLayout(g_Device, &layout_info, g_Allocator,
+                                             &g_TerrainPipelineLayout);
+    if (result != VK_SUCCESS) {
+        vkDestroyShaderModule(g_Device, vert, g_Allocator);
+        vkDestroyShaderModule(g_Device, frag, g_Allocator);
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vert;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = frag;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription binding{};
+    binding.binding = 0;
+    binding.stride = sizeof(aether::render::VulkanTerrainVertex);
+    binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+    VkVertexInputAttributeDescription attributes[4]{};
+    attributes[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                     static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, position_local_m))};
+    attributes[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                     static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, normal))};
+    attributes[2] = {2, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                     static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, direction))};
+    attributes[3] = {3, 0, VK_FORMAT_R32_SFLOAT,
+                     static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, normalized_height))};
+    VkPipelineVertexInputStateCreateInfo vertex_input{};
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vertex_input.vertexBindingDescriptionCount = 1;
+    vertex_input.pVertexBindingDescriptions = &binding;
+    vertex_input.vertexAttributeDescriptionCount = 4;
+    vertex_input.pVertexAttributeDescriptions = attributes;
+
+    VkPipelineInputAssemblyStateCreateInfo assembly{};
+    assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{};
+    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport.viewportCount = 1;
+    viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_BACK_BIT;
+    raster.frontFace = VK_FRONT_FACE_CLOCKWISE; // Vulkan viewport Y points down.
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample{};
+    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState blend_attachment{};
+    blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &blend_attachment;
+    VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{};
+    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = dynamic_states;
+    VkGraphicsPipelineCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pipeline_info.stageCount = 2;
+    pipeline_info.pStages = stages;
+    pipeline_info.pVertexInputState = &vertex_input;
+    pipeline_info.pInputAssemblyState = &assembly;
+    pipeline_info.pViewportState = &viewport;
+    pipeline_info.pRasterizationState = &raster;
+    pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pColorBlendState = &blend;
+    pipeline_info.pDynamicState = &dynamic;
+    pipeline_info.layout = g_TerrainPipelineLayout;
+    pipeline_info.renderPass = render_pass;
+    pipeline_info.subpass = 0;
+    result = vkCreateGraphicsPipelines(g_Device, g_PipelineCache, 1, &pipeline_info,
+                                       g_Allocator, &g_TerrainPipeline);
+    vkDestroyShaderModule(g_Device, vert, g_Allocator);
+    vkDestroyShaderModule(g_Device, frag, g_Allocator);
+    if (result != VK_SUCCESS) return false;
+
+    g_TerrainCameraDistanceM = scene.camera_distance_m;
+    g_CameraState = scene.camera;
+    g_TerrainPlanetRadiusM = scene.planet_radius_m;
+    g_TerrainReliefM = std::max(scene.relief_m, 1.0f);
+    for (const auto& patch : scene.patches) {
+        TerrainGpuPatch gpu{};
+        gpu.index_count = static_cast<uint32_t>(patch.indices.size());
+        gpu.id = patch.id;
+        gpu.last_used_frame = g_TerrainFrameSerial;
+        gpu.origin_world_m = patch.origin_world_m;
+        if (!CreateTerrainGpuBuffer(patch.vertices.data(),
+                                    patch.vertices.size() * sizeof(aether::render::VulkanTerrainVertex),
+                                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                    &gpu.vertex_buffer, &gpu.vertex_allocation) ||
+            !CreateTerrainGpuBuffer(patch.indices.data(),
+                                    patch.indices.size() * sizeof(uint32_t),
+                                    VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                    &gpu.index_buffer, &gpu.index_allocation)) {
+            if (gpu.vertex_buffer != VK_NULL_HANDLE)
+                vmaDestroyBuffer(g_VmaAllocator, gpu.vertex_buffer, gpu.vertex_allocation);
+            if (gpu.index_buffer != VK_NULL_HANDLE)
+                vmaDestroyBuffer(g_VmaAllocator, gpu.index_buffer, gpu.index_allocation);
+            return false;
+        }
+        g_TerrainGpuPatches.insert_or_assign(gpu.id, gpu);
+        g_TerrainDrawPatchIds.push_back(gpu.id);
+    }
+    return true;
+}
+
+static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
+{
+    ++g_TerrainFrameSerial;
+    constexpr size_t kMaxResidentGpuPatches = 512;
+    std::unordered_set<uint64_t> visible(scene.visible_patch_ids.begin(), scene.visible_patch_ids.end());
+    bool waited_for_gpu = false;
+
+    for (const auto& patch : scene.patches) {
+        if (patch.id == 0) continue;
+        auto existing = g_TerrainGpuPatches.find(patch.id);
+        if (existing != g_TerrainGpuPatches.end()) {
+            g_TerrainUploadCompletions.push_back(patch.id);
+            continue;
+        }
+        if (g_TerrainGpuPatches.size() >= kMaxResidentGpuPatches) {
+            auto victim = g_TerrainGpuPatches.end();
+            for (auto it = g_TerrainGpuPatches.begin(); it != g_TerrainGpuPatches.end(); ++it) {
+                if (visible.contains(it->first) ||
+                    std::find(g_TerrainDrawPatchIds.begin(), g_TerrainDrawPatchIds.end(), it->first) !=
+                        g_TerrainDrawPatchIds.end()) continue;
+                if (victim == g_TerrainGpuPatches.end() ||
+                    it->second.last_used_frame < victim->second.last_used_frame) victim = it;
+            }
+            if (victim == g_TerrainGpuPatches.end()) continue;
+            // GPU buffers referenced by submitted command buffers may not be
+            // destroyed until every swapchain frame fence that could reference
+            // them has signaled. This path is only reached after the cache fills.
+            if (!waited_for_gpu) {
+                for (uint32_t i = 0; i < g_MainWindowData.ImageCount; ++i) {
+                    ImGui_ImplVulkanH_Frame& frame = g_MainWindowData.Frames[i];
+                    if (frame.Fence != VK_NULL_HANDLE)
+                        check_vk_result(vkWaitForFences(g_Device, 1, &frame.Fence, VK_TRUE, UINT64_MAX));
+                }
+                waited_for_gpu = true;
+            }
+            vmaDestroyBuffer(g_VmaAllocator, victim->second.vertex_buffer, victim->second.vertex_allocation);
+            vmaDestroyBuffer(g_VmaAllocator, victim->second.index_buffer, victim->second.index_allocation);
+            g_TerrainGpuPatches.erase(victim);
+        }
+
+        TerrainGpuPatch gpu{};
+        gpu.id = patch.id;
+        gpu.last_used_frame = g_TerrainFrameSerial;
+        gpu.index_count = static_cast<uint32_t>(patch.indices.size());
+        gpu.origin_world_m = patch.origin_world_m;
+        if (!CreateTerrainGpuBuffer(patch.vertices.data(),
+                patch.vertices.size() * sizeof(aether::render::VulkanTerrainVertex),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &gpu.vertex_buffer, &gpu.vertex_allocation) ||
+            !CreateTerrainGpuBuffer(patch.indices.data(), patch.indices.size() * sizeof(uint32_t),
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &gpu.index_buffer, &gpu.index_allocation)) {
+            if (gpu.vertex_buffer != VK_NULL_HANDLE)
+                vmaDestroyBuffer(g_VmaAllocator, gpu.vertex_buffer, gpu.vertex_allocation);
+            if (gpu.index_buffer != VK_NULL_HANDLE)
+                vmaDestroyBuffer(g_VmaAllocator, gpu.index_buffer, gpu.index_allocation);
+            fprintf(stderr, "AETHER: failed to upload streamed terrain patch %llu.\\n",
+                    static_cast<unsigned long long>(patch.id));
+            continue;
+        }
+        g_TerrainGpuPatches.emplace(gpu.id, gpu);
+        g_TerrainUploadCompletions.push_back(gpu.id);
+    }
+
+    bool complete_visible_set = !scene.visible_patch_ids.empty();
+    for (const uint64_t id : scene.visible_patch_ids) {
+        const auto found = g_TerrainGpuPatches.find(id);
+        if (found == g_TerrainGpuPatches.end()) {
+            complete_visible_set = false;
+            break;
+        }
+        found->second.last_used_frame = g_TerrainFrameSerial;
+    }
+    // Atomically replace the prior complete draw set only when every visible
+    // patch is resident. A new LOD level therefore cannot cause holes mid-upload.
+    if (complete_visible_set)
+        g_TerrainDrawPatchIds = scene.visible_patch_ids;
+    else if (g_TerrainDrawPatchIds.empty() && scene.visible_patch_ids.empty()) {
+        for (const auto& [id, gpu] : g_TerrainGpuPatches) {
+            (void)gpu;
+            g_TerrainDrawPatchIds.push_back(id);
+        }
+    }
+}
+
+static void RenderTerrain(VkCommandBuffer command_buffer, uint32_t width, uint32_t height)
+{
+    if (g_TerrainPipeline == VK_NULL_HANDLE || width == 0 || height == 0) return;
+    const double camera_radius = std::sqrt(
+        g_CameraState.position_world_m[0] * g_CameraState.position_world_m[0] +
+        g_CameraState.position_world_m[1] * g_CameraState.position_world_m[1] +
+        g_CameraState.position_world_m[2] * g_CameraState.position_world_m[2]);
+    const float camera_distance = static_cast<float>(camera_radius);
+    const float altitude = std::max(0.1f, camera_distance - g_TerrainPlanetRadiusM - g_TerrainReliefM);
+    const float near_plane = std::max(0.1f, std::min(100.0f, altitude * 0.01f));
+    const float far_plane = camera_distance + g_TerrainPlanetRadiusM + g_TerrainReliefM * 2.0f;
+    const float f = 1.0f / std::tan(55.0f * 3.14159265358979323846f / 360.0f);
+    const float aspect = static_cast<float>(width) / static_cast<float>(height);
+    glm::mat4 projection(0.0f);
+    projection[0][0] = f / aspect;
+    projection[1][1] = -f; // Vulkan framebuffer Y axis.
+    projection[2][2] = far_plane / (near_plane - far_plane);
+    projection[2][3] = -1.0f;
+    projection[3][2] = (far_plane * near_plane) / (near_plane - far_plane);
+
+    const float cp = std::cos(g_CameraState.pitch_radians);
+    const glm::vec3 forward(std::sin(g_CameraState.yaw_radians) * cp,
+        std::sin(g_CameraState.pitch_radians), -std::cos(g_CameraState.yaw_radians) * cp);
+    const glm::vec3 right = glm::normalize(glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f)));
+    const glm::vec3 up = glm::normalize(glm::cross(right, forward));
+    glm::mat4 view_rotation(1.0f);
+    view_rotation[0][0] = right.x; view_rotation[1][0] = right.y; view_rotation[2][0] = right.z;
+    view_rotation[0][1] = up.x; view_rotation[1][1] = up.y; view_rotation[2][1] = up.z;
+    view_rotation[0][2] = -forward.x; view_rotation[1][2] = -forward.y; view_rotation[2][2] = -forward.z;
+    const glm::mat4 view_projection = projection * view_rotation;
+    const VkViewport vk_viewport{0.0f, 0.0f, static_cast<float>(width),
+                                 static_cast<float>(height), 0.0f, 1.0f};
+    const VkRect2D scissor{{0, 0}, {width, height}};
+    vkCmdSetViewport(command_buffer, 0, 1, &vk_viewport);
+    vkCmdSetScissor(command_buffer, 0, 1, &scissor);
+    vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, g_TerrainPipeline);
+    for (const uint64_t id : g_TerrainDrawPatchIds) {
+        const auto found = g_TerrainGpuPatches.find(id);
+        if (found == g_TerrainGpuPatches.end()) continue;
+        const TerrainGpuPatch& patch = found->second;
+        const VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(command_buffer, 0, 1, &patch.vertex_buffer, &offset);
+        vkCmdBindIndexBuffer(command_buffer, patch.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+        TerrainPushConstants constants{};
+        constants.view_projection = view_projection;
+        constants.patch_origin_relative_m = glm::vec4(
+            static_cast<float>(patch.origin_world_m[0] - g_CameraState.position_world_m[0]),
+            static_cast<float>(patch.origin_world_m[1] - g_CameraState.position_world_m[1]),
+            static_cast<float>(patch.origin_world_m[2] - g_CameraState.position_world_m[2]), 0.0f);
+        constants.light_direction_and_height_scale = glm::vec4(-0.4f, 0.7f, 0.5f,
+            1.0f / g_TerrainReliefM);
+        vkCmdPushConstants(command_buffer, g_TerrainPipelineLayout,
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+            sizeof(constants), &constants);
+        vkCmdDrawIndexed(command_buffer, patch.index_count, 1, 0, 0, 0);
+    }
+}
+
+static void DestroyTerrainResources()
+{
+    for (const auto& [id, patch] : g_TerrainGpuPatches) {
+        (void)id;
+        if (patch.vertex_buffer != VK_NULL_HANDLE)
+            vmaDestroyBuffer(g_VmaAllocator, patch.vertex_buffer, patch.vertex_allocation);
+        if (patch.index_buffer != VK_NULL_HANDLE)
+            vmaDestroyBuffer(g_VmaAllocator, patch.index_buffer, patch.index_allocation);
+    }
+    g_TerrainGpuPatches.clear();
+    g_TerrainDrawPatchIds.clear();
+    g_TerrainUploadCompletions.clear();
+    if (g_TerrainPipeline != VK_NULL_HANDLE) vkDestroyPipeline(g_Device, g_TerrainPipeline, g_Allocator);
+    if (g_TerrainPipelineLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(g_Device, g_TerrainPipelineLayout, g_Allocator);
+    g_TerrainPipeline = VK_NULL_HANDLE;
+    g_TerrainPipelineLayout = VK_NULL_HANDLE;
+}
+
+static void FrameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* draw_data)
+{
+    VkSemaphore image_acquired_semaphore  = wd->FrameSemaphores[wd->SemaphoreIndex].ImageAcquiredSemaphore;
+    VkSemaphore render_complete_semaphore = wd->FrameSemaphores[wd->SemaphoreIndex].RenderCompleteSemaphore;
+    VkResult err = vkAcquireNextImageKHR(g_Device, wd->Swapchain, UINT64_MAX, image_acquired_semaphore, VK_NULL_HANDLE, &wd->FrameIndex);
+    if (err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR)
+        g_SwapChainRebuild = true;
+    if (err == VK_ERROR_OUT_OF_DATE_KHR)
+        return;
+    if (err != VK_SUBOPTIMAL_KHR)
+        check_vk_result(err);
+
+    ImGui_ImplVulkanH_Frame* fd = &wd->Frames[wd->FrameIndex];
+    {
+        err = vkWaitForFences(g_Device, 1, &fd->Fence, VK_TRUE, UINT64_MAX);    // wait indefinitely instead of periodically checking
+        check_vk_result(err);
+
+        err = vkResetFences(g_Device, 1, &fd->Fence);
+        check_vk_result(err);
+    }
+    {
+        err = vkResetCommandPool(g_Device, fd->CommandPool, 0);
+        check_vk_result(err);
+        VkCommandBufferBeginInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        info.flags |= VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        err = vkBeginCommandBuffer(fd->CommandBuffer, &info);
+        check_vk_result(err);
+    }
+    {
+        VkRenderPassBeginInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        info.renderPass = wd->RenderPass;
+        info.framebuffer = fd->Framebuffer;
+        info.renderArea.extent.width = wd->Width;
+        info.renderArea.extent.height = wd->Height;
+        info.clearValueCount = 1;
+        info.pClearValues = &wd->ClearValue;
+        vkCmdBeginRenderPass(fd->CommandBuffer, &info, VK_SUBPASS_CONTENTS_INLINE);
+    }
+
+    // Opaque planetary terrain is recorded before the UI overlay.
+    RenderTerrain(fd->CommandBuffer, wd->Width, wd->Height);
+
+    // Record dear imgui primitives into command buffer
+    ImGui_ImplVulkan_RenderDrawData(draw_data, fd->CommandBuffer);
+
+    // Submit command buffer
+    vkCmdEndRenderPass(fd->CommandBuffer);
+    {
+        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkSubmitInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        info.waitSemaphoreCount = 1;
+        info.pWaitSemaphores = &image_acquired_semaphore;
+        info.pWaitDstStageMask = &wait_stage;
+        info.commandBufferCount = 1;
+        info.pCommandBuffers = &fd->CommandBuffer;
+        info.signalSemaphoreCount = 1;
+        info.pSignalSemaphores = &render_complete_semaphore;
+
+        err = vkEndCommandBuffer(fd->CommandBuffer);
+        check_vk_result(err);
+        err = vkQueueSubmit(g_Queue, 1, &info, fd->Fence);
+        check_vk_result(err);
+    }
+}
+
+static void FramePresent(ImGui_ImplVulkanH_Window* wd)
+{
+    if (g_SwapChainRebuild)
+        return;
+    VkSemaphore render_complete_semaphore = wd->FrameSemaphores[wd->SemaphoreIndex].RenderCompleteSemaphore;
+    VkPresentInfoKHR info = {};
+    info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    info.waitSemaphoreCount = 1;
+    info.pWaitSemaphores = &render_complete_semaphore;
+    info.swapchainCount = 1;
+    info.pSwapchains = &wd->Swapchain;
+    info.pImageIndices = &wd->FrameIndex;
+    VkResult err = vkQueuePresentKHR(g_Queue, &info);
+    if (err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR)
+        g_SwapChainRebuild = true;
+    if (err == VK_ERROR_OUT_OF_DATE_KHR)
+        return;
+    if (err != VK_SUBOPTIMAL_KHR)
+        check_vk_result(err);
+    wd->SemaphoreIndex = (wd->SemaphoreIndex + 1) % wd->SemaphoreCount; // Now we can use the next set of semaphores
+}
+
+static void UpdatePlanetCamera(double delta_seconds) {
+    if (delta_seconds <= 0.0) return;
+    const bool* keys = SDL_GetKeyboardState(nullptr);
+    const float cp = std::cos(g_CameraState.pitch_radians);
+    const glm::vec3 forward = glm::normalize(glm::vec3(std::sin(g_CameraState.yaw_radians) * cp,
+        std::sin(g_CameraState.pitch_radians), -std::cos(g_CameraState.yaw_radians) * cp));
+    const glm::vec3 right = glm::normalize(glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f)));
+    const glm::vec3 up = glm::normalize(glm::cross(right, forward));
+    glm::vec3 move(0.0f);
+    if (keys[SDL_SCANCODE_W]) move += forward;
+    if (keys[SDL_SCANCODE_S]) move -= forward;
+    if (keys[SDL_SCANCODE_D]) move += right;
+    if (keys[SDL_SCANCODE_A]) move -= right;
+    if (keys[SDL_SCANCODE_E]) move += up;
+    if (keys[SDL_SCANCODE_Q]) move -= up;
+    if (glm::dot(move, move) < 1e-8f) return;
+    move = glm::normalize(move);
+    const double x = g_CameraState.position_world_m[0], y = g_CameraState.position_world_m[1];
+    const double z = g_CameraState.position_world_m[2];
+    const double altitude = std::max(1.0, std::sqrt(x*x + y*y + z*z) - g_TerrainPlanetRadiusM);
+    double speed = std::max(10.0, altitude * 0.015);
+    if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) speed *= 4.0;
+    const double travel = speed * std::min(delta_seconds, 0.05);
+    g_CameraState.position_world_m[0] += static_cast<double>(move.x) * travel;
+    g_CameraState.position_world_m[1] += static_cast<double>(move.y) * travel;
+    g_CameraState.position_world_m[2] += static_cast<double>(move.z) * travel;
+    const double nx = g_CameraState.position_world_m[0], ny = g_CameraState.position_world_m[1];
+    const double nz = g_CameraState.position_world_m[2];
+    const double radius = std::sqrt(nx*nx + ny*ny + nz*nz);
+    const double minimum = static_cast<double>(g_TerrainPlanetRadiusM + g_TerrainReliefM + 2.0f);
+    if (radius < minimum && radius > 1e-6) {
+        const double scale = minimum / radius;
+        for (double& c : g_CameraState.position_world_m) c *= scale;
+    }
+}
+
+// Main code
+int aether::render::run_vulkan_window(
+    const char* title,
+    aether::render::VulkanTerrainScene terrain_scene,
+    const std::function<void(const aether::render::VulkanFrameStats&,
+        const aether::render::VulkanCameraState&, aether::render::VulkanTerrainScene&)>& draw_game_ui)
+{
+    // Setup SDL
+    // [If using SDL_MAIN_USE_CALLBACKS: all code below until the main loop starts would likely be your SDL_AppInit() function]
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
+    {
+        printf("Error: SDL_Init(): %s\n", SDL_GetError());
+        return 1;
+    }
+
+    // Create window with Vulkan graphics context
+    float main_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+    if (!std::isfinite(main_scale) || main_scale <= 0.0f) main_scale = 1.0f;
+    SDL_WindowFlags window_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    SDL_Window* window = SDL_CreateWindow(title, (int)(1280 * main_scale), (int)(800 * main_scale), window_flags);
+    if (window == nullptr)
+    {
+        printf("Error: SDL_CreateWindow(): %s\n", SDL_GetError());
+        return 1;
+    }
+
+    ImVector<const char*> extensions;
+    {
+        uint32_t sdl_extensions_count = 0;
+        const char* const* sdl_extensions = SDL_Vulkan_GetInstanceExtensions(&sdl_extensions_count);
+        for (uint32_t n = 0; n < sdl_extensions_count; n++)
+            extensions.push_back(sdl_extensions[n]);
+    }
+    SetupVulkan(extensions);
+
+    // Create Window Surface
+    VkSurfaceKHR surface;
+    VkResult err;
+    if (SDL_Vulkan_CreateSurface(window, g_Instance, g_Allocator, &surface) == 0)
+    {
+        printf("Failed to create Vulkan surface.\n");
+        return 1;
+    }
+
+    // Create Framebuffers
+    int w, h;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    ImGui_ImplVulkanH_Window* wd = &g_MainWindowData;
+    SetupVulkanWindow(wd, surface, w, h);
+    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    SDL_ShowWindow(window);
+
+    // Setup Dear ImGui context
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO(); (void)io;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;     // Enable Keyboard Controls
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;      // Enable Gamepad Controls
+
+    // Setup Dear ImGui style
+    ImGuiStyle& style = ImGui::GetStyle();
+    ImGui::StyleColorsDark();
+    //ImGui::StyleColorsLight();
+    //style.FontSizeBase = 16.0f;           // Default to 13.0f when unspecified, which allows crisp legacy font for non-4K screens.
+    style.FrameRounding = 3.0f;
+    style.GrabRounding = 3.0f;
+
+    // Setup scaling
+    style.ScaleAllSizes(main_scale);        // Bake a fixed style scale. (until we have a solution for dynamic style scaling, changing this requires resetting Style + calling this again)
+    style.FontScaleDpi = main_scale;        // Set initial font scale. (in docking branch: using io.ConfigDpiScaleFonts=true automatically overrides this for every window depending on the current monitor)
+
+    // Setup Platform/Renderer backends
+    ImGui_ImplSDL3_InitForVulkan(window);
+    ImGui_ImplVulkan_InitInfo init_info = {};
+    //init_info.ApiVersion = VK_API_VERSION_1_3;              // Pass in your value of VkApplicationInfo::apiVersion, otherwise will default to header version.
+    init_info.Instance = g_Instance;
+    init_info.PhysicalDevice = g_PhysicalDevice;
+    init_info.Device = g_Device;
+    init_info.QueueFamily = g_QueueFamily;
+    init_info.Queue = g_Queue;
+    init_info.PipelineCache = g_PipelineCache;
+    init_info.DescriptorPool = g_DescriptorPool;
+    init_info.MinImageCount = g_MinImageCount;
+    init_info.ImageCount = wd->ImageCount;
+    init_info.Allocator = g_Allocator;
+    init_info.PipelineInfoMain.RenderPass = wd->RenderPass;
+    init_info.PipelineInfoMain.Subpass = 0;
+    init_info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    init_info.CheckVkResultFn = check_vk_result;
+    ImGui_ImplVulkan_Init(&init_info);
+    if (!CreateTerrainResources(terrain_scene, wd->RenderPass))
+        fprintf(stderr, "AETHER: planetary terrain pipeline or mesh upload failed; continuing with diagnostics UI.\n");
+
+    // Load Fonts
+    // - If fonts are not explicitly loaded, Dear ImGui will select an embedded font: either AddFontDefaultVector() or AddFontDefaultBitmap().
+    //   This selection is based on (style.FontSizeBase * style.FontScaleMain * style.FontScaleDpi) reaching a threshold.
+    // - You can load multiple fonts and use ImGui::PushFont()/PopFont() to select them.
+    // - If a file cannot be loaded, AddFont functions will return a nullptr. Please handle those errors in your code (e.g. use an assertion, display an error and quit).
+    // - Read 'docs/FONTS.md' for more instructions and details.
+    // - Use '#define IMGUI_ENABLE_FREETYPE' in your imconfig file to use FreeType for higher quality font rendering.
+    // - Remember that in C/C++ if you want to include a backslash \ in a string literal you need to write a double backslash \\ !
+    //io.Fonts->AddFontDefaultVector();
+    //io.Fonts->AddFontDefaultBitmap();
+    //io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\segoeui.ttf");
+    //io.Fonts->AddFontFromFileTTF("../../misc/fonts/DroidSans.ttf");
+    //io.Fonts->AddFontFromFileTTF("../../misc/fonts/Roboto-Medium.ttf");
+    //io.Fonts->AddFontFromFileTTF("../../misc/fonts/Cousine-Regular.ttf");
+    //ImFont* font = io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\ArialUni.ttf");
+    //IM_ASSERT(font != nullptr);
+
+    VkPhysicalDeviceProperties gpu_properties{};
+    vkGetPhysicalDeviceProperties(g_PhysicalDevice, &gpu_properties);
+
+    // Main loop
+    bool done = false;
+    while (!done)
+    {
+        // Poll and handle events (inputs, window resize, etc.)
+        // You can read the io.WantCaptureMouse, io.WantCaptureKeyboard flags to tell if dear imgui wants to use your inputs.
+        // - When io.WantCaptureMouse is true, do not dispatch mouse input data to your main application, or clear/overwrite your copy of the mouse data.
+        // - When io.WantCaptureKeyboard is true, do not dispatch keyboard input data to your main application, or clear/overwrite your copy of the keyboard data.
+        // Generally you may always pass all inputs to dear imgui, and hide them from your application based on those two flags.
+        // [If using SDL_MAIN_USE_CALLBACKS: call ImGui_ImplSDL3_ProcessEvent() from your SDL_AppEvent() function]
+        SDL_Event event;
+        while (SDL_PollEvent(&event))
+        {
+            ImGui_ImplSDL3_ProcessEvent(&event);
+            if (event.type == SDL_EVENT_QUIT)
+                done = true;
+            if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window))
+                done = true;
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_RIGHT) {
+                g_CameraMouseLook = true;
+                SDL_SetWindowRelativeMouseMode(window, true);
+            }
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_RIGHT) {
+                g_CameraMouseLook = false;
+                SDL_SetWindowRelativeMouseMode(window, false);
+            }
+            if (event.type == SDL_EVENT_MOUSE_MOTION && g_CameraMouseLook && !ImGui::GetIO().WantCaptureMouse) {
+                g_CameraState.yaw_radians += static_cast<float>(event.motion.xrel) * 0.0025f;
+                g_CameraState.pitch_radians -= static_cast<float>(event.motion.yrel) * 0.0025f;
+                g_CameraState.pitch_radians = std::clamp(g_CameraState.pitch_radians, -1.52f, 1.52f);
+            }
+        }
+        static uint64_t last_counter = SDL_GetPerformanceCounter();
+        const uint64_t current_counter = SDL_GetPerformanceCounter();
+        const double delta_seconds = static_cast<double>(current_counter - last_counter) /
+            static_cast<double>(SDL_GetPerformanceFrequency());
+        last_counter = current_counter;
+        if (!ImGui::GetIO().WantCaptureKeyboard) UpdatePlanetCamera(delta_seconds);
+
+        // [If using SDL_MAIN_USE_CALLBACKS: all code below would likely be your SDL_AppIterate() function]
+        if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)
+        {
+            SDL_Delay(10);
+            continue;
+        }
+
+        // Resize swap chain?
+        int fb_width, fb_height;
+        SDL_GetWindowSizeInPixels(window, &fb_width, &fb_height);
+        if (fb_width > 0 && fb_height > 0 && (g_SwapChainRebuild || g_MainWindowData.Width != fb_width || g_MainWindowData.Height != fb_height))
+        {
+            ImGui_ImplVulkan_SetMinImageCount(g_MinImageCount);
+            ImGui_ImplVulkanH_CreateOrResizeWindow(g_Instance, g_PhysicalDevice, g_Device, wd, g_QueueFamily, g_Allocator, fb_width, fb_height, g_MinImageCount, 0);
+            g_MainWindowData.FrameIndex = 0;
+            g_SwapChainRebuild = false;
+        }
+
+        // Start the Dear ImGui frame
+        ImGui_ImplVulkan_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+
+        VulkanFrameStats frame_stats{
+            gpu_properties.deviceName,
+            io.Framerate > 0.0f ? 1000.0f / io.Framerate : 0.0f,
+            io.Framerate,
+            std::move(g_TerrainUploadCompletions)};
+        g_TerrainUploadCompletions.clear();
+        aether::render::VulkanTerrainScene frame_terrain;
+        if (draw_game_ui) draw_game_ui(frame_stats, g_CameraState, frame_terrain);
+        SyncTerrainUploads(frame_terrain);
+
+        // Rendering
+        ImGui::Render();
+        ImDrawData* draw_data = ImGui::GetDrawData();
+        const bool is_minimized = (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f);
+        if (!is_minimized)
+        {
+            wd->ClearValue.color.float32[0] = 0.015f;
+            wd->ClearValue.color.float32[1] = 0.025f;
+            wd->ClearValue.color.float32[2] = 0.045f;
+            wd->ClearValue.color.float32[3] = 1.0f;
+            FrameRender(wd, draw_data);
+            FramePresent(wd);
+        }
+    }
+
+    // Cleanup
+    // [If using SDL_MAIN_USE_CALLBACKS: all code below would likely be your SDL_AppQuit() function]
+    err = vkDeviceWaitIdle(g_Device);
+    check_vk_result(err);
+    DestroyTerrainResources();
+    ImGui_ImplVulkan_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui::DestroyContext();
+
+    CleanupVulkanWindow(&g_MainWindowData);
+    CleanupVulkan();
+
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+
+    return 0;
+}

@@ -200,3 +200,15 @@ rendered frame compared by eye to the authored palette.
 real cost is discipline: any new colour source must be decoded at the boundary, and
 a value that "looks a bit too bright" should be investigated as a conversion bug
 before it is compensated for by hand.
+
+## ADR-0013 — Planetary sandbox direction and Vulkan renderer path
+
+**Status: Accepted for the new product direction; implementation pending.**
+
+**Decision.** The product target is a grounded-sci-fi sandbox spanning a first-release star system, with assisted space travel, landing, mining/digging, and construction. Preserve useful tested AETHER systems. Introduce a separate SDL3/Vulkan app path, using volk, VMA, and Dear ImGui where the runtime is available, without removing or breaking the headless software-rendered target during the migration. Use spherical heightfield terrain for the broad planet and bounded editable local volumes for caves and excavation. Start single-player, but keep stable IDs and save boundaries suitable for possible future server authority.
+
+**Why.** The existing code is a tested outpost simulation; the requested space-to-planet game needs GPU rendering, large-coordinate handling, terrain streaming, and gameplay beyond that local scene. Vulkan gives direct compute/indirect-rendering control at the cost of more platform and driver complexity. A hybrid terrain model bounds the cost of edits compared with planet-wide voxels while retaining meaningful mining.
+
+**Costs / constraints.** The full product is much larger than the current project. Windows/Linux GPU testing is mandatory for the renderer gate; a headless CI build cannot certify swapchain presentation, visual quality, or driver stability. Do not report those checks as passed unless run on suitable hardware. The new direction replaces the previous ADR-0011 planned backend choice (SDL3 + bgfx) for the planetary product; the existing software renderer remains a valid deterministic test/render path.
+
+**References.** [Docs/PLANETARY_SANDBOX.md](PLANETARY_SANDBOX.md) records the product definition, architecture boundaries, gates, verification criteria, and migration notes.

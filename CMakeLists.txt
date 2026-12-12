@@ -20,6 +20,7 @@ set(THREADS_PREFER_PTHREAD_FLAG ON)
 option(AETHER_BUILD_TESTS   "Build unit/integration test targets" ON)
 option(AETHER_BUILD_EDITOR  "Build the AetherEditor target" ON)
 option(AETHER_BUILD_TOOLS   "Build the AetherAssetTool target" ON)
+option(AETHER_BUILD_PLANETARY_APP "Build the SDL3/Vulkan planetary application (requires Vulkan SDK)" OFF)
 option(AETHER_WARNINGS_AS_ERRORS "Treat engine warnings as errors" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -137,6 +138,10 @@ add_subdirectory(ThirdParty)
 # ---------------------------------------------------------------------------
 add_subdirectory(Engine)
 add_subdirectory(Game)
+
+if(AETHER_BUILD_PLANETARY_APP)
+    add_subdirectory(Game/Planetary)
+endif()
 
 if(AETHER_BUILD_TESTS)
     enable_testing()

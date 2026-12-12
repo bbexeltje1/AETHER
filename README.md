@@ -1,5 +1,7 @@
 # AETHER: OUTPOST
 
+> **Project direction update:** The product is moving toward a grounded-sci-fi space-to-planetary sandbox with assisted spacecraft travel, landing, mining/digging, and construction. The current implementation remains the outpost-focused foundation described below; the Vulkan/SDL3 planetary direction is planned but not yet implemented. See [Docs/PLANETARY_SANDBOX.md](Docs/PLANETARY_SANDBOX.md) for the agreed target, trade-offs, migration notes, and verification gates.
+
 A physics-driven science-fiction exploration sandbox built on **AETHER Engine**, a
 custom C++20 engine. No Unity, no Unreal, no Godot.
 

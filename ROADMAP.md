@@ -1,4 +1,6 @@
-# AETHER: OUTPOST — Roadmap
+# AETHER — Roadmap
+
+> **Product direction update:** The verified implementation status below describes the existing AETHER: OUTPOST foundation. The target product has shifted to the planetary sandbox defined in [Docs/PLANETARY_SANDBOX.md](Docs/PLANETARY_SANDBOX.md). Legacy phase numbers are retained as historical status; they do not map to the new planetary gates. The next implementation milestone is the new Gate 1 SDL3/Vulkan vertical slice, while keeping the existing headless game/tests working.
 
 Honest status. An item is only marked **Done** when it is implemented, builds, and
 is covered by a passing test. Anything else is marked as not started or partial.

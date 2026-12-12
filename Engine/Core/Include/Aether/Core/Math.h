@@ -35,6 +35,8 @@ namespace aether {
 using Vec2 = glm::vec2;
 using Vec3 = glm::vec3;
 using Vec4 = glm::vec4;
+using DVec3 = glm::dvec3;
+using I64Vec3 = glm::i64vec3;
 using Quat = glm::quat;
 using Mat3 = glm::mat3;
 using Mat4 = glm::mat4;

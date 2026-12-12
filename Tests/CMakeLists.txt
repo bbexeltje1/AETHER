@@ -37,6 +37,16 @@ aether_add_test_suite(AetherTests_Core
     Unit/Core/TimeTests.cpp
     Unit/Core/ConfigTests.cpp
     Unit/Core/MathTests.cpp
+    Unit/Core/WorldPositionTests.cpp
+    Unit/Core/NoiseTests.cpp
+    Unit/Core/JobSystemTests.cpp
+    Unit/Core/PlanetTerrainTests.cpp
+    Unit/Core/ChunkKeyTests.cpp
+    Unit/Core/ChunkRequestQueueTests.cpp
+    Unit/Core/PlanetPatchTests.cpp
+    Unit/Core/PlanetStreamerTests.cpp
+    Unit/Core/PlanetLodSelectorTests.cpp
+    Unit/Core/PlanetPatchCacheTests.cpp
 )
 
 # ---------------------------------------------------------------------------
