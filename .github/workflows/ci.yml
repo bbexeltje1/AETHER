@@ -188,6 +188,19 @@ jobs:
           echo "--- test binaries found ---" | tee -a ctest.log
           find build/rt -name "AetherTests_*.exe" | tee -a ctest.log
           status=0
+          # Core is the only failing suite on MSVC, so bisect it by tag first.
+          # A fail-fast (0xc0000409) aborts the binary, so run each tag alone.
+          core="build/rt/bin/tests/AetherTests_Core.exe"
+          if [ -f "$core" ]; then
+            for tag in "[config]" "[log]" "[math]"; do
+              set +e
+              "$core" "$tag" --reporter compact > "core_tag.log" 2>&1
+              trc=$?
+              set -e
+              echo "::error::Core tag $tag exit=$trc" 
+              tail -6 "core_tag.log" | while IFS= read -r line; do echo "::error::  $line"; done
+            done
+          fi
           for suite in Core Assets Physics Game Renderer; do
             echo "===== AetherTests_$suite =====" | tee -a ctest.log
             # Flat output directory for every configuration (see Tests/CMakeLists),
