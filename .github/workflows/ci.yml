@@ -190,8 +190,14 @@ jobs:
           status=0
           for suite in Core Assets Physics Game Renderer; do
             echo "===== AetherTests_$suite =====" | tee -a ctest.log
-            exe="build/rt/bin/tests/Release/AetherTests_$suite.exe"
-            [ -f "$exe" ] || exe="build/rt/bin/tests/AetherTests_$suite.exe"
+            # Flat output directory for every configuration (see Tests/CMakeLists),
+            # so no Release/ subdirectory and no guessing.
+            exe="build/rt/bin/tests/AetherTests_$suite.exe"
+            if [ ! -f "$exe" ]; then
+              echo "::error::missing test binary: $exe"
+              status=1
+              continue
+            fi
             echo "--- $exe" | tee -a ctest.log
             # --success shows which case passed last, which localises a crash.
             "$exe" --reporter compact --success > "raw_$suite.log" 2>&1
