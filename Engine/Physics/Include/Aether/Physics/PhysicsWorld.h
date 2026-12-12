@@ -23,7 +23,11 @@
 namespace aether {
 
 using BodyId = u32;
+using ConstraintId = u32;
+using CharacterId = u32;
 inline constexpr BodyId kInvalidBodyId = 0xFFFFFFFFu;
+inline constexpr ConstraintId kInvalidConstraintId = 0xFFFFFFFFu;
+inline constexpr CharacterId kInvalidCharacterId = 0xFFFFFFFFu;
 
 /// Collision layers. Cheap filtering happens in Jolt's broadphase via object
 /// layers; gameplay queries use these masks.
@@ -71,6 +75,22 @@ struct BodyDefinition {
 
 /// Per-body simulation state. Interpolation lives here so the renderer can
 /// smooth between fixed steps without touching physics internals.
+struct CharacterDefinition {
+    Vec3 position{0.0f, 1.0f, 0.0f};
+    f32 radius = 0.35f;
+    f32 half_height = 0.55f; ///< Capsule cylinder half-height (capsule total height = 2*(radius+half_height)).
+    f32 max_slope_degrees = 50.0f;
+    f32 max_speed = 4.5f;
+    f32 jump_speed = 5.0f;
+    f32 step_height = 0.35f;
+};
+
+struct CharacterState {
+    Vec3 position{0.0f};
+    Vec3 velocity{0.0f};
+    bool grounded = false;
+};
+
 struct BodyState {
     Vec3 position{0.0f};
     Quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
@@ -123,7 +143,10 @@ struct PhysicsStats {
 };
 
 /// The physics world. One instance per running world; owned by the game layer.
+class Vehicle;
+
 class PhysicsWorld {
+    friend class Vehicle;
 public:
     explicit PhysicsWorld(const PhysicsWorldSettings& settings = {});
     ~PhysicsWorld();
@@ -135,6 +158,19 @@ public:
 
     // -- body lifecycle -----------------------------------------------------
     BodyId create_body(const BodyDefinition& definition);
+    /// Creates a query-driven Jolt CharacterVirtual capsule (no per-character rigid body).
+    CharacterId create_character(const CharacterDefinition& definition);
+    bool move_character(CharacterId id, const Vec3& desired_horizontal_velocity,
+                        f32 delta_seconds, bool jump = false);
+    CharacterState get_character_state(CharacterId id) const;
+    void set_character_position(CharacterId id, const Vec3& position);
+    void destroy_character(CharacterId id);
+    /// Creates a static Jolt heightfield. Heights are row-major Z*sample_count+X.
+    BodyId create_heightfield(const std::string& debug_name, const std::vector<f32>& heights,
+                              u32 sample_count, f32 cell_size, const Vec3& origin);
+    /// Updates an aligned heightfield sample patch (x/z and dimensions must satisfy Jolt's block constraints).
+    bool update_heightfield(BodyId id, u32 x, u32 z, u32 width, u32 height,
+                            const std::vector<f32>& patch);
     void destroy_body(BodyId id);
     bool is_valid(BodyId id) const;
     /// Destroys every body; resets counters. World settings persist.
@@ -161,6 +197,17 @@ public:
     void set_gravity_factor(BodyId id, f32 factor);
     void set_linear_damping(BodyId id, f32 damping);
     void set_angular_damping(BodyId id, f32 damping);
+    /// Replaces a body's shape and updates its center of mass/inertia when requested.
+    bool set_shape(BodyId id, const CollisionShapeDescription& shape,
+                   bool update_mass_properties = true);
+    /// Creates a force-limited motorized hinge between a dynamic body and world.
+    ConstraintId create_hinged_tool(BodyId body, const Vec3& world_anchor,
+                                    const Vec3& world_axis, f32 min_angle_radians,
+                                    f32 max_angle_radians, f32 max_torque_nm,
+                                    BodyId anchor_body = kInvalidBodyId);
+    void set_hinged_tool_motor(ConstraintId id, f32 target_velocity_rad_s,
+                               f32 max_torque_nm, bool enabled = true);
+    f32 get_hinged_tool_angle(ConstraintId id) const;
 
     BodyMotion motion_type(BodyId id) const;
     CollisionLayer layer(BodyId id) const;

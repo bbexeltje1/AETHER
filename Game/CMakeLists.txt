@@ -9,6 +9,12 @@ add_library(AetherGameWorld STATIC
     World/Source/Electrical/ElectricalNetwork.cpp
     World/Source/Environment/WorldSimulation.cpp
     World/Source/Terrain/Terrain.cpp
+    World/Source/Terrain/DigScoopDumpLoop.cpp
+    World/Source/Terrain/JoltDiggingTool.cpp
+    World/Source/Terrain/TerrainTransfer.cpp
+    World/Source/Terrain/TerrainPhysicsSync.cpp
+    World/Source/Vehicle/RoverTerrainInteractor.cpp
+    World/Source/Character/PlayerVehicleInteraction.cpp
 )
 
 target_include_directories(AetherGameWorld
@@ -34,6 +40,12 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES
     World/Source/Electrical/ElectricalNetwork.cpp
     World/Source/Environment/WorldSimulation.cpp
     World/Source/Terrain/Terrain.cpp
+    World/Source/Terrain/DigScoopDumpLoop.cpp
+    World/Source/Terrain/JoltDiggingTool.cpp
+    World/Source/Terrain/TerrainTransfer.cpp
+    World/Source/Terrain/TerrainPhysicsSync.cpp
+    World/Source/Vehicle/RoverTerrainInteractor.cpp
+    World/Source/Character/PlayerVehicleInteraction.cpp
 )
 
 # ---------------------------------------------------------------------------
@@ -42,6 +54,16 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES
 add_executable(AetherGame Source/Main.cpp)
 target_link_libraries(AetherGame PRIVATE AetherGameWorld)
 target_compile_features(AetherGame PRIVATE cxx_std_20)
+
+if(AETHER_BUILD_INTERACTIVE)
+    add_executable(AetherExcavationChallenge
+        Source/ExcavationChallenge.cpp
+        Source/RuntimeAudio.cpp
+    )
+    target_link_libraries(AetherExcavationChallenge PRIVATE AetherGameWorld SDL3::SDL3 aether_imgui)
+    target_include_directories(AetherExcavationChallenge PRIVATE ${PROJECT_SOURCE_DIR}/ThirdParty/miniaudio)
+    target_compile_features(AetherExcavationChallenge PRIVATE cxx_std_20)
+endif()
 
 if(MSVC)
     target_compile_options(AetherGame PRIVATE /W4 /permissive-)

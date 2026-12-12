@@ -21,6 +21,8 @@ option(AETHER_BUILD_TESTS   "Build unit/integration test targets" ON)
 option(AETHER_BUILD_EDITOR  "Build the AetherEditor target" ON)
 option(AETHER_BUILD_TOOLS   "Build the AetherAssetTool target" ON)
 option(AETHER_WARNINGS_AS_ERRORS "Treat engine warnings as errors" OFF)
+option(AETHER_BUILD_INTERACTIVE "Build SDL3 interactive excavation challenge" OFF)
+option(AETHER_SDL_HEADLESS "Build SDL3 with offscreen/dummy video only" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
@@ -58,6 +60,38 @@ endfunction()
 # Third-party dependencies (vendored, pinned versions)
 # ---------------------------------------------------------------------------
 add_subdirectory(ThirdParty)
+
+if(AETHER_BUILD_INTERACTIVE)
+    include(FetchContent)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+    # Explicit headless SDL mode is for CI containers without a desktop stack.
+    # Interactive desktop builds must keep SDL's native X11/Wayland backend on.
+    if(UNIX AND NOT APPLE AND AETHER_SDL_HEADLESS)
+        set(SDL_UNIX_CONSOLE_BUILD ON CACHE BOOL "" FORCE)
+    endif()
+    FetchContent_Declare(SDL3
+        GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+        GIT_TAG release-3.4.22
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(SDL3)
+
+    add_library(aether_imgui STATIC
+        ThirdParty/imgui/imgui.cpp
+        ThirdParty/imgui/imgui_draw.cpp
+        ThirdParty/imgui/imgui_tables.cpp
+        ThirdParty/imgui/imgui_widgets.cpp
+        ThirdParty/imgui/backends/imgui_impl_sdl3.cpp
+        ThirdParty/imgui/backends/imgui_impl_sdlrenderer3.cpp
+    )
+    target_include_directories(aether_imgui SYSTEM PUBLIC ThirdParty/imgui)
+    target_include_directories(aether_imgui PRIVATE ThirdParty/imgui/backends)
+    target_link_libraries(aether_imgui PUBLIC SDL3::SDL3)
+    target_compile_features(aether_imgui PUBLIC cxx_std_20)
+endif()
 
 # ---------------------------------------------------------------------------
 # Engine / Game / Editor / Tools / Tests

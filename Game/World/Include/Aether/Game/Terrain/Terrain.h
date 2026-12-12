@@ -45,6 +45,9 @@ struct TerrainMaterialProperties {
     f32 compaction_resistance = 0.5f;  ///< How much a wheel / foot compacts it.
     f32 rolling_resistance = 0.12f;
     f32 dust_lift_factor = 0.4f;       ///< Wind erosion susceptibility.
+    f32 shear_strength_pa = 65000.0f;  ///< Approximate soil shear failure stress.
+    f32 angle_of_repose_degrees = 36.0f;
+    f32 max_talus_angle_degrees = 38.0f;
     Vec4 color{0.55f, 0.47f, 0.36f, 1.0f};
 };
 
@@ -66,6 +69,14 @@ struct TerrainSettings {
     f32 world_size_x() const { return static_cast<f32>(chunk_count_x * chunk_resolution) * cell_size; }
     f32 world_size_z() const { return static_cast<f32>(chunk_count_z * chunk_resolution) * cell_size; }
     f32 chunk_size() const { return static_cast<f32>(chunk_resolution) * cell_size; }
+};
+
+struct TerrainSampleBounds {
+    u32 min_x = 0;
+    u32 min_z = 0;
+    u32 max_x = 0; ///< Inclusive vertex/sample bound.
+    u32 max_z = 0;
+    bool valid = false;
 };
 
 /// One terrain chunk: CPU-side height and material fields plus derived state.
@@ -92,6 +103,8 @@ public:
     bool dirty() const { return dirty_; }
     void mark_dirty() { dirty_ = true; }
     void clear_dirty() { dirty_ = false; }
+    const TerrainSampleBounds& height_dirty_bounds() const { return height_dirty_bounds_; }
+    void clear_height_dirty() { height_dirty_bounds_.valid = false; }
 
     /// Loose material available for deposition (cubic metres, approximated).
     f32 loose_volume() const { return loose_volume_; }
@@ -119,6 +132,7 @@ private:
     std::vector<u8> materials_;
     f32 loose_volume_ = 0.0f;
     bool dirty_ = true;
+    TerrainSampleBounds height_dirty_bounds_{};
 };
 
 /// Result of a terrain edit operation.
@@ -151,6 +165,11 @@ public:
     /// Compacts the ground (as a rolling wheel does): lowers loose material and
     /// flips affected cells to Compacted.
     TerrainEditResult compact(const Vec3& center, f32 radius, f32 strength);
+    /// Transfers loose material from chunk pools into a carried payload.
+    f32 extract_loose_volume(const Vec3& center, f32 radius, f32 requested_volume);
+    /// Places an exact requested material volume onto the surface, bounded by max_height.
+    TerrainEditResult deposit_payload(const Vec3& center, f32 radius, f32 requested_volume,
+                                     TerrainMaterial material);
     /// Vehicles: draws a track between two points. Persistent by design.
     TerrainEditResult vehicle_track(const Vec3& from, const Vec3& to, f32 width,
                                     f32 depth);
@@ -220,7 +239,7 @@ private:
     /// Applies a brush: positive height_change adds material, negative removes.
     TerrainEditResult apply_brush(const Vec3& center, f32 radius, f32 height_change,
                                   bool require_loose_material, TerrainMaterial material_override,
-                                  bool has_override);
+                                  bool has_override, bool account_loose_pool = true);
 };
 
 }  // namespace aether::game
