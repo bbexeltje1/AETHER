@@ -216,13 +216,28 @@ jobs:
           fi
 
 
+      # Locate the executable rather than hard-coding a config subdirectory:
+      # multi-config generators may or may not nest by configuration depending on
+      # whether the project sets RUNTIME_OUTPUT_DIRECTORY, and guessing it wrong
+      # fails with a bare "No such file or directory".
       - name: Game self-test
         shell: bash
-        run: .\build\rt\bin\Release\AetherGame.exe --selftest
+        run: |
+          exe=$(find build/rt -name AetherGame.exe -type f | head -1)
+          if [ -z "$exe" ]; then
+            echo "::error::AetherGame.exe not found under build/rt"
+            find build/rt -name "*.exe" | head -20
+            exit 1
+          fi
+          echo "running $exe"
+          "$exe" --selftest
 
       - name: Simulation and rendering
         shell: bash
         run: |
-          .\build\rt\bin\Release\AetherGame.exe --simulate 60
-          .\build\rt\bin\Release\AetherGame.exe --render outpost.png --simulate 60 --dust 0.4
+          exe=$(find build/rt -name AetherGame.exe -type f | head -1)
+          echo "running $exe"
+          "$exe" --simulate 60
+          "$exe" --render outpost.png --simulate 60 --dust 0.4
           test -s outpost.png
+          echo "wrote outpost.png"
