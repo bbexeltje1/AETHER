@@ -42,7 +42,7 @@ Legend: **Done** = implemented + tested Â· **Partial** = real code, incomplete Â
 >
 > **Verified on real MSVC.** There is no Windows toolchain in the development
 > sandbox, so the verification runs on GitHub-hosted `windows-2022` runners. On
-> commit `ed4d58c` all three CI jobs pass end to end: `Windows MSVC runtime
+> commit `764f5fb` all three CI jobs pass end to end: `Windows MSVC runtime
 > consistency` (Jolt's emitted flag is asserted, the game and all five test
 > executables link, every suite runs, `--selftest`, `--simulate` and `--render`),
 > `Windows x64 (MSVC Release)` (configure, build, `ctest`, self-test, rendered

@@ -105,7 +105,7 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `OFF` before `add_subdirectory`, and `aether_verify_msvc_runtime` fails
   configure with the offending target names if any target disagrees. A dedicated
   CI job verifies the whole chain on real MSVC (all three jobs green as of
-  `ed4d58c`).
+  `764f5fb`).
 - **`AetherTests_Core` crashed on MSVC (`0xc0000409`)**: `/GR-` and `/EHs-c-` were
   applied to the entire `AetherEngine` target to match Jolt, although
   `Physics/Source/PhysicsWorld.cpp` is the only translation unit that includes
