@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 REM ===========================================================================
 REM  AETHER: OUTPOST -- build, test and run in one step (Windows)
 REM
@@ -18,7 +18,7 @@ REM  menu, options, an excavator and first/third person views. It is not built b
 REM  default because it fetches SDL3 from GitHub once on the first configure, so
 REM  it needs network access then. Ask for it explicitly:
 REM
-REM      run.bat PLAY=1
+REM      run.bat PLAY        (or: run.bat PLAY=1)
 REM
 REM  AetherGame itself has no window: its rendering is offline to PNG.
 REM
@@ -42,12 +42,19 @@ set "EXE=%BUILD_DIR%\bin\AetherGame.exe"
 set "PLAY_EXE=%PLAY_BUILD_DIR%\bin\AetherExcavationChallenge.exe"
 set "FAILED=0"
 
-REM PLAY=1 (or --play, or AETHER_PLAY=1) also builds and launches the playable
-REM game. It is separate from %BUILD_DIR% because it needs SDL3 and is a different
-REM configuration; keeping it apart means the default build stays SDL-free.
+REM PLAY also builds and launches the playable game. It is a separate build
+REM folder because it needs SDL3 and is a different configuration; keeping it
+REM apart means the default build stays SDL-free.
+REM
+REM cmd.exe splits arguments on "=", so "run.bat PLAY=1" arrives as %~1=PLAY and
+REM %~2=1 -- a test against "PLAY=1" can never match. Iterating over %* keeps the
+REM whole token and accepts both "run.bat PLAY" and "run.bat PLAY=1".
 set "WANT_PLAY=0"
-if /i "%~1"=="PLAY=1" set "WANT_PLAY=1"
-if /i "%~1"=="--play" set "WANT_PLAY=1"
+for %%a in (%*) do (
+    if /i "%%~a"=="PLAY"     set "WANT_PLAY=1"
+    if /i "%%~a"=="PLAY=1"   set "WANT_PLAY=1"
+    if /i "%%~a"=="--play"   set "WANT_PLAY=1"
+)
 if "%AETHER_PLAY%"=="1" set "WANT_PLAY=1"
 
 REM Captured here, outside any block: referencing %ProgramFiles(x86)% directly

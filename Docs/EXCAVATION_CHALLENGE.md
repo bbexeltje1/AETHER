@@ -9,8 +9,12 @@ fetched at a pinned upstream release only when the optional target is requested.
 On Windows, the one-step way is:
 
 ```bat
-run.bat PLAY=1
+run.bat PLAY
 ```
+
+`run.bat PLAY=1` works too. cmd.exe splits arguments on `=`, so the script reads
+each token from `%*` rather than testing `%~1` against `PLAY=1`, which can never
+match.
 
 That configures and builds the game into `build\win-play` and launches it, leaving
 the default `run.bat` flow (tests, simulation, frames) untouched. The first run

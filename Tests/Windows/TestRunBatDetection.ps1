@@ -35,6 +35,22 @@ $repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 $runBat   = Join-Path $repoRoot 'run.bat'
 if (-not (Test-Path $runBat)) { throw "run.bat not found at $runBat" }
 
+# ---------------------------------------------------------------------------
+# cmd.exe does not strip a UTF-8 BOM. With one, the first line becomes
+# "<BOM>@echo off", which cmd reports as "'@echo' is not recognized" and the
+# echo suppression silently never applies. Cheap to assert, expensive to debug.
+# ---------------------------------------------------------------------------
+$runBatBytes = [System.IO.File]::ReadAllBytes($runBat)
+if ($runBatBytes.Length -ge 3 -and
+    $runBatBytes[0] -eq 0xEF -and $runBatBytes[1] -eq 0xBB -and $runBatBytes[2] -eq 0xBF) {
+    Write-Host 'BOM check: run.bat starts with a UTF-8 BOM' -ForegroundColor Red
+    throw 'run.bat must not start with a UTF-8 BOM: cmd.exe does not strip it'
+}
+if ($runBatBytes[0] -ne 0x40) { # '@'
+    throw 'run.bat must start with "@echo off"'
+}
+Write-Host 'BOM check: run.bat has no BOM' -ForegroundColor Green
+
 # Paths shaped exactly like real installations, so the test proves run.bat
 # handles the Program Files (x86) case a plain directory check would miss.
 $btRoot  = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
@@ -150,6 +166,42 @@ $scenarios = @(
         CL_EXE           = ''
         ExpectToolset    = $null
         ExpectBuildTools = $false
+    },
+    # cmd.exe splits arguments on '=', so 'run.bat PLAY=1' arrives as PLAY and 1.
+    # Both spellings must enable the playable build; a regression here is silent,
+    # because run.bat simply skips the game and reports success.
+    @{
+        Name                  = 'PLAY argument selects the playable build'
+        BT_INSTALL            = $btRoot
+        IDE_INSTALL           = ''
+        ANY_INSTALL           = $btRoot
+        CL_EXE                = $btCl
+        ExpectToolset         = $btCl
+        ExpectBuildTools      = $true
+        ExpectPlay            = $true
+        RunArgs               = @('PLAY')
+    },
+    @{
+        Name                  = 'PLAY=1 argument selects the playable build'
+        BT_INSTALL            = $btRoot
+        IDE_INSTALL           = ''
+        ANY_INSTALL           = $btRoot
+        CL_EXE                = $btCl
+        ExpectToolset         = $btCl
+        ExpectBuildTools      = $true
+        ExpectPlay            = $true
+        RunArgs               = @('PLAY=1')
+    },
+    @{
+        Name                  = 'no arguments leaves the playable build off'
+        BT_INSTALL            = $btRoot
+        IDE_INSTALL           = ''
+        ANY_INSTALL           = $btRoot
+        CL_EXE                = $btCl
+        ExpectToolset         = $btCl
+        ExpectBuildTools      = $true
+        ExpectPlay            = $false
+        RunArgs               = @()
     }
 )
 
@@ -177,7 +229,8 @@ foreach ($scenario in $scenarios) {
 
     # Run the batch file directly. No cmd /c wrapper: redirecting a batch file's
     # output through "cmd /c" mangles the quoting of paths containing spaces.
-    $output = (& $runBat 2>&1 | Out-String)
+    $output = if ($scenario.RunArgs) { (& $runBat @($scenario.RunArgs) 2>&1 | Out-String) }
+              else { (& $runBat 2>&1 | Out-String) }
     $exit   = $LASTEXITCODE
 
     $ok = if ($scenario.ExpectToolset) { $exit -eq 0 } else { $exit -ne 0 }
@@ -210,6 +263,16 @@ foreach ($scenario in $scenarios) {
         # A "workload missing" case must explain the fix, not just fail.
         if ($scenario.BT_INSTALL -and $output -notmatch 'Desktop development with C\+\+') {
             Write-Host '        missing guidance for the C++ workload' -ForegroundColor Red
+            $failures++
+        }
+    }
+
+    # A dry run prints which of the two footer hints it would have shown.
+    if ($null -ne $scenario.ExpectPlay) {
+        $reportedPlay = $output -match 'Play the game:'
+        if ($reportedPlay -ne $scenario.ExpectPlay) {
+            Write-Host ("        PLAY: expected {0}, reported {1}" -f `
+                        $scenario.ExpectPlay, $reportedPlay) -ForegroundColor Red
             $failures++
         }
     }
