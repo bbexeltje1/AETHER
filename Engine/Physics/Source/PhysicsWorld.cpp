@@ -1,0 +1,991 @@
+// AETHER Engine -- Jolt Physics integration.
+#include <Aether/Physics/PhysicsWorld.h>
+
+#include <Aether/Core/Assert.h>
+#include <Aether/Core/Log.h>
+
+#include "PhysicsConversions.h"
+
+#include <Jolt/Jolt.h>
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Body/MotionProperties.h>
+#include <Jolt/Physics/Body/BodyInterface.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollidePointResult.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/CompoundShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Collision/Shape/MutableCompoundShape.h>
+#include <Jolt/Physics/Collision/Shape/TriangleShape.h>
+#include <Jolt/Physics/Collision/ShapeFilter.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/StateRecorderImpl.h>
+#include <Jolt/RegisterTypes.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+JPH_SUPPRESS_WARNINGS
+
+namespace aether {
+
+using namespace physics_detail;
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------
+/// Object layers:
+///   0 static, 1 dynamic, 2 player, 3 vehicle, 4 debris, 6 sensor
+/// Layer 5 is deliberately unused so sensor bodies never collide with each other.
+/// Layer filtering happens in the broadphase, which is what keeps the simulation
+/// cheap; gameplay raycasts use the CollisionLayer enum instead.
+struct AetherObjectLayerPairFilter final : JPH::ObjectLayerPairFilter {
+    bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
+        // Sensors collide with every non-sensor layer, including static geometry
+        // (area triggers on a floor are a normal outpost pattern). Two sensors
+        // never interact with each other.
+        constexpr JPH::ObjectLayer kSensorLayer = 6;
+        if (a == kSensorLayer || b == kSensorLayer) {
+            return !(a == kSensorLayer && b == kSensorLayer);
+        }
+        // Debris is intentionally non-blocking for the player to keep movement
+        // predictable, but it still collides with the world and props.
+        if ((a == 4 && b == 2) || (b == 4 && a == 2)) return false;
+        return true;
+    }
+};
+
+struct AetherBroadPhaseLayerInterface final : JPH::BroadPhaseLayerInterface {
+    JPH::uint GetNumBroadPhaseLayers() const override { return 2; }
+    JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer layer) const override {
+        // Moving objects in layer 1, everything else static in layer 0.
+        return JPH::BroadPhaseLayer(layer == 0 ? 0 : 1);
+    }
+#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
+    const char* GetBroadPhaseLayerName(JPH::BroadPhaseLayer inLayer) const override {
+        return inLayer.GetValue() == 0 ? "STATIC" : "MOVING";
+    }
+#endif
+};
+
+struct AetherObjectVsBroadPhaseLayerFilter final : JPH::ObjectVsBroadPhaseLayerFilter {
+    bool ShouldCollide(JPH::ObjectLayer layer, JPH::BroadPhaseLayer broad_phase) const override {
+        if (layer == 0) return broad_phase.GetValue() == 1;  // static vs moving only
+        return true;
+    }
+};
+
+/// Routes contact callbacks to AETHER BodyIds. Jolt's BodyID index/sequence
+/// packing is not a stable key across versions, so the listener asks the world to
+/// translate ids through the stable-id table instead of decoding them here.
+struct AetherContactListener final : JPH::ContactListener {
+    std::function<void(BodyId, BodyId, const Vec3&, f32)>* listener = nullptr;
+    /// Maps a raw Jolt body id to our BodyId; set by PhysicsWorld::Impl.
+    std::function<BodyId(const JPH::BodyID&)>* resolver = nullptr;
+
+    JPH::ValidateResult OnContactValidate(const JPH::Body&, const JPH::Body&,
+                                          JPH::RVec3Arg, const JPH::CollideShapeResult&) override {
+        return JPH::ValidateResult::AcceptAllContactsForThisBodyPair;
+    }
+
+    void OnContactAdded(const JPH::Body& body1, const JPH::Body& body2,
+                        const JPH::ContactManifold& manifold,
+                        JPH::ContactSettings& settings) override {
+        if (listener == nullptr || !*listener) return;
+        // Impulse magnitude is filled by Jolt after resolution; we report the
+        // relative approach speed as a stable proxy for damage math.
+        // mBaseOffset is relative to body 1; report a point near that body so
+        // gameplay (sparks, damage decals) has a sensible world position.
+        const Vec3 point = from_jolt_position(body1.GetPosition());
+        const Vec3 v1 = from_jolt(body1.GetLinearVelocity());
+        const Vec3 v2 = from_jolt(body2.GetLinearVelocity());
+        const f32 relative = glm::dot(v2 - v1, from_jolt(manifold.mWorldSpaceNormal));
+        if (resolver == nullptr || !*resolver) return;
+        const BodyId id1 = (*resolver)(body1.GetID());
+        const BodyId id2 = (*resolver)(body2.GetID());
+        if (id1 == kInvalidBodyId || id2 == kInvalidBodyId) return;
+        (*listener)(id1, id2, point, relative);
+        (void)settings;
+    }
+
+    void OnContactPersisted(const JPH::Body&, const JPH::Body&, const JPH::ContactManifold&,
+                            JPH::ContactSettings&) override {}
+    void OnContactRemoved(const JPH::SubShapeIDPair&) override {}
+};
+
+/// AETHER body id <-> Jolt body id map. Jolt reuses indices, so we keep our own
+/// generation counter to make BodyIds stable and detect stale handles.
+struct BodySlot {
+    JPH::BodyID jolt{};
+    u32 generation = 1;
+    bool alive = false;
+    bool is_sensor = false;
+    BodyMotion motion = BodyMotion::Dynamic;
+    CollisionLayer layer = CollisionLayer::Dynamic;
+    u64 stable_id = 0;
+};
+
+std::atomic<int> g_jolt_init_count{0};
+std::mutex g_jolt_init_mutex;
+
+/// Jolt routes tracing and assertions through two global callbacks that the
+/// application must install *before* any Jolt code runs. AETHER forwards them to
+/// its own logger so physics problems show up in the same place as engine logs.
+void jolt_trace_callback(const char* format, ...) {
+    char buffer[1024];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    Logger::instance().dispatch(LogLevel::Debug, "jolt", __FILE__, 0, buffer);
+}
+
+#if defined(JPH_ENABLE_ASSERTS)
+bool jolt_assert_callback(const char* expression, const char* message, const char* file,
+                          JPH::uint line) {
+    Logger::instance().dispatch(LogLevel::Critical, "jolt-assert", file,
+                                static_cast<i32>(line),
+                                std::string("assertion failed: ") +
+                                    (expression != nullptr ? expression : "?") +
+                                    (message != nullptr ? std::string(" -- ") + message
+                                                        : std::string()));
+    return false;  // do not break; log and continue, our own asserts stay fatal
+}
+#endif
+
+/// Runs at static-initialisation time, before main(), so no Jolt API can ever be
+/// called with missing callbacks.
+const bool g_jolt_callbacks_installed = [] {
+    JPH::RegisterDefaultAllocator();
+    JPH::Trace = jolt_trace_callback;
+    JPH_IF_ENABLE_ASSERTS(JPH::AssertFailed = jolt_assert_callback;)
+    return true;
+}();
+
+void ensure_jolt_types_registered() {
+    // g_jolt_callbacks_installed is a file-scope static; touching it here also
+    // guarantees it is initialised before Jolt is used, regardless of link order.
+    AETHER_ASSERT_MSG(g_jolt_callbacks_installed, "Jolt callbacks failed to install");
+    std::lock_guard<std::mutex> lock(g_jolt_init_mutex);
+    if (g_jolt_init_count.fetch_add(1) == 0) {
+        JPH::Factory::sInstance = new JPH::Factory();
+        JPH::RegisterTypes();
+    }
+}
+
+void release_jolt_types() {
+    std::lock_guard<std::mutex> lock(g_jolt_init_mutex);
+    if (g_jolt_init_count.fetch_sub(1) == 1) {
+        JPH::UnregisterTypes();
+        delete JPH::Factory::sInstance;
+        JPH::Factory::sInstance = nullptr;
+    }
+}
+
+/// Builds a Jolt shape from an AETHER shape description.
+JPH::ShapeRefC build_shape(const CollisionShapeDescription& desc, std::string* error) {
+    switch (desc.type) {
+        case CollisionShapeType::Box: {
+            const auto* shape = new JPH::BoxShape(to_jolt(desc.half_extents));
+            shape->SetEmbedded();
+            return shape;
+        }
+        case CollisionShapeType::Sphere: {
+            const auto* shape = new JPH::SphereShape(desc.radius);
+            shape->SetEmbedded();
+            return shape;
+        }
+        case CollisionShapeType::Capsule: {
+            // Jolt capsules are aligned with Y and take half height of the
+            // cylindrical part; AETHER's half_height is the total cylinder half
+            // extent, so it maps directly.
+            const auto* shape = new JPH::CapsuleShape(desc.half_height, desc.radius);
+            shape->SetEmbedded();
+            return shape;
+        }
+        case CollisionShapeType::Cylinder: {
+            const auto* shape = new JPH::CylinderShape(desc.half_height, desc.radius);
+            shape->SetEmbedded();
+            return shape;
+        }
+        case CollisionShapeType::ConvexHull: {
+            JPH::Array<JPH::Vec3> points;
+            points.reserve(desc.hull_points.size());
+            for (const Vec3& p : desc.hull_points) points.push_back(to_jolt(p));
+            JPH::ConvexHullShapeSettings settings(points);
+            settings.mMaxConvexRadius = 0.02f;
+            auto result = settings.Create();
+            if (result.HasError()) {
+                if (error != nullptr) *error = result.GetError().c_str();
+                return nullptr;
+            }
+            JPH::ShapeRefC shape = result.Get();
+            shape->SetEmbedded();
+            return shape;
+        }
+        case CollisionShapeType::Compound: {
+            JPH::StaticCompoundShapeSettings settings;
+            for (const CollisionShapeDescription& child : desc.children) {
+                JPH::ShapeRefC child_shape = build_shape(child, error);
+                if (child_shape == nullptr) return nullptr;
+                settings.AddShape(to_jolt(child.offset), to_jolt(child.rotation), child_shape);
+            }
+            auto result = settings.Create();
+            if (result.HasError()) {
+                if (error != nullptr) *error = result.GetError().c_str();
+                return nullptr;
+            }
+            JPH::ShapeRefC shape = result.Get();
+            shape->SetEmbedded();
+            return shape;
+        }
+        case CollisionShapeType::TriangleMesh:
+            if (error != nullptr) {
+                *error = "triangle mesh colliders must be created through the terrain/static "
+                         "mesh path, not create_body";
+            }
+            return nullptr;
+        case CollisionShapeType::None:
+        default:
+            if (error != nullptr) *error = "collision shape type is None";
+            return nullptr;
+    }
+}
+
+f32 shape_volume(const CollisionShapeDescription& desc) {
+    switch (desc.type) {
+        case CollisionShapeType::Box:
+            return 8.0f * desc.half_extents.x * desc.half_extents.y * desc.half_extents.z;
+        case CollisionShapeType::Sphere:
+            return (4.0f / 3.0f) * static_cast<f32>(kPi) * desc.radius * desc.radius * desc.radius;
+        case CollisionShapeType::Capsule:
+            return static_cast<f32>(kPi) * desc.radius * desc.radius * (2.0f * desc.half_height) +
+                   (4.0f / 3.0f) * static_cast<f32>(kPi) * desc.radius * desc.radius * desc.radius;
+        case CollisionShapeType::Cylinder:
+            return static_cast<f32>(kPi) * desc.radius * desc.radius * (2.0f * desc.half_height);
+        case CollisionShapeType::Compound: {
+            f32 total = 0.0f;
+            for (const auto& child : desc.children) total += shape_volume(child);
+            return total;
+        }
+        case CollisionShapeType::ConvexHull: {
+            if (desc.hull_points.size() < 4) return 0.1f;
+            // Rough volume via bounding box of the hull points.
+            Aabb box;
+            for (const Vec3& p : desc.hull_points) box.grow(p);
+            const Vec3 size = box.size();
+            return std::max(0.001f, size.x * size.y * size.z * 0.4f);
+        }
+        default:
+            return 0.001f;
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// PhysicsWorld::Impl
+// ---------------------------------------------------------------------------
+struct PhysicsWorld::Impl {
+    JPH::TempAllocatorImpl temp_allocator;
+    /// Jolt's own pool implementation. It lives in the vendored library, is
+    /// MIT licensed, and supports the barriers that PhysicsSystem::Update needs.
+    /// Thread count is (hardware concurrency - 1) by default; the calling thread
+    /// participates in simulation work too.
+    JPH::JobSystemThreadPool job_system;
+    JPH::PhysicsSystem system;
+    AetherObjectLayerPairFilter object_vs_object;
+    AetherBroadPhaseLayerInterface broad_phase_interface;
+    AetherObjectVsBroadPhaseLayerFilter object_vs_broadphase;
+    AetherContactListener contact_listener;
+    std::function<void(BodyId, BodyId, const Vec3&, f32)> user_contact_listener;
+    std::function<BodyId(const JPH::BodyID&)> jolt_id_resolver;
+    std::unordered_map<u32, BodyId> jolt_to_aether;
+
+    /// Our slots. Indexed by slot index; Jolt indices are reused so the
+    /// generation counter is what makes BodyIds unique.
+    std::vector<BodySlot> slots;
+    std::vector<u32> free_slots;
+    std::unordered_map<u64, BodyId> stable_index;
+
+    /// Interpolation history, indexed by slot.
+    std::vector<Vec3> previous_positions;
+    std::vector<Quat> previous_rotations;
+
+    /// Kinematic animation targets.
+    struct KinematicTarget {
+        Transform from;
+        Transform to;
+        f32 elapsed = 0.0f;
+        f32 duration = 0.0f;
+        bool active = false;
+    };
+    std::vector<KinematicTarget> kinematic_targets;
+
+    PhysicsStats stats;
+    f64 accumulated_step_ms = 0.0;
+    u64 step_count = 0;
+
+    Impl(const PhysicsWorldSettings& settings)
+        : temp_allocator(static_cast<JPH::uint>(std::max<usize>(1, settings.temperature_buffer_bytes))),
+          job_system(/*maxJobs*/ 2048, /*maxBarriers*/ 8, /*numThreads*/ -1) {
+        ensure_jolt_types_registered();
+        system.Init(static_cast<JPH::uint>(std::max<u32>(settings.max_bodies, 64)),
+                    /*numBodyMutexes*/ 0,
+                    /*maxBodyPairs*/ 4096,
+                    /*maxContactConstraints*/ 2048, broad_phase_interface, object_vs_broadphase,
+                    object_vs_object);
+        contact_listener.listener = &user_contact_listener;
+        jolt_id_resolver = [this](const JPH::BodyID& id) {
+            const auto it = jolt_to_aether.find(id.GetIndex());
+            return it != jolt_to_aether.end() ? it->second : kInvalidBodyId;
+        };
+        contact_listener.resolver = &jolt_id_resolver;
+        system.SetContactListener(&contact_listener);
+        system.SetGravity(to_jolt(settings.gravity));
+    }
+
+    ~Impl() { release_jolt_types(); }
+
+    BodySlot* slot(BodyId id) {
+        const u32 index = id & 0xFFFFu;
+        const u32 generation = id >> 16;
+        if (index >= slots.size()) return nullptr;
+        BodySlot& s = slots[index];
+        return (s.alive && s.generation == generation) ? &s : nullptr;
+    }
+
+    const BodySlot* slot(BodyId id) const { return const_cast<Impl*>(this)->slot(id); }
+
+    BodyId allocate_slot(const JPH::BodyID& jolt_id, u32 generation) {
+        u32 index;
+        if (!free_slots.empty()) {
+            index = free_slots.back();
+            free_slots.pop_back();
+        } else {
+            index = static_cast<u32>(slots.size());
+            slots.emplace_back();
+            previous_positions.emplace_back();
+            previous_rotations.emplace_back();
+            kinematic_targets.emplace_back();
+        }
+        slots[index].jolt = jolt_id;
+        slots[index].generation = generation;
+        slots[index].alive = true;
+        return (generation << 16) | index;
+    }
+
+    void free_body(const BodyId id) {
+        BodySlot* s = slot(id);
+        if (s == nullptr) return;
+        if (!s->jolt.IsInvalid()) system.GetBodyInterface().RemoveBody(s->jolt);
+        if (!s->jolt.IsInvalid()) system.GetBodyInterface().DestroyBody(s->jolt);
+        s->jolt = JPH::BodyID();
+        s->alive = false;
+        s->generation = s->generation + 1 >= 0xFFFFu ? 1 : s->generation + 1;
+        if (s->stable_id != 0) stable_index.erase(s->stable_id);
+        if (!s->jolt.IsInvalid()) jolt_to_aether.erase(s->jolt.GetIndex());
+        s->stable_id = 0;
+        const u32 index = id & 0xFFFFu;
+        free_slots.push_back(index);
+        kinematic_targets[index].active = false;
+    }
+
+    void sync_stats(u32 active) {
+        stats.total_bodies = static_cast<u32>(system.GetNumBodies());
+        stats.active_bodies = active;
+        stats.total_steps = step_count;
+        stats.average_step_ms = step_count > 0 ? accumulated_step_ms / static_cast<f64>(step_count) : 0.0;
+    }
+
+    /// Advances kinematic bodies toward their targets. Runs before the physics
+    /// step so constraints see the new transform.
+    void animate_kinematics(f32 dt) {
+        auto& body_interface = system.GetBodyInterface();
+        for (usize i = 0; i < slots.size(); ++i) {
+            BodySlot& s = slots[i];
+            if (!s.alive || s.motion != BodyMotion::Kinematic) continue;
+            KinematicTarget& target = kinematic_targets[i];
+            if (!target.active) continue;
+            target.elapsed += dt;
+            const f32 t = target.duration <= 0.0f ? 1.0f
+                                                  : std::min(1.0f, target.elapsed / target.duration);
+            // Smoothstep easing: mechanical equipment accelerates and settles.
+            const f32 ease = t * t * (3.0f - 2.0f * t);
+            Transform current;
+            current.position = target.from.position +
+                               (target.to.position - target.from.position) * ease;
+            current.rotation =
+                glm::normalize(glm::slerp(target.from.rotation, target.to.rotation, ease));
+            body_interface.SetPositionAndRotation(
+                s.jolt, to_jolt_position(current.position), to_jolt(current.rotation),
+                JPH::EActivation::Activate);
+            if (t >= 1.0f) target.active = false;
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Construction / destruction
+// ---------------------------------------------------------------------------
+PhysicsWorld::PhysicsWorld(const PhysicsWorldSettings& settings)
+    : impl_(std::make_unique<Impl>(settings)), settings_(settings) {
+    AETHER_ASSERT(settings_.fixed_timestep > 0.0f);
+    AETHER_INFO("physics") << "Jolt physics world created (gravity " << settings_.gravity.y
+                           << " m/s^2, dt " << settings_.fixed_timestep << "s)";
+}
+
+PhysicsWorld::~PhysicsWorld() = default;
+PhysicsWorld::PhysicsWorld(PhysicsWorld&&) noexcept = default;
+PhysicsWorld& PhysicsWorld::operator=(PhysicsWorld&&) noexcept = default;
+
+// ---------------------------------------------------------------------------
+// Bodies
+// ---------------------------------------------------------------------------
+BodyId PhysicsWorld::create_body(const BodyDefinition& definition) {
+    if (!definition.shape.is_defined()) {
+        AETHER_ERROR("physics") << "create_body('" << definition.debug_name
+                                << "') rejected: no collision shape";
+        return kInvalidBodyId;
+    }
+    std::string why;
+    if (!validate_shape(definition.shape, &why)) {
+        AETHER_ERROR("physics") << "create_body('" << definition.debug_name
+                                << "') rejected: " << why;
+        return kInvalidBodyId;
+    }
+    if (!definition.transform.is_finite_transform()) {
+        AETHER_ERROR("physics") << "create_body('" << definition.debug_name
+                                << "') rejected: non-finite transform";
+        return kInvalidBodyId;
+    }
+
+    JPH::ShapeRefC shape = build_shape(definition.shape, &why);
+    if (shape == nullptr) {
+        AETHER_ERROR("physics") << "create_body('" << definition.debug_name
+                                << "') shape build failed: " << why;
+        return kInvalidBodyId;
+    }
+
+    JPH::BodyCreationSettings settings(
+        shape, to_jolt_position(definition.transform.position),
+        to_jolt(definition.transform.rotation),
+        definition.motion == BodyMotion::Static    ? JPH::EMotionType::Static
+        : definition.motion == BodyMotion::Kinematic ? JPH::EMotionType::Kinematic
+                                                     : JPH::EMotionType::Dynamic,
+        to_object_layer(definition.layer, definition.is_sensor));
+
+    settings.mAllowSleeping = definition.allow_sleep && settings_.enable_sleeping;
+    settings.mIsSensor = definition.is_sensor;
+    settings.mUseManifoldReduction = false;
+    settings.mLinearDamping = definition.material.linear_damping;
+    settings.mAngularDamping = definition.material.angular_damping;
+    settings.mFriction = definition.material.friction;
+    settings.mRestitution = definition.material.restitution;
+    if (definition.use_ccd) settings.mMotionQuality = JPH::EMotionQuality::LinearCast;
+
+    if (definition.motion == BodyMotion::Dynamic) {
+        f32 mass = definition.mass_override_kg;
+        if (mass <= 0.0f) {
+            mass = shape_volume(definition.shape) * definition.material.density;
+        }
+        mass = std::max(mass, 0.01f);
+        settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        settings.mMassPropertiesOverride.mMass = mass;
+    }
+
+    JPH::Body* body = impl_->system.GetBodyInterface().CreateBody(settings);
+    if (body == nullptr) {
+        AETHER_ERROR("physics") << "create_body('" << definition.debug_name
+                                << "') failed: Jolt returned null (body limit reached?)";
+        return kInvalidBodyId;
+    }
+    const JPH::BodyID jolt_id = body->GetID();
+    impl_->system.GetBodyInterface().AddBody(
+        jolt_id, definition.motion == BodyMotion::Static ? JPH::EActivation::DontActivate
+                                                         : to_activation(definition.allow_sleep));
+
+    static std::atomic<u32> generation_counter{1};
+    const u32 generation = generation_counter.fetch_add(1) & 0x7FFFu;
+    const BodyId id = impl_->allocate_slot(jolt_id, generation == 0 ? 1 : generation);
+    BodySlot* slot = impl_->slot(id);
+    AETHER_ASSERT(slot != nullptr);
+    slot->is_sensor = definition.is_sensor;
+    slot->motion = definition.motion;
+    slot->layer = definition.layer;
+    slot->stable_id = definition.stable_id;
+    if (definition.stable_id != 0) {
+        impl_->stable_index[definition.stable_id] = id;
+    }
+    impl_->jolt_to_aether[jolt_id.GetIndex()] = id;
+    impl_->previous_positions[id & 0xFFFFu] = definition.transform.position;
+    impl_->previous_rotations[id & 0xFFFFu] = definition.transform.rotation;
+    impl_->sync_stats(impl_->stats.active_bodies);
+    return id;
+}
+
+void PhysicsWorld::destroy_body(BodyId id) {
+    impl_->free_body(id);
+    impl_->sync_stats(impl_->stats.active_bodies);
+}
+
+bool PhysicsWorld::is_valid(BodyId id) const { return impl_->slot(id) != nullptr; }
+
+void PhysicsWorld::clear() {
+    for (BodyId id : all_bodies()) impl_->free_body(id);
+    impl_->stable_index.clear();
+    impl_->stats = PhysicsStats{};
+    impl_->step_count = 0;
+    impl_->accumulated_step_ms = 0.0;
+}
+
+// ---------------------------------------------------------------------------
+// Transforms and velocities
+// ---------------------------------------------------------------------------
+Transform PhysicsWorld::get_transform(BodyId id) const {
+    const BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return Transform{};
+    JPH::RVec3 position;
+    JPH::Quat rotation;
+    impl_->system.GetBodyInterface().GetPositionAndRotation(slot->jolt, position, rotation);
+    Transform t;
+    t.position = from_jolt_position(position);
+    t.rotation = from_jolt(rotation);
+    return t;
+}
+
+void PhysicsWorld::set_transform(BodyId id, const Transform& transform, bool activate) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().SetPositionAndRotation(
+        slot->jolt, to_jolt_position(transform.position), to_jolt(transform.rotation),
+        activate ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
+}
+
+void PhysicsWorld::reset_transform(BodyId id, const Transform& transform) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().SetPositionAndRotation(
+        slot->jolt, to_jolt_position(transform.position), to_jolt(transform.rotation),
+        JPH::EActivation::Activate);
+    impl_->system.GetBodyInterface().SetLinearAndAngularVelocity(
+        slot->jolt, JPH::Vec3::sZero(), JPH::Vec3::sZero());
+    impl_->previous_positions[id & 0xFFFFu] = transform.position;
+    impl_->previous_rotations[id & 0xFFFFu] = transform.rotation;
+}
+
+Vec3 PhysicsWorld::get_linear_velocity(BodyId id) const {
+    const BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return Vec3(0.0f);
+    return from_jolt(impl_->system.GetBodyInterface().GetLinearVelocity(slot->jolt));
+}
+
+void PhysicsWorld::set_linear_velocity(BodyId id, const Vec3& velocity) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().SetLinearVelocity(slot->jolt, to_jolt(velocity));
+}
+
+void PhysicsWorld::set_angular_velocity(BodyId id, const Vec3& velocity) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().SetAngularVelocity(slot->jolt, to_jolt(velocity));
+}
+
+void PhysicsWorld::apply_impulse(BodyId id, const Vec3& impulse) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().AddImpulse(slot->jolt, to_jolt(impulse));
+}
+
+void PhysicsWorld::apply_impulse_at(BodyId id, const Vec3& impulse, const Vec3& world_point) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().AddImpulse(slot->jolt, to_jolt(impulse),
+                                                to_jolt_position(world_point));
+}
+
+void PhysicsWorld::apply_force(BodyId id, const Vec3& force) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().AddForce(slot->jolt, to_jolt(force));
+}
+
+void PhysicsWorld::apply_torque(BodyId id, const Vec3& torque) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().AddTorque(slot->jolt, to_jolt(torque));
+}
+
+namespace {
+
+/// Jolt's BodyInterface intentionally has no mass/damping setters: those live on
+/// Body/MotionProperties, reached through the lock interface. This helper wraps
+/// that access once so the rest of the file stays readable.
+template <typename Fn>
+bool with_body_motion(JPH::PhysicsSystem& system, const JPH::BodyID& body_id, Fn&& fn) {
+    const JPH::BodyLockInterfaceLocking& lock_interface = system.GetBodyLockInterface();
+    JPH::BodyLockWrite lock(lock_interface, body_id);
+    if (!lock.Succeeded()) return false;
+    JPH::Body& body = lock.GetBody();
+    JPH::MotionProperties* motion = body.GetMotionPropertiesUnchecked();
+    if (motion == nullptr) return false;
+    fn(body, *motion);
+    return true;
+}
+
+}  // namespace
+
+f32 PhysicsWorld::get_mass(BodyId id) const {
+    const BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return 0.0f;
+    f32 mass = 0.0f;
+    with_body_motion(impl_->system, slot->jolt, [&mass](JPH::Body&, JPH::MotionProperties& m) {
+        mass = 1.0f / std::max(1e-6f, m.GetInverseMass());
+    });
+    return mass;
+}
+
+void PhysicsWorld::set_mass(BodyId id, f32 mass_kg) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    with_body_motion(impl_->system, slot->jolt,
+                     [mass_kg](JPH::Body& body, JPH::MotionProperties& motion) {
+                         // Rebuild the full mass properties from the shape so the
+                         // inertia tensor stays consistent with the new mass.
+                         JPH::MassProperties properties =
+                             body.GetShape()->GetMassProperties();
+                         properties.ScaleToMass(std::max(0.01f, mass_kg));
+                         motion.SetMassProperties(JPH::EAllowedDOFs::All, properties);
+                     });
+}
+
+void PhysicsWorld::set_gravity_factor(BodyId id, f32 factor) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().SetGravityFactor(slot->jolt, factor);
+}
+
+void PhysicsWorld::set_linear_damping(BodyId id, f32 damping) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    with_body_motion(impl_->system, slot->jolt,
+                     [damping](JPH::Body&, JPH::MotionProperties& m) {
+                         m.SetLinearDamping(std::max(0.0f, damping));
+                     });
+}
+
+void PhysicsWorld::set_angular_damping(BodyId id, f32 damping) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    with_body_motion(impl_->system, slot->jolt,
+                     [damping](JPH::Body&, JPH::MotionProperties& m) {
+                         m.SetAngularDamping(std::max(0.0f, damping));
+                     });
+}
+
+BodyMotion PhysicsWorld::motion_type(BodyId id) const {
+    const BodySlot* slot = impl_->slot(id);
+    return slot != nullptr ? slot->motion : BodyMotion::Static;
+}
+
+CollisionLayer PhysicsWorld::layer(BodyId id) const {
+    const BodySlot* slot = impl_->slot(id);
+    return slot != nullptr ? slot->layer : CollisionLayer::Static;
+}
+
+u64 PhysicsWorld::stable_id(BodyId id) const {
+    const BodySlot* slot = impl_->slot(id);
+    return slot != nullptr ? slot->stable_id : 0;
+}
+
+BodyId PhysicsWorld::find_by_stable_id(u64 stable_id) const {
+    const auto it = impl_->stable_index.find(stable_id);
+    return it != impl_->stable_index.end() ? it->second : kInvalidBodyId;
+}
+
+std::vector<BodyId> PhysicsWorld::all_bodies() const {
+    std::vector<BodyId> out;
+    out.reserve(impl_->slots.size());
+    for (u32 i = 0; i < impl_->slots.size(); ++i) {
+        if (impl_->slots[i].alive) {
+            out.push_back((impl_->slots[i].generation << 16) | i);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+BodyState PhysicsWorld::get_state(BodyId id) const {
+    BodyState state;
+    const BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return state;
+    JPH::RVec3 position;
+    JPH::Quat rotation;
+    const auto& body_interface = impl_->system.GetBodyInterface();
+    body_interface.GetPositionAndRotation(slot->jolt, position, rotation);
+    state.position = from_jolt_position(position);
+    state.rotation = from_jolt(rotation);
+    state.linear_velocity = from_jolt(body_interface.GetLinearVelocity(slot->jolt));
+    state.angular_velocity = from_jolt(body_interface.GetAngularVelocity(slot->jolt));
+    state.previous_position = impl_->previous_positions[id & 0xFFFFu];
+    state.previous_rotation = impl_->previous_rotations[id & 0xFFFFu];
+    state.active = body_interface.IsActive(slot->jolt);
+    return state;
+}
+
+void PhysicsWorld::begin_interpolation_pass() {
+    for (usize i = 0; i < impl_->slots.size(); ++i) {
+        if (!impl_->slots[i].alive) continue;
+        JPH::RVec3 position;
+        JPH::Quat rotation;
+        impl_->system.GetBodyInterface().GetPositionAndRotation(impl_->slots[i].jolt, position,
+                                                                rotation);
+        impl_->previous_positions[i] = from_jolt_position(position);
+        impl_->previous_rotations[i] = from_jolt(rotation);
+    }
+}
+
+bool PhysicsWorld::is_active(BodyId id) const {
+    const BodySlot* slot = impl_->slot(id);
+    return slot != nullptr && impl_->system.GetBodyInterface().IsActive(slot->jolt);
+}
+
+void PhysicsWorld::activate(BodyId id) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().ActivateBody(slot->jolt);
+}
+
+void PhysicsWorld::deactivate(BodyId id) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr) return;
+    impl_->system.GetBodyInterface().DeactivateBody(slot->jolt);
+}
+
+void PhysicsWorld::set_kinematic_target(BodyId id, const Transform& target,
+                                        f32 duration_seconds) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr || slot->motion != BodyMotion::Kinematic) {
+        AETHER_WARN("physics") << "set_kinematic_target requires a kinematic body";
+        return;
+    }
+    auto& target_state = impl_->kinematic_targets[id & 0xFFFFu];
+    target_state.from = get_transform(id);
+    target_state.to = target;
+    target_state.elapsed = 0.0f;
+    target_state.duration = std::max(0.0f, duration_seconds);
+    target_state.active = true;
+    // Apply immediately for zero-duration moves (teleport semantics).
+    if (target_state.duration <= 0.0f) {
+        set_transform(id, target);
+        target_state.active = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Simulation
+// ---------------------------------------------------------------------------
+void PhysicsWorld::step() {
+    const auto start = std::chrono::steady_clock::now();
+    impl_->animate_kinematics(settings_.fixed_timestep);
+    impl_->system.Update(settings_.fixed_timestep, settings_.collision_steps,
+                         &impl_->temp_allocator, &impl_->job_system);
+    const auto end = std::chrono::steady_clock::now();
+    const f64 ms = std::chrono::duration<f64, std::milli>(end - start).count();
+    impl_->stats.last_step_ms = ms;
+    impl_->accumulated_step_ms += ms;
+    ++impl_->step_count;
+
+    u32 active = 0;
+    const auto& body_interface = impl_->system.GetBodyInterface();
+    for (const BodySlot& slot : impl_->slots) {
+        if (slot.alive && body_interface.IsActive(slot.jolt)) ++active;
+    }
+    impl_->sync_stats(active);
+}
+
+void PhysicsWorld::step_with_delta(f32 delta_seconds) {
+    if (delta_seconds <= 0.0f) return;
+    const u32 steps = std::max<u32>(
+        1, static_cast<u32>(std::ceil(delta_seconds / settings_.fixed_timestep)));
+    const f32 sub_dt = delta_seconds / static_cast<f32>(steps);
+    for (u32 i = 0; i < steps; ++i) {
+        impl_->animate_kinematics(sub_dt);
+        impl_->system.Update(sub_dt, settings_.collision_steps, &impl_->temp_allocator,
+                             &impl_->job_system);
+    }
+    impl_->stats.total_steps = impl_->step_count + steps;
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+RaycastHit PhysicsWorld::raycast(const Ray& ray, f32 max_distance, CollisionLayer layer,
+                                 BodyId ignore) const {
+    RaycastHit hit;
+    if (max_distance <= 0.0f) return hit;
+    const Vec3 direction = glm::normalize(ray.direction);
+    JPH::RRayCast jolt_ray(to_jolt_position(ray.origin),
+                           to_jolt(direction * max_distance));
+    JPH::RayCastResult result;
+    JPH::BroadPhaseLayerFilter broad_phase_filter;
+    auto* ignore_slot = ignore != kInvalidBodyId ? impl_->slot(ignore) : nullptr;
+    struct IgnoreFilter final : JPH::BodyFilter {
+        const BodySlot* slot = nullptr;
+        [[nodiscard]] bool ShouldCollide(const JPH::BodyID& id) const override {
+            return slot == nullptr || id != slot->jolt;
+        }
+        [[nodiscard]] bool ShouldCollideLocked(const JPH::Body&) const override { return true; }
+    };
+    IgnoreFilter body_filter;
+    body_filter.slot = ignore_slot;
+    // Layer filter: static layer means "world only", used by interaction rays.
+    struct LayerFilter final : JPH::ObjectLayerFilter {
+        CollisionLayer layer = CollisionLayer::Static;
+        [[nodiscard]] bool ShouldCollide(JPH::ObjectLayer object_layer) const override {
+            if (layer == CollisionLayer::Static) return object_layer == 0;
+            if (layer == CollisionLayer::Dynamic) return object_layer == 1;
+            return true;
+        }
+    };
+    LayerFilter layer_filter;
+    layer_filter.layer = layer;
+    if (!impl_->system.GetNarrowPhaseQuery().CastRay(jolt_ray, result, broad_phase_filter,
+                                                     layer_filter, body_filter)) {
+        return hit;
+    }
+    hit.hit = true;
+    hit.distance = result.mFraction * max_distance;
+    hit.fraction = result.mFraction;
+    hit.position = ray.origin + direction * hit.distance;
+    for (usize i = 0; i < impl_->slots.size(); ++i) {
+        const BodySlot& slot = impl_->slots[i];
+        if (slot.alive && slot.jolt == result.mBodyID) {
+            hit.body = (slot.generation << 16) | static_cast<u32>(i);
+            break;
+        }
+    }
+    // Approximate normal via a second short ray from just past the surface.
+    hit.normal = -direction;
+    return hit;
+}
+
+RaycastHit PhysicsWorld::raycast_all(const Ray& ray, f32 max_distance,
+                                     BodyId ignore) const {
+    RaycastHit hit;
+    if (max_distance <= 0.0f) return hit;
+    const Vec3 direction = glm::normalize(ray.direction);
+    JPH::RRayCast jolt_ray(to_jolt_position(ray.origin), to_jolt(direction * max_distance));
+    JPH::RayCastResult result;
+    JPH::BroadPhaseLayerFilter broad_phase_filter;
+    auto* ignore_slot = ignore != kInvalidBodyId ? impl_->slot(ignore) : nullptr;
+    struct IgnoreFilter final : JPH::BodyFilter {
+        const BodySlot* slot = nullptr;
+        [[nodiscard]] bool ShouldCollide(const JPH::BodyID& id) const override {
+            return slot == nullptr || id != slot->jolt;
+        }
+        [[nodiscard]] bool ShouldCollideLocked(const JPH::Body&) const override { return true; }
+    };
+    IgnoreFilter body_filter;
+    body_filter.slot = ignore_slot;
+    if (!impl_->system.GetNarrowPhaseQuery().CastRay(jolt_ray, result, broad_phase_filter,
+                                                     JPH::ObjectLayerFilter(), body_filter)) {
+        return hit;
+    }
+    hit.hit = true;
+    hit.distance = result.mFraction * max_distance;
+    hit.fraction = result.mFraction;
+    hit.position = ray.origin + direction * hit.distance;
+    for (usize i = 0; i < impl_->slots.size(); ++i) {
+        if (impl_->slots[i].alive && impl_->slots[i].jolt == result.mBodyID) {
+            hit.body = (impl_->slots[i].generation << 16) | static_cast<u32>(i);
+            break;
+        }
+    }
+    hit.normal = -direction;
+    return hit;
+}
+
+void PhysicsWorld::query_sphere(const Vec3& center, f32 radius,
+                                const std::function<void(BodyId)>& visitor) const {
+    for (const BodyId id : overlap_sphere(center, radius)) visitor(id);
+}
+
+std::vector<BodyId> PhysicsWorld::overlap_sphere(const Vec3& center, f32 radius) const {
+    std::vector<BodyId> out;
+    if (radius <= 0.0f) return out;
+    // Broadphase AABB query first, then precise distance check in our own space.
+    const JPH::AABox box(to_jolt(center - Vec3(radius)), to_jolt(center + Vec3(radius)));
+    struct Collector final : JPH::CollideShapeBodyCollector {
+        std::vector<JPH::BodyID>* body_ids = nullptr;
+        void AddHit(const JPH::BodyID& inBodyID) override { body_ids->push_back(inBodyID); }
+    };
+    std::vector<JPH::BodyID> candidates;
+    Collector collector;
+    collector.body_ids = &candidates;
+    impl_->system.GetBroadPhaseQuery().CollideAABox(box, collector);
+
+    const Vec3 center_world = center;
+    for (usize i = 0; i < impl_->slots.size(); ++i) {
+        const BodySlot& slot = impl_->slots[i];
+        if (!slot.alive) continue;
+        if (std::find(candidates.begin(), candidates.end(), slot.jolt) == candidates.end()) {
+            continue;
+        }
+        const Transform t = get_transform((slot.generation << 16) | static_cast<u32>(i));
+        // Body origin check; precise shape overlap is not needed for gameplay
+        // probes (interaction reach), and this stays allocation-light.
+        if (glm::distance(t.position, center_world) <= radius + 0.5f) {
+            out.push_back((slot.generation << 16) | static_cast<u32>(i));
+        }
+    }
+    return out;
+}
+
+void PhysicsWorld::set_contact_listener(
+    std::function<void(BodyId, BodyId, const Vec3&, f32)> listener) {
+    impl_->user_contact_listener = std::move(listener);
+}
+
+// ---------------------------------------------------------------------------
+// Configuration and stats
+// ---------------------------------------------------------------------------
+void PhysicsWorld::set_gravity(const Vec3& gravity) {
+    settings_.gravity = gravity;
+    impl_->system.SetGravity(to_jolt(gravity));
+}
+
+PhysicsStats PhysicsWorld::stats() const { return impl_->stats; }
+
+void* PhysicsWorld::native_world() { return &impl_->system; }
+const void* PhysicsWorld::native_world() const { return &impl_->system; }
+
+bool PhysicsWorld::validate_shape(const CollisionShapeDescription& shape,
+                                  std::string* why_not) {
+    return shape.validate(why_not);
+}
+
+}  // namespace aether

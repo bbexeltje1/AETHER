@@ -1,0 +1,259 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "arena/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (GCC, RelWithDebInfo)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++
+
+      - name: Configure
+        run: |
+          cmake -S . -B build/ci -G Ninja \
+                -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+                -DAETHER_BUILD_TESTS=ON \
+                -DAETHER_BUILD_EDITOR=OFF \
+                -DAETHER_BUILD_TOOLS=OFF \
+                -DAETHER_WARNINGS_AS_ERRORS=OFF
+
+      - name: Build
+        run: cmake --build build/ci --parallel 2
+
+      - name: Test
+        run: ctest --test-dir build/ci --output-on-failure
+
+      - name: Game self-test (headless)
+        run: ./build/ci/bin/AetherGame --selftest
+
+      # The software renderer needs no GPU or display, so CI renders a real frame
+      # and uploads it. This is the only check that exercises geometry, lighting,
+      # fog and PNG output end to end.
+      - name: Render a frame
+        run: |
+          ./build/ci/bin/AetherGame --render outpost.png --simulate 60 --dust 0.4
+          test -s outpost.png
+
+      - name: Upload rendered frame
+        uses: actions/upload-artifact@v4
+        with:
+          name: outpost-frame-linux
+          path: outpost.png
+
+  windows:
+    name: Windows x64 (MSVC Release)
+    # windows-2022, not windows-latest: the latest image rolled forward to a
+    # Visual Studio that no longer offers the "Visual Studio 17 2022"
+    # generator, so configure failed before anything compiled.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # The Visual Studio generator needs no environment setup: MSBuild locates
+      # the toolset itself. Importing vcvars is only necessary for Ninja, so this
+      # stays as simple as possible.
+      - name: Configure
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake -S . -B build/ci -G "Visual Studio 17 2022" -A x64 \
+                -DAETHER_BUILD_TESTS=ON \
+                -DAETHER_BUILD_EDITOR=OFF \
+                -DAETHER_BUILD_TOOLS=OFF \
+                2>&1 | tee configure.log
+
+      - name: Report configure error
+        if: failure()
+        shell: bash
+        run: |
+          if grep -qi "CMake Error" configure.log; then
+            grep -A8 -i "CMake Error" configure.log | head -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          else
+            tail -25 configure.log | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+
+      - name: Build
+        run: cmake --build build/ci --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build/ci -C Release --output-on-failure
+
+      # The output layout differs between generators and configurations, so
+      # resolve the executable instead of assuming a Release subdirectory.
+      - name: Game self-test (headless)
+        shell: bash
+        run: |
+          exe=$(find build/ci -name AetherGame.exe -type f | head -1)
+          if [ -z "$exe" ]; then
+            echo "::error::AetherGame.exe not found under build/ci"
+            find build/ci -name "*.exe" | head -20
+            exit 1
+          fi
+          echo "running $exe"
+          "$exe" --selftest
+
+      - name: Render a frame
+        shell: bash
+        run: |
+          exe=$(find build/ci -name AetherGame.exe -type f | head -1)
+          echo "running $exe"
+          "$exe" --render outpost.png --simulate 60 --dust 0.4
+          test -s outpost.png
+
+      - name: Upload rendered frame
+        uses: actions/upload-artifact@v4
+        with:
+          name: outpost-frame-windows
+          path: outpost.png
+
+  # ---------------------------------------------------------------------------
+  # MSVC runtime consistency.
+  #
+  # A mixed /MT + /MD build does not warn: it fails at link time with LNK2038,
+  # or worse, links and leaves two CRTs in one process. This job proves on real
+  # MSVC that every target resolves to the same runtime, by asking MSBuild (which
+  # owns the actual flag) rather than trusting the CMake variables.
+  # ---------------------------------------------------------------------------
+  runtime:
+    name: Windows MSVC runtime consistency
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # Pipe through tee only to keep the log; pipefail makes a failed configure
+      # fail the step, which is what we want -- do not paper over it with || true.
+      - name: Configure
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake -S . -B build/rt -G "Visual Studio 17 2022" -A x64 \
+                -DAETHER_BUILD_TESTS=ON \
+                -DAETHER_BUILD_EDITOR=OFF \
+                -DAETHER_BUILD_TOOLS=OFF \
+                2>&1 | tee configure.log
+
+          echo "--- runtime-related configure output ---"
+          grep -iE "MSVC runtime" configure.log || true
+
+          # Match on a short phrase that does not straddle a line break.
+          if ! grep -q "verified the MSVC runtime" configure.log; then
+            while IFS= read -r line; do echo "::error::$line"; done < <(tail -40 configure.log)
+            exit 1
+          fi
+
+      - name: Assert Jolt is built with the dynamic runtime
+        shell: bash
+        run: |
+          # USE_STATIC_MSVC_RUNTIME_LIBRARY must be forced OFF by ThirdParty/.
+          if ! grep -qiE "^USE_STATIC_MSVC_RUNTIME_LIBRARY:[A-Z]+=OFF" build/rt/CMakeCache.txt; then
+            echo "::error::Jolt is not configured with USE_STATIC_MSVC_RUNTIME_LIBRARY=OFF"
+            grep -iE "USE_STATIC_MSVC" build/rt/CMakeCache.txt || true
+            exit 1
+          fi
+          echo "Jolt: USE_STATIC_MSVC_RUNTIME_LIBRARY=OFF"
+
+      # Build the MSBuild projects and inspect the generated flags. This is the
+      # authoritative check: it reads what the compiler will actually be told.
+      - name: Build Jolt and inspect the emitted runtime flag
+        shell: bash
+        run: |
+          cmake --build build/rt --config Release --target Jolt --parallel 2
+          # MSBuild writes command lines to the .vcxproj; msvcprt vs libcmt is
+          # decided by /MD vs /MT, so look for the flag in the build output.
+          echo "--- searching build artifacts for runtime directives ---"
+          grep -rhoE "/M[DT]d?" build/rt --include=*.vcxproj --include=*.props 2>/dev/null \
+            | sort | uniq -c || true
+
+      - name: Link the game and every test executable
+        shell: bash
+        run: |
+          # Linking is the real test: LNK2038/LNK2005/LNK1169 surface here.
+          cmake --build build/rt --config Release --parallel 2
+
+      # Run each suite separately so a fail-fast crash (0xc0000409) can be
+      # attributed to one binary and one test, not just "a test crashed".
+      # Each suite logs separately so a failure names the binary, and the log is
+      # kept for the annotation step below.
+      - name: Run all test suites
+        shell: bash
+        run: |
+          : > ctest.log
+          failed=0
+          for suite in Core Assets Physics Game Renderer; do
+            exe="build/rt/bin/tests/AetherTests_$suite.exe"
+            echo "===== AetherTests_$suite =====" >> ctest.log
+            if [ ! -f "$exe" ]; then
+              echo "missing binary: $exe" >> ctest.log
+              failed=1
+              continue
+            fi
+            set +e
+            "$exe" --reporter compact >> ctest.log 2>&1
+            rc=$?
+            set -e
+            echo "exit code: $rc" >> ctest.log
+            if [ $rc -ne 0 ]; then failed=1; fi
+          done
+          if [ $failed -ne 0 ]; then
+            echo "one or more suites failed; see ctest.log"
+            exit 1
+          fi
+          echo "all five suites passed"
+
+      - name: Report test failures
+        if: failure()
+        shell: bash
+        run: |
+          if [ -f ctest.log ]; then
+            grep -E "=====|exit code:|failed|FAILED|assertion|with expansion" ctest.log \
+              | tail -40 | while IFS= read -r line; do echo "::error::$line"; done || true
+          fi
+
+
+      # Locate the executable rather than hard-coding a config subdirectory:
+      # multi-config generators may or may not nest by configuration depending on
+      # whether the project sets RUNTIME_OUTPUT_DIRECTORY, and guessing it wrong
+      # fails with a bare "No such file or directory".
+      - name: Game self-test
+        shell: bash
+        run: |
+          exe=$(find build/rt -name AetherGame.exe -type f | head -1)
+          if [ -z "$exe" ]; then
+            echo "::error::AetherGame.exe not found under build/rt"
+            find build/rt -name "*.exe" | head -20
+            exit 1
+          fi
+          echo "running $exe"
+          "$exe" --selftest
+
+      - name: Simulation and rendering
+        shell: bash
+        run: |
+          exe=$(find build/rt -name AetherGame.exe -type f | head -1)
+          echo "running $exe"
+          "$exe" --simulate 60
+          "$exe" --render outpost.png --simulate 60 --dust 0.4
+          test -s outpost.png
+          echo "wrote outpost.png"

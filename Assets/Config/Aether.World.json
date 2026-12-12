@@ -1,0 +1,69 @@
+{
+  "$comment": "AETHER: OUTPOST runtime configuration. Read by AetherGame at startup. Values here are authoritative defaults; nothing gameplay-critical is hardcoded in C++.",
+
+  "world": {
+    "gravity": 1.62,
+    "fixed_timestep": 0.016666667,
+    "seed": 20241211
+  },
+
+  "player": {
+    "interaction_reach_m": 3.2,
+    "carry_stiffness": 60.0,
+    "carry_max_force_n": 400.0,
+    "walk_speed": 4.2,
+    "sprint_speed": 6.8,
+    "eye_height": 1.65,
+    "capsule_radius": 0.35,
+    "capsule_half_height": 0.5,
+    "jump_velocity": 3.4
+  },
+
+  "environment": {
+    "wind_prop_force_scale": 0.35,
+    "time": {
+      "day_length_minutes": 20.0,
+      "start_hours": 8.0
+    },
+    "weather": {
+      "seed": 24288,
+      "min_clear_seconds": 120.0,
+      "max_clear_seconds": 300.0,
+      "min_storm_seconds": 45.0,
+      "max_storm_seconds": 120.0,
+      "escalation_chance": 0.35,
+      "calm_wind_speed": 4.0,
+      "peak_wind_speed": 28.0
+    }
+  },
+
+  "terrain": {
+    "chunk_resolution": 16,
+    "cell_size": 1.0,
+    "chunk_count_x": 8,
+    "chunk_count_z": 8,
+    "height_scale": 6.0,
+    "noise_frequency": 0.06,
+    "octaves": 3
+  },
+
+  "outpost": {
+    "landing_pad_radius": 9.0,
+    "pad_height": 0.0,
+    "generator_fuel_units": 120.0,
+    "battery_capacity_joules": 200000.0,
+    "solar_rated_watts": 500.0,
+    "door_demand_watts": 180.0,
+    "light_demand_watts": 40.0,
+    "elevator_demand_watts": 900.0
+  },
+
+  "render": {
+    "width": 1600,
+    "height": 900,
+    "vsync": true,
+    "field_of_view_degrees": 70.0,
+    "near_plane": 0.1,
+    "far_plane": 2000.0
+  }
+}

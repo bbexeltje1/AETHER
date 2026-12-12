@@ -1,0 +1,12 @@
+* text=auto eol=lf
+
+# Batch files must keep CRLF. cmd.exe mis-parses labels and `goto` targets in
+# LF-only .bat files ("The system cannot find the batch label specified"), which
+# would make run.bat fail on a fresh clone even though it works in the editor.
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+*.png binary
+*.jpg binary
+*.glb binary
+*.blend binary
