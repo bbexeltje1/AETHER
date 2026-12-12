@@ -63,6 +63,17 @@ if(AETHER_BUILD_INTERACTIVE)
     target_link_libraries(AetherExcavationChallenge PRIVATE AetherGameWorld SDL3::SDL3 aether_imgui)
     target_include_directories(AetherExcavationChallenge PRIVATE ${PROJECT_SOURCE_DIR}/ThirdParty/miniaudio)
     target_compile_features(AetherExcavationChallenge PRIVATE cxx_std_20)
+
+    # Pin the per-configuration output directory exactly like AetherGame. Only the
+    # global CMAKE_RUNTIME_OUTPUT_DIRECTORY was set before, and a multi-config
+    # generator (Visual Studio) appends the configuration to it, so this executable
+    # landed in bin/Release/ while every documented path and run.bat say bin/.
+    set_target_properties(AetherExcavationChallenge PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin"
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin"
+        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}/bin"
+    )
 endif()
 
 if(MSVC)

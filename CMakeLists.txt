@@ -141,6 +141,13 @@ if(AETHER_BUILD_INTERACTIVE)
     set(SDL_TESTS OFF CACHE BOOL "" FORCE)
     set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+    # Static SDL on purpose. A shared SDL3 is the upstream default on Windows, so
+    # the interactive executable would need SDL3.dll next to it and would fail with
+    # "The code execution cannot proceed because SDL3.dll was not found" when run
+    # from bin/. Linking SDL statically keeps the playable build a single executable.
+    # The Vulkan target in Game/Planetary sets this explicitly and it wins there.
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
     # Explicit headless SDL mode is for CI containers without a desktop stack.
     # Interactive desktop builds must keep SDL's native X11/Wayland backend on.
     if(UNIX AND NOT APPLE AND AETHER_SDL_HEADLESS)

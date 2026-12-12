@@ -11,12 +11,19 @@ REM    2. configure and build Release into build\win
 REM    3. run the test suite (5 suites, ~290 cases)
 REM    4. play the simulation for 10 minutes of world time and print a report
 REM    5. render five reference frames of the outpost into output\
-REM    6. open two of them and keep this window open with a summary
+REM    6. build the INTERACTIVE excavation game and launch it, if requested
 REM
-REM  There is no game window yet: rendering is offline to PNG (see ROADMAP.md).
-REM  "Running the game" today means the fixed-step world simulation plus frames.
+REM  The playable game is AetherExcavationChallenge: a real window with a main
+REM  menu, options, an excavator and first/third person views. It is not built by
+REM  default because it fetches SDL3 from GitHub once on the first configure, so
+REM  it needs network access then. Ask for it explicitly:
 REM
-REM  Everything is vendored, so no network access is needed after git pull.
+REM      run.bat PLAY=1
+REM
+REM  AetherGame itself has no window: its rendering is offline to PNG.
+REM
+REM  The default build is fully vendored: no network access after git pull.
+REM  Only PLAY=1 fetches SDL3, once, on its first configure.
 REM  Delete build\win at any point to force a clean rebuild.
 REM
 REM  Environment hooks (diagnostics and the repository's own tests):
@@ -29,9 +36,19 @@ setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
 set "BUILD_DIR=build\win"
+set "PLAY_BUILD_DIR=build\win-play"
 set "OUT_DIR=output"
 set "EXE=%BUILD_DIR%\bin\AetherGame.exe"
+set "PLAY_EXE=%PLAY_BUILD_DIR%\bin\AetherExcavationChallenge.exe"
 set "FAILED=0"
+
+REM PLAY=1 (or --play, or AETHER_PLAY=1) also builds and launches the playable
+REM game. It is separate from %BUILD_DIR% because it needs SDL3 and is a different
+REM configuration; keeping it apart means the default build stays SDL-free.
+set "WANT_PLAY=0"
+if /i "%~1"=="PLAY=1" set "WANT_PLAY=1"
+if /i "%~1"=="--play" set "WANT_PLAY=1"
+if "%AETHER_PLAY%"=="1" set "WANT_PLAY=1"
 
 REM Captured here, outside any block: referencing %ProgramFiles(x86)% directly
 REM inside a parenthesised block makes cmd fail with "was unexpected at this
@@ -199,12 +216,23 @@ call :render ground --dust 0.15 --daylight 0.78 --ground-view
 call :render debug  --dust 0.00 --daylight 0.85 --debug-draw
 
 REM ---------------------------------------------------------------------------
-REM 8. Summary and open the frames
+REM 8. The playable game, only when asked for. Kept in a subroutine and in its
+REM    own build folder: turning on AETHER_BUILD_INTERACTIVE changes what CMake
+REM    fetches, and the split keeps the default build free of SDL. The first
+REM    configure needs network access: SDL3 is downloaded at a pinned tag.
+REM    A subroutine rather than an inline block on purpose -- the generator
+REM    argument carries the detected instance path, and a path containing
+REM    parentheses would break cmd's block parser (see the PF86 note above).
+REM ---------------------------------------------------------------------------
+if "%WANT_PLAY%"=="1" call :play
+
+REM ---------------------------------------------------------------------------
+REM 9. Summary and open the frames
 REM ---------------------------------------------------------------------------
 echo.
 echo ===========================================================================
 if "%FAILED%"=="1" (
-    echo   BUILD OK  --  SOME TESTS FAILED ^(see the output above^)
+    echo   BUILD OK  --  SOME CHECKS FAILED ^(see the output above^)
 ) else (
     echo   BUILD OK  --  ALL TESTS PASSED
 )
@@ -216,6 +244,11 @@ echo.
 echo   Simulation report:   %EXE% --simulate 600
 echo   Custom render:       %EXE% --render my.png --dust 0.8 --daylight 0.3 --width 1920 --height 1080
 echo   All options:         %EXE% --help
+if "%WANT_PLAY%"=="1" (
+    echo   Play the game:       %PLAY_EXE%
+) else (
+    echo   Build + play game:  run.bat PLAY=1
+)
 echo.
 echo   Opening the clear and sunset frames...
 if exist "%OUT_DIR%\outpost_clear.png"  start "" "%OUT_DIR%\outpost_clear.png"
@@ -351,6 +384,57 @@ echo   "Desktop development with C++" and apply. Then run run.bat again.
 echo   See Docs\BUILD_WINDOWS.md.
 echo.
 exit /b 1
+
+REM ---------------------------------------------------------------------------
+REM :play -- configure, build and launch the interactive excavation game.
+REM  Sets FAILED=1 on a build failure so the exit code reflects it, but a
+REM  missing network on the first configure is only a warning: the rest of the
+REM  script (tests, simulation, frames) has already succeeded at this point.
+REM ---------------------------------------------------------------------------
+:play
+echo.
+echo [play] Configuring the interactive game in %PLAY_BUILD_DIR% ...
+call :do_play_configure
+if errorlevel 1 (
+    echo.
+    echo [WARNING] Could not configure the interactive game.
+    echo           The first configure downloads SDL3 from GitHub, so this step
+    echo           needs network access. Everything else above still succeeded.
+    exit /b 1
+)
+echo [play] Building AetherExcavationChallenge...
+cmake --build "%PLAY_BUILD_DIR%" --config Release --parallel --target AetherExcavationChallenge
+if errorlevel 1 (
+    echo [WARNING] The interactive game failed to build ^(see the compiler output above^).
+    set "FAILED=1"
+    exit /b 1
+)
+if not exist "%PLAY_EXE%" (
+    echo [WARNING] Built, but the executable was not found at:
+    echo           %PLAY_EXE%
+    set "FAILED=1"
+    exit /b 1
+)
+echo.
+echo [play] Launching the game.
+echo        Main menu: BEGIN EXCAVATION.
+echo        WASD move / drive, SPACE scoop, Q dump, E enter or exit,
+echo        C first or third person, ESC pause.
+echo        Close the game window to return here.
+echo.
+start "" /wait "%PLAY_EXE%"
+exit /b 0
+
+REM ---------------------------------------------------------------------------
+REM :do_play_configure -- one cmake invocation, generator chosen by detection.
+REM ---------------------------------------------------------------------------
+:do_play_configure
+if "%USE_VS%"=="1" (
+    cmake -S . -B "%PLAY_BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DCMAKE_GENERATOR_INSTANCE="%VS_INSTALL%" -DAETHER_BUILD_INTERACTIVE=ON -DAETHER_BUILD_TESTS=OFF -DAETHER_BUILD_EDITOR=OFF -DAETHER_BUILD_TOOLS=OFF
+) else (
+    cmake -S . -B "%PLAY_BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DAETHER_BUILD_INTERACTIVE=ON -DAETHER_BUILD_TESTS=OFF -DAETHER_BUILD_EDITOR=OFF -DAETHER_BUILD_TOOLS=OFF
+)
+exit /b %errorlevel%
 
 REM ---------------------------------------------------------------------------
 REM :do_configure [generator args...]

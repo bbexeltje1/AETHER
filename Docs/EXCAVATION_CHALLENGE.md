@@ -6,11 +6,27 @@ fetched at a pinned upstream release only when the optional target is requested.
 
 ## Build and run
 
+On Windows, the one-step way is:
+
+```bat
+run.bat PLAY=1
+```
+
+That configures and builds the game into `build\win-play` and launches it, leaving
+the default `run.bat` flow (tests, simulation, frames) untouched. The first run
+needs network access, because SDL3 is downloaded from GitHub at a pinned tag.
+
+By hand, on any platform:
+
 ```sh
 cmake -S . -B build/interactive -DAETHER_BUILD_INTERACTIVE=ON
 cmake --build build/interactive --target AetherExcavationChallenge -j2
 build/interactive/bin/AetherExcavationChallenge
 ```
+
+The executable always lands in `<build>/bin/`, including with a multi-config
+generator such as Visual Studio (`--config Release`). SDL is linked statically, so
+no `SDL3.dll` has to sit next to it.
 
 Desktop Linux users need the development dependencies for SDL3's video backend
 (X11 or Wayland; see the SDL3 Linux build requirements). On Windows and macOS,
