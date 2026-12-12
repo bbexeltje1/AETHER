@@ -188,6 +188,26 @@ jobs:
           echo "--- test binaries found ---" | tee -a ctest.log
           find build/rt -name "AetherTests_*.exe" | tee -a ctest.log
           status=0
+          # Core crashes on MSVC (0xc0000409) while [log] passes. Run each
+          # [config] case on its own so the crash is attributed to one case, not
+          # to a whole tag.
+          coreexe="build/rt/bin/tests/AetherTests_Core.exe"
+          if [ -f "$coreexe" ]; then
+            "$coreexe" --list-tests 2>/dev/null | grep -A1 "^  " | grep -v "^--" \
+              | head -40 | tee core_list.txt
+            # Run each test by exact name.
+            grep -E "^  " core_list.txt | sed 's/^  //' | while IFS= read -r tname; do
+              set +e
+              "$coreexe" "$tname" --reporter compact > one.log 2>&1
+              rc=$?
+              set -e
+              if [ $rc -ne 0 ]; then
+                echo "::error::CRASH rc=$rc in: $tname"
+                tail -5 one.log | while IFS= read -r l; do echo "::error::   $l"; done
+              fi
+            done
+          fi
+
           # Core is the only failing suite on MSVC, so bisect it by tag first.
           # A fail-fast (0xc0000409) aborts the binary, so run each tag alone.
           core="build/rt/bin/tests/AetherTests_Core.exe"
