@@ -178,100 +178,43 @@ jobs:
 
       # Run each suite separately so a fail-fast crash (0xc0000409) can be
       # attributed to one binary and one test, not just "a test crashed".
+      # Each suite logs separately so a failure names the binary, and the log is
+      # kept for the annotation step below.
       - name: Run all test suites
         shell: bash
         run: |
-          set -o pipefail
-          # Truncate first: appending to a log and then clearing it would throw
-          # away everything the diagnostics wrote.
           : > ctest.log
-          echo "--- test binaries found ---" | tee -a ctest.log
-          find build/rt -name "AetherTests_*.exe" | tee -a ctest.log
-          status=0
-          # Core crashes on MSVC (0xc0000409) while [log] passes. Get a stack:
-          # enable WER local dumps for the process, run the failing tag, and
-          # print a backtrace with cdb if it is on the image.
-          if [ -f build/rt/bin/tests/AetherTests_Core.exe ]; then
-            export WER_DUMP=1
-            reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps" /v DumpFolder /t REG_EXPAND_SZ /d "%CD%\\dumps" /f >/dev/null 2>&1 || true
-            reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps" /v DumpType /t REG_DWORD /d 2 /f >/dev/null 2>&1 || true
-            mkdir -p dumps
-            set +e
-            build/rt/bin/tests/AetherTests_Core.exe "[config]" --reporter compact > corecfg.log 2>&1
-            cfgrc=$?
-            set -e
-            echo "::error::[config] exit=$cfgrc"
-            tail -12 corecfg.log | while IFS= read -r line; do echo "::error::  $line"; done
-            ls -la dumps 2>/dev/null | tee -a ctest.log || true
-            dump=$(ls dumps/*.dmp 2>/dev/null | head -1)
-            if [ -n "$dump" ]; then
-              cdb=$(find "/c/Program Files (x86)/Windows Kits/10/Debuggers/x64" -name cdb.exe 2>/dev/null | head -1)
-              if [ -n "$cdb" ]; then
-                "$cdb" -z "$dump" -c "kb; q" 2>&1 | head -60 | while IFS= read -r l; do echo "::error::DBG $l"; done
-              else
-                echo "::error::no cdb.exe found for the dump"
-              fi
-            fi
-          fi
-
-          # Core is the only failing suite on MSVC, so bisect it by tag first.
-          # A fail-fast (0xc0000409) aborts the binary, so run each tag alone.
-          core="build/rt/bin/tests/AetherTests_Core.exe"
-          if [ -f "$core" ]; then
-            for tag in "[config]" "[log]" "[math]"; do
-              set +e
-              "$core" "$tag" --reporter compact > "core_tag.log" 2>&1
-              trc=$?
-              set -e
-              echo "::error::Core tag $tag exit=$trc" 
-              tail -6 "core_tag.log" | while IFS= read -r line; do echo "::error::  $line"; done
-            done
-          fi
+          failed=0
           for suite in Core Assets Physics Game Renderer; do
-            echo "===== AetherTests_$suite =====" | tee -a ctest.log
-            # Flat output directory for every configuration (see Tests/CMakeLists),
-            # so no Release/ subdirectory and no guessing.
             exe="build/rt/bin/tests/AetherTests_$suite.exe"
+            echo "===== AetherTests_$suite =====" >> ctest.log
             if [ ! -f "$exe" ]; then
-              echo "::error::missing test binary: $exe"
-              status=1
+              echo "missing binary: $exe" >> ctest.log
+              failed=1
               continue
             fi
-            echo "--- $exe" | tee -a ctest.log
-            # --success shows which case passed last, which localises a crash.
-            # No set -e, but capture explicitly and log to stdout, because a
-            # non-zero exit inside a `run:` step aborts the step: the diagnostic
-            # lines below would never execute.
             set +e
-            "$exe" --reporter compact --success > "raw_$suite.log" 2>&1
+            "$exe" --reporter compact >> ctest.log 2>&1
             rc=$?
             set -e
-            echo "   exit code: $rc" | tee -a ctest.log
-            cat "raw_$suite.log" >> ctest.log
-            if [ $rc -ne 0 ]; then
-              echo "::error::AetherTests_$suite exited with code $rc"
-              echo "--- last 15 lines of raw_$suite.log ---" >> ctest.log
-              tail -15 "raw_$suite.log" >> ctest.log
-              status=1
-            fi
+            echo "exit code: $rc" >> ctest.log
+            if [ $rc -ne 0 ]; then failed=1; fi
           done
-          exit $status
+          if [ $failed -ne 0 ]; then
+            echo "one or more suites failed; see ctest.log"
+            exit 1
+          fi
+          echo "all five suites passed"
 
-      # The Actions log is not readable through the API, so a failure is
-      # re-emitted as annotations. This is how the MSVC-specific test failures
-      # become diagnosable without a Windows machine.
       - name: Report test failures
         if: failure()
         shell: bash
         run: |
           if [ -f ctest.log ]; then
-            grep -E "failed|FAILED|assertion|with expansion|error:|=====|----.*exe" ctest.log \
-              | head -60 | while IFS= read -r line; do echo "::error::$line"; done
-            echo "::error::---- last 30 lines ----"
-            tail -30 ctest.log | while IFS= read -r line; do echo "::error::$line"; done
-          else
-            echo "::error::no ctest.log was produced"
+            grep -E "=====|exit code:|failed|FAILED|assertion|with expansion" ctest.log \
+              | tail -40 | while IFS= read -r line; do echo "::error::$line"; done || true
           fi
+
 
       - name: Game self-test
         shell: bash
