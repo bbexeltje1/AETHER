@@ -9,53 +9,63 @@ REM  It will:
 REM    1. find CMake and an MSVC x64 toolset
 REM    2. configure and build Release into build\win
 REM    3. run the test suite (5 suites, ~290 cases)
-REM    4. play the simulation for 10 minutes of world time and print a report
-REM    5. render five reference frames of the outpost into output\
-REM    6. build the INTERACTIVE excavation game and launch it, if requested
+REM    4. optionally simulate 10 minutes of world time and report  (SIM)
+REM    5. optionally render five reference frames into output\    (RENDER)
+REM    6. launch the game window
 REM
-REM  The playable game is AetherExcavationChallenge: a real window with a main
-REM  menu, options, an excavator and first/third person views. It is not built by
-REM  default because it fetches SDL3 from GitHub once on the first configure, so
-REM  it needs network access then. Ask for it explicitly:
+REM  The game is AetherExcavationChallenge: a real window with a main menu,
+REM  options, an excavator and first/third person views. It is built by default.
 REM
-REM      run.bat PLAY        (or: run.bat PLAY=1)
+REM  Steps 4 and 5 are off by default, so a plain run goes straight to playing:
 REM
-REM  AetherGame itself has no window: its rendering is offline to PNG.
+REM      run.bat RENDER      also write five reference PNGs into output\
+REM      run.bat SIM         also simulate 600 s of world time and report
 REM
-REM  The default build is fully vendored: no network access after git pull.
-REM  Only PLAY=1 fetches SDL3, once, on its first configure.
-REM  Delete build\win at any point to force a clean rebuild.
+REM  The flags combine, and "RENDER=1" is accepted as well as "RENDER". cmd.exe
+REM  splits arguments on "=", so the flags are read from %* rather than tested
+REM  against %~1, which could never match "RENDER=1". PLAY is still accepted and
+REM  does nothing extra: the game is no longer opt-in.
+REM
+REM  The first configure fetches SDL3 from GitHub at a pinned tag and caches it in
+REM  build\win\_deps; that is the only step needing network access. Everything
+REM  else is vendored. Delete build\win at any point to force a clean rebuild.
+REM
+REM  AetherGame is built alongside the game and has no window: it is the headless
+REM  simulation and offline PNG renderer that CI uses.
 REM
 REM  Environment hooks (diagnostics and the repository's own tests):
 REM    AETHER_DRY_RUN=1    stop after toolset detection and print what was found
+REM    AETHER_RENDER=1     same as passing RENDER
 REM    AETHER_VSWHERE      use this vswhere.exe instead of the default location
 REM    FIX_NO_PAUSE=1      exit instead of waiting for a keypress
+REM    FIX_NO_RETRY=1      fail immediately instead of offering a retry
 REM    FIX_EXPECT_TOOLSET  fail unless detection settles on this cl.exe path
 REM ===========================================================================
+
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
 set "BUILD_DIR=build\win"
-set "PLAY_BUILD_DIR=build\win-play"
 set "OUT_DIR=output"
 set "EXE=%BUILD_DIR%\bin\AetherGame.exe"
-set "PLAY_EXE=%PLAY_BUILD_DIR%\bin\AetherExcavationChallenge.exe"
+set "PLAY_EXE=%BUILD_DIR%\bin\AetherExcavationChallenge.exe"
 set "FAILED=0"
+set "BUILD_JOBS="
 
-REM PLAY also builds and launches the playable game. It is a separate build
-REM folder because it needs SDL3 and is a different configuration; keeping it
-REM apart means the default build stays SDL-free.
-REM
-REM cmd.exe splits arguments on "=", so "run.bat PLAY=1" arrives as %~1=PLAY and
-REM %~2=1 -- a test against "PLAY=1" can never match. Iterating over %* keeps the
-REM whole token and accepts both "run.bat PLAY" and "run.bat PLAY=1".
-set "WANT_PLAY=0"
+REM Flags, read from %*: cmd.exe splits arguments on "=", so "RENDER=1"
+REM arrives as %~1=RENDER and %~2=1, and a test against "RENDER=1" could
+REM never match. Iterating %* keeps whole tokens, so "RENDER" and "RENDER=1"
+REM both work. PLAY is accepted for compatibility: the game is the default.
+set "WANT_RENDER=0"
+set "WANT_SIM=0"
 for %%a in (%*) do (
-    if /i "%%~a"=="PLAY"     set "WANT_PLAY=1"
-    if /i "%%~a"=="PLAY=1"   set "WANT_PLAY=1"
-    if /i "%%~a"=="--play"   set "WANT_PLAY=1"
+    if /i "%%~a"=="RENDER"   set "WANT_RENDER=1"
+    if /i "%%~a"=="RENDER=1" set "WANT_RENDER=1"
+    if /i "%%~a"=="SIM"      set "WANT_SIM=1"
+    if /i "%%~a"=="SIM=1"    set "WANT_SIM=1"
 )
-if "%AETHER_PLAY%"=="1" set "WANT_PLAY=1"
+if "%AETHER_RENDER%"=="1" set "WANT_RENDER=1"
+if "%AETHER_DRYRUN%"=="1" set "AETHER_DRY_RUN=1"
 
 REM Captured here, outside any block: referencing %ProgramFiles(x86)% directly
 REM inside a parenthesised block makes cmd fail with "was unexpected at this
@@ -165,23 +175,31 @@ REM 3. Configure
 REM ---------------------------------------------------------------------------
 echo.
 echo [1/5] Configuring...
-REM CMAKE_GENERATOR_INSTANCE pins the exact installation, so a machine with both
-REM the IDE and Build Tools configures against the instance detected above
-REM instead of whichever one CMake happens to pick.
-if "%USE_VS%"=="1" (
-    call :do_configure -G "Visual Studio 17 2022" -A x64 -DCMAKE_GENERATOR_INSTANCE="%VS_INSTALL%"
-) else (
-    call :do_configure -G Ninja -DCMAKE_BUILD_TYPE=Release
+REM :do_configure picks the generator from USE_VS, so the generator argument
+REM is written down in exactly one place. The retry path calls the same
+REM subroutine instead of repeating it: duplicating that invocation is how the
+REM two spellings drifted apart before.
+call :do_configure
+if errorlevel 1 (
+    call :ask_retry "CMake configure failed" || goto :fail_configure
+    call :do_configure
+    if errorlevel 1 goto :fail_configure
 )
-if errorlevel 1 goto :fail_configure
 
 REM ---------------------------------------------------------------------------
 REM 4. Build
 REM ---------------------------------------------------------------------------
 echo.
-echo [2/5] Building... ^(the first build takes a few minutes; later runs are incremental^)
-cmake --build "%BUILD_DIR%" --config Release --parallel
-if errorlevel 1 goto :fail_build
+echo [2/5] Building the game and the tests... ^(the first build takes a few minutes; later runs are incremental^)
+REM BUILD_JOBS comes from CMake, which sized it for this machine; several
+REM translation units pull in Jolt and miniaudio and need ~1 GB each to compile.
+call :read_build_jobs
+cmake --build "%BUILD_DIR%" --config Release --parallel %BUILD_JOBS%
+if errorlevel 1 (
+    call :ask_retry "Build failed" || goto :fail_build
+    cmake --build "%BUILD_DIR%" --config Release --parallel %BUILD_JOBS%
+    if errorlevel 1 goto :fail_build
+)
 if not exist "%EXE%" goto :fail_build
 
 REM ---------------------------------------------------------------------------
@@ -198,72 +216,76 @@ if errorlevel 1 (
 )
 
 REM ---------------------------------------------------------------------------
-REM 6. Play the simulation. 600 s of world time = 36 000 fixed steps, which shows
-REM    weather transitions, solar output falling off and the battery filling.
+REM 6. Optional simulation report. 600 s of world time = 36 000 fixed steps,
+REM    which shows weather transitions, solar output falling off, battery fill.
 REM ---------------------------------------------------------------------------
-echo.
-echo [4/5] Simulating 600 s of world time...
-echo.
-"%EXE%" --simulate 600
-if errorlevel 1 (
-    echo [WARNING] The simulation run reported a failure.
-    set "FAILED=1"
+if "!WANT_SIM!"=="1" (
+    echo.
+    echo [4/5] Simulating 600 s of world time...
+    echo.
+    "%EXE%" --simulate 600
+    if errorlevel 1 (
+        echo [WARNING] The simulation run reported a failure.
+        set "FAILED=1"
+    )
+) else (
+    echo.
+    echo [4/5] Simulation report skipped ^(add SIM to include it^).
 )
 
 REM ---------------------------------------------------------------------------
-REM 7. Render frames. The renderer is pure CPU code: no GPU or display needed.
+REM 7. Optional frames. The software renderer is pure CPU code: no GPU needed.
+REM    Off by default, so a normal run goes straight to the game window.
 REM ---------------------------------------------------------------------------
-echo.
-echo [5/5] Rendering frames into %OUT_DIR% ...
-if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
-call :render clear  --dust 0.00 --daylight 0.85
-call :render storm  --dust 0.50 --daylight 0.62
-call :render sunset --dust 0.08 --daylight 0.18
-call :render ground --dust 0.15 --daylight 0.78 --ground-view
-call :render debug  --dust 0.00 --daylight 0.85 --debug-draw
+if "%WANT_RENDER%"=="1" (
+    echo.
+    echo [5/5] Rendering frames into %OUT_DIR% ...
+    if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
+    call :render clear  --dust 0.00 --daylight 0.85
+    call :render storm  --dust 0.50 --daylight 0.62
+    call :render sunset --dust 0.08 --daylight 0.18
+    call :render ground --dust 0.15 --daylight 0.78 --ground-view
+    call :render debug  --dust 0.00 --daylight 0.85 --debug-draw
+) else (
+    echo.
+    echo [5/5] Reference frames skipped ^(add RENDER to write them^).
+)
 
 REM ---------------------------------------------------------------------------
-REM 8. The playable game, only when asked for. Kept in a subroutine and in its
-REM    own build folder: turning on AETHER_BUILD_INTERACTIVE changes what CMake
-REM    fetches, and the split keeps the default build free of SDL. The first
-REM    configure needs network access: SDL3 is downloaded at a pinned tag.
-REM    A subroutine rather than an inline block on purpose -- the generator
-REM    argument carries the detected instance path, and a path containing
-REM    parentheses would break cmd's block parser (see the PF86 note above).
+REM 8. Launch the game. The build in step 2 already produced it, so this only
+REM    starts the window and waits for it to close. It is a subroutine so that
+REM    a failure inside it cannot break out of the surrounding flow.
 REM ---------------------------------------------------------------------------
-if "%WANT_PLAY%"=="1" call :play
+call :play
 
 REM ---------------------------------------------------------------------------
-REM 9. Summary and open the frames
+REM 9. Summary
 REM ---------------------------------------------------------------------------
 echo.
 echo ===========================================================================
 if "%FAILED%"=="1" (
-    echo   BUILD OK  --  SOME CHECKS FAILED ^(see the output above^)
+    echo   SOME CHECKS FAILED ^(see the output above^)
 ) else (
-    echo   BUILD OK  --  ALL TESTS PASSED
+    echo   ALL TESTS PASSED
 )
 echo ===========================================================================
 echo.
-echo   Frames written:
-for %%f in ("%OUT_DIR%\outpost_*.png") do echo       %%~ff
+echo   Game             : %PLAY_EXE%
+echo   Run it again     : run.bat
+echo   With PNG frames  : run.bat RENDER
+echo   With sim report  : run.bat SIM
 echo.
-echo   Simulation report:   %EXE% --simulate 600
-echo   Custom render:       %EXE% --render my.png --dust 0.8 --daylight 0.3 --width 1920 --height 1080
-echo   All options:         %EXE% --help
-if "%WANT_PLAY%"=="1" (
-    echo   Play the game:       %PLAY_EXE%
-) else (
-    echo   Build + play game:  run.bat PLAY=1
+if "%WANT_RENDER%"=="1" (
+    echo   Frames written:
+    for %%f in ("%OUT_DIR%\outpost_*.png") do echo       %%~ff
+    echo.
+    echo   Opening the clear and sunset frames...
+    if exist "%OUT_DIR%\outpost_clear.png"  start "" "%OUT_DIR%\outpost_clear.png"
+    if exist "%OUT_DIR%\outpost_sunset.png" start "" "%OUT_DIR%\outpost_sunset.png"
+    echo.
 )
-echo.
-echo   Opening the clear and sunset frames...
-if exist "%OUT_DIR%\outpost_clear.png"  start "" "%OUT_DIR%\outpost_clear.png"
-if exist "%OUT_DIR%\outpost_sunset.png" start "" "%OUT_DIR%\outpost_sunset.png"
-echo.
-if "%FIX_NO_PAUSE%"=="1" exit /b %FAILED%
-echo   Press any key to close this window.
-pause >nul
+REM No keypress here on purpose: whoever ran this asked for a build and a game,
+REM not for permission to leave. tidy.bat can chain this script safely.
 exit /b %FAILED%
 
 REM ===========================================================================
@@ -399,26 +421,14 @@ REM  missing network on the first configure is only a warning: the rest of the
 REM  script (tests, simulation, frames) has already succeeded at this point.
 REM ---------------------------------------------------------------------------
 :play
-echo.
-echo [play] Configuring the interactive game in %PLAY_BUILD_DIR% ...
-call :do_play_configure
-if errorlevel 1 (
-    echo.
-    echo [WARNING] Could not configure the interactive game.
-    echo           The first configure downloads SDL3 from GitHub, so this step
-    echo           needs network access. Everything else above still succeeded.
-    exit /b 1
-)
-echo [play] Building AetherExcavationChallenge...
-cmake --build "%PLAY_BUILD_DIR%" --config Release --parallel --target AetherExcavationChallenge
-if errorlevel 1 (
-    echo [WARNING] The interactive game failed to build ^(see the compiler output above^).
-    set "FAILED=1"
-    exit /b 1
-)
+REM The game is built by the main build above: AETHER_BUILD_GAME defaults to ON.
+REM This only confirms the binary exists and starts it.
 if not exist "%PLAY_EXE%" (
-    echo [WARNING] Built, but the executable was not found at:
+    echo.
+    echo [WARNING] The game executable was not found at:
     echo           %PLAY_EXE%
+    echo           The build above should have produced it. If AETHER_BUILD_GAME
+    echo           was switched off, rebuild without that override.
     set "FAILED=1"
     exit /b 1
 )
@@ -431,25 +441,51 @@ echo        Close the game window to return here.
 echo.
 start "" /wait "%PLAY_EXE%"
 exit /b 0
+REM ---------------------------------------------------------------------------
+REM :ask_retry "what failed" -- offer a retry: 0 to retry, 1 to give up.
+REM  Only offered when somebody can answer. FIX_NO_RETRY=1 (used by this
+REM  repository's own tests) fails at once, and so does a script with no stdin.
+REM ---------------------------------------------------------------------------
+:ask_retry
+if "%FIX_NO_RETRY%"=="1" exit /b 1
+if "%FIX_NO_PAUSE%"=="1" exit /b 1
+echo.
+echo [failed] %~1
+set "RETRY_ANSWER="
+set /p "RETRY_ANSWER=Retry? [y/N] "
+if /i "!RETRY_ANSWER!"=="y"   exit /b 0
+if /i "!RETRY_ANSWER!"=="yes" exit /b 0
+exit /b 1
 
 REM ---------------------------------------------------------------------------
-REM :do_play_configure -- one cmake invocation, generator chosen by detection.
+REM :read_build_jobs -- take the parallel job count CMake computed.
+REM  Configure is already done at the points this is called, so the cache exists.
+REM  Falls back to 2, which is what CI uses, if anything is missing.
 REM ---------------------------------------------------------------------------
-:do_play_configure
-if "%USE_VS%"=="1" (
-    cmake -S . -B "%PLAY_BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DCMAKE_GENERATOR_INSTANCE="%VS_INSTALL%" -DAETHER_BUILD_INTERACTIVE=ON -DAETHER_BUILD_TESTS=OFF -DAETHER_BUILD_EDITOR=OFF -DAETHER_BUILD_TOOLS=OFF
-) else (
-    cmake -S . -B "%PLAY_BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DAETHER_BUILD_INTERACTIVE=ON -DAETHER_BUILD_TESTS=OFF -DAETHER_BUILD_EDITOR=OFF -DAETHER_BUILD_TOOLS=OFF
+:read_build_jobs
+set "BUILD_JOBS=2"
+if not exist "%BUILD_DIR%\CMakeCache.txt" exit /b 0
+for /f "usebackq tokens=1,2 delims==" %%x in (`findstr /b /c:"AETHER_BUILD_JOBS:" "%BUILD_DIR%\CMakeCache.txt"`) do (
+    if not "%%y"=="" set "BUILD_JOBS=%%y"
 )
-exit /b %errorlevel%
+exit /b 0
+
 
 REM ---------------------------------------------------------------------------
-REM :do_configure [generator args...]
-REM The generator arguments arrive in %*, so quoted values containing spaces
-REM survive intact. One cmake invocation, no nested-quote guessing.
+REM :do_configure -- configure BUILD_DIR with the generator found above.
+REM  The only place the generator argument is written down. The retry path
+REM  calls this again rather than repeating the invocation: duplicating it is
+REM  how the two spellings drifted apart before.
 REM ---------------------------------------------------------------------------
 :do_configure
-cmake -S . -B "%BUILD_DIR%" %* -DAETHER_BUILD_TESTS=ON -DAETHER_BUILD_EDITOR=OFF -DAETHER_BUILD_TOOLS=OFF
+REM CMAKE_GENERATOR_INSTANCE pins the exact installation, so a machine with
+REM both the IDE and Build Tools configures against the instance detected
+REM earlier instead of whichever one CMake happens to pick.
+if "%USE_VS%"=="1" (
+    cmake -S . -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DCMAKE_GENERATOR_INSTANCE="%VS_INSTALL%" -DAETHER_BUILD_TESTS=ON
+) else (
+    cmake -S . -B "%BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DAETHER_BUILD_TESTS=ON
+)
 exit /b %errorlevel%
 
 REM ---------------------------------------------------------------------------

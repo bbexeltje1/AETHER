@@ -28,33 +28,60 @@ jobs:
 
       - name: Configure
         run: |
+          # The game is on by default, so it is built here too. SDL3's Linux
+          # video backend wants X11/Wayland headers that a bare runner lacks,
+          # hence AETHER_SDL_HEADLESS: SDL is built with its dummy drivers, which
+          # is enough to start the game and prove it enters its loop.
           cmake -S . -B build/ci -G Ninja \
                 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
                 -DAETHER_BUILD_TESTS=ON \
-                -DAETHER_BUILD_EDITOR=OFF \
-                -DAETHER_BUILD_TOOLS=OFF \
+                -DAETHER_BUILD_GAME=ON \
+                -DAETHER_SDL_HEADLESS=ON \
                 -DAETHER_WARNINGS_AS_ERRORS=OFF
 
       - name: Build
         run: cmake --build build/ci --parallel 2
 
-      # The playable game is opt-in and normally never compiled in CI, so a
-      # Windows-only compile error in it could not be caught. SDL3's Linux video
-      # backend needs X11/Wayland headers that a bare runner lacks, so SDL is
-      # built with its dummy drivers: this proves the game compiles and links,
-      # not that it can open a window.
-      - name: Build the playable game (compile check)
+      # The main build above already covers every target, but naming the game
+      # explicitly makes the failure unambiguous when only it breaks.
+      - name: Build the playable game
+        run: cmake --build build/ci --parallel 2 --target AetherExcavationChallenge
+
+      # The game is the deliverable, so CI runs it rather than only compiling it.
+      # Dummy video and audio drivers let it start and enter its loop with no
+      # display. Two outcomes count as success: it is still running when the
+      # timeout kills it, or it exited 0 on its own. Anything else is a failure.
+      #
+      # The background form is deliberate: `timeout` around a process that is
+      # blocked in SDL returns 137 either way, which cannot tell "running fine"
+      # from "deadlocked". Polling the process instead proves it is alive, and
+      # the CPU time check proves it is looping rather than stuck on a lock.
+      - name: Smoke-test the playable game
         run: |
-          cmake -S . -B build/play -G Ninja \
-                -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-                -DAETHER_BUILD_INTERACTIVE=ON \
-                -DAETHER_SDL_HEADLESS=ON \
-                -DAETHER_BUILD_TESTS=OFF \
-                -DAETHER_BUILD_EDITOR=OFF \
-                -DAETHER_BUILD_TOOLS=OFF \
-                -DAETHER_WARNINGS_AS_ERRORS=OFF
-          cmake --build build/play --parallel 2 --target AetherExcavationChallenge
-          test -x build/play/bin/AetherExcavationChallenge
+          exe=build/ci/bin/AetherExcavationChallenge
+          test -x "$exe" || { echo "::error::$exe missing"; exit 1; }
+          SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy "$exe" > game.log 2>&1 &
+          pid=$!
+          sleep 6
+          cat game.log
+          if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid"; status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::error::the game exited with $status instead of running"
+              exit 1
+            fi
+            echo "the game started and exited 0"
+            exit 0
+          fi
+          # Alive: check it accumulated CPU time, i.e. it is running frames.
+          cpu=$(ps -o time= -p "$pid" | tr -d ' ' | tail -1)
+          echo "still running after 6 s (cpu time $cpu)"
+          kill -9 "$pid"
+          wait "$pid" 2>/dev/null || true
+          case "$cpu" in
+            00:00:00) echo "::error::the game is alive but has used no CPU time"; exit 1 ;;
+          esac
+          echo "the game ran its loop for 6 s"
 
       - name: Test
         run: ctest --test-dir build/ci --output-on-failure
@@ -96,8 +123,6 @@ jobs:
           set -o pipefail
           cmake -S . -B build/ci -G "Visual Studio 17 2022" -A x64 \
                 -DAETHER_BUILD_TESTS=ON \
-                -DAETHER_BUILD_EDITOR=OFF \
-                -DAETHER_BUILD_TOOLS=OFF \
                 2>&1 | tee configure.log
 
       - name: Report configure error
@@ -150,45 +175,20 @@ jobs:
       # without this step a Windows-only compile or link error in it ships
       # silently. The executable is also published as an artifact so it can be
       # run without installing a toolchain.
-      - name: Build the playable game
-        # bash {0} rather than bash: the default is bash -e, which aborts at the
-        # failed pipeline before the diagnostics below can be printed. Without -e
-        # the step still fails, because the last command exits with the build status.
-        shell: bash {0}
-        run: |
-          : > play-build.log
-          {
-            cmake -S . -B build/play -G "Visual Studio 17 2022" -A x64 \
-                  -DAETHER_BUILD_INTERACTIVE=ON \
-                  -DAETHER_BUILD_TESTS=OFF \
-                  -DAETHER_BUILD_EDITOR=OFF \
-                  -DAETHER_BUILD_TOOLS=OFF
-            cmake --build build/play --config Release --parallel --target AetherExcavationChallenge
-          } 2>&1 | tee -a play-build.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            echo "::error::the playable game failed to build; first diagnostics:"
-            grep -iE "error [A-Z]+[0-9]+|CMake Error|fatal error|unresolved external|LNK[0-9]+|cannot open" play-build.log \
-              | head -15 | while IFS= read -r line; do echo "::error::$line"; done
-            echo "--- last 30 lines ---"
-            tail -30 play-build.log
-          fi
-          exit "$status"
-
       - name: Verify the playable game landed in bin
         shell: bash
         run: |
-          exe="build/play/bin/AetherExcavationChallenge.exe"
+          exe="build/ci/bin/AetherExcavationChallenge.exe"
           if [ ! -f "$exe" ]; then
             echo "::error::$exe was not produced"
-            find build/play -name "AetherExcavationChallenge*.exe" | head -5
+            find build/ci -name "AetherExcavationChallenge*.exe" | head -5
             exit 1
           fi
           echo "built $exe"
           ls -la "$exe"
-          if ls build/play/bin/*.dll >/dev/null 2>&1; then
+          if ls build/ci/bin/*.dll >/dev/null 2>&1; then
             echo "runtime DLLs alongside the exe:"
-            ls build/play/bin/*.dll
+            ls build/ci/bin/*.dll
           else
             echo "no DLLs next to the exe (SDL is static, as intended)"
           fi
@@ -197,7 +197,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: aether-excavation-windows
-          path: build/play/bin/AetherExcavationChallenge.exe
+          path: build/ci/bin/AetherExcavationChallenge.exe
 
   # ---------------------------------------------------------------------------
   # MSVC runtime consistency.
@@ -223,8 +223,6 @@ jobs:
           set -o pipefail
           cmake -S . -B build/rt -G "Visual Studio 17 2022" -A x64 \
                 -DAETHER_BUILD_TESTS=ON \
-                -DAETHER_BUILD_EDITOR=OFF \
-                -DAETHER_BUILD_TOOLS=OFF \
                 2>&1 | tee configure.log
 
           echo "--- runtime-related configure output ---"

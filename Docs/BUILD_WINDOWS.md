@@ -297,8 +297,9 @@ configuration, so scripts do not need to know the config name.
 | CMake option | Default | Meaning |
 |---|---|---|
 | `AETHER_BUILD_TESTS` | ON | Build the test executables and register them with CTest |
-| `AETHER_BUILD_EDITOR` | ON | Editor target (not implemented yet) |
-| `AETHER_BUILD_TOOLS` | ON | Asset tool target (not implemented yet) |
+| `AETHER_BUILD_GAME` | ON | Build the playable game, `AetherExcavationChallenge`. Needs network access on the first configure, because SDL3 is fetched from GitHub. Set `OFF` for an offline build |
+| `AETHER_BUILD_PLANETARY_APP` | OFF | The optional SDL3/Vulkan planetary frontend. Needs the Vulkan SDK |
+| `AETHER_SDL_HEADLESS` | OFF | Build SDL with dummy video drivers only, for containers with no display |
 | `AETHER_WARNINGS_AS_ERRORS` | OFF | `/WX` for MSVC, `-Werror` for GCC |
 
 Recommended for CI and for anyone touching the engine: `-DAETHER_WARNINGS_AS_ERRORS=ON`.

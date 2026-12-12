@@ -31,7 +31,8 @@ Early foundation. What actually works today (verified by automated tests):
 | Software renderer: rasteriser, depth, culling, lighting, fog, PNG output | Working, tested |
 | Terrain, electrical network, weather/time | Working, tested |
 | Outpost layout generation and validation | Working, tested |
-| Window, input, GPU backend, ImGui overlay | **Not yet implemented** |
+| Window, input, ImGui overlay, playable game | Working (`run.bat`) |
+| GPU backend | **Not yet implemented** (software renderer; Vulkan scaffolding) |
 | Vehicles, player, saves | **Not yet implemented** |
 
 See [ROADMAP.md](ROADMAP.md) for the detailed, honest status of every phase.
@@ -47,22 +48,34 @@ In PowerShell that last line needs the current-directory prefix — ``.\run.bat`
 PowerShell never runs commands from the current directory, so a bare `run.bat`
 reports "not recognized" even when the file is present.
 
-`run.bat` finds a compiler, configures and builds `build\win`, runs the tests,
-simulates ten minutes of world time, renders five frames of the outpost into
-`output\` and opens them. It is idempotent: run it again after a `git pull` and it
-only rebuilds what changed. Delete `build\win` to force a clean build.
+`run.bat` finds a compiler, configures and builds `build\win`, runs the tests and
+**launches the game window**. It is idempotent: run it again after a `git pull` and
+it only rebuilds what changed. Delete `build\win` to force a clean build.
+
+Two optional steps are off by default, because a normal run should go straight to
+the window:
+
+```bat
+run.bat RENDER      :: also render five reference PNGs into output\
+run.bat SIM         :: also simulate ten minutes of world time and report
+```
 
 It needs CMake and a C++ compiler. If either is missing it prints the exact
-`winget` command to install it and exits without a cryptic error. Everything else
-is vendored, so no network access is required.
+`winget` command to install it and exits without a cryptic error. The first
+configure fetches SDL3 from GitHub at a pinned tag and caches it in
+`build\win\_deps`; everything else is vendored, so that is the only step needing
+network access.
 
-There is no game window yet — see the roadmap. "Running the game" today means the
-fixed-step world simulation plus offline frames.
+The game is `build\win\bin\AetherExcavationChallenge.exe`. `AetherGame.exe` sits
+beside it: the headless fixed-step simulation and offline PNG renderer that CI
+uses.
 
 ## Build
 
 Requires CMake >= 3.24 and a C++20 compiler. All dependencies are vendored under
-`ThirdParty/` at pinned versions, so **no network access is needed to build**.
+`ThirdParty/` at pinned versions. The one exception is SDL3, which the game needs
+and which is fetched from GitHub at a pinned tag on the first configure: pass
+`-DAETHER_BUILD_GAME=OFF` for a build that never touches the network.
 
 ```bash
 # Linux / CI
@@ -91,7 +104,8 @@ or a display:
 
 The renderer is a from-scratch software rasteriser with its own PNG codec, so
 screenshots work on any machine and in CI. See [Docs/RENDERING.md](Docs/RENDERING.md).
-Window, input and a GPU backend are Phase 1 remainder (see `ROADMAP.md`).
+The GPU backend is the remaining part of Phase 1 (see `ROADMAP.md`); the window
+and input exist and are what `AetherExcavationChallenge` runs on.
 
 Detailed platform notes: [Docs/BUILD_WINDOWS.md](Docs/BUILD_WINDOWS.md).
 
