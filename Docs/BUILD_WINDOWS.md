@@ -65,8 +65,16 @@ cmake --build build/vs2022 --config Release --parallel
 ctest --test-dir build/vs2022 -C Release --output-on-failure
 
 # Smoke test the game without a window
-.\build\vs2022\bin\Release\AetherGame.exe --selftest
+.\build\vs2022\bin\AetherGame.exe --selftest
 ```
+
+> **Not `bin\Release\`.** The executable goes straight into `bin\`, one
+> directory below the build tree, even with a multi-config generator: the project
+> pins `RUNTIME_OUTPUT_DIRECTORY` *and* every per-configuration variant
+> (`_DEBUG`, `_RELEASE`, `_RELWITHDEBINFO`) to the same folder, which overrides
+> Visual Studio's usual `bin\Release\` nesting. The same applies to the test
+> binaries under `bin\tests\`. If you get "The system cannot find the path
+> specified", it is almost always this.
 
 If you prefer Ninja with a single configuration:
 
