@@ -47,28 +47,35 @@ target_link_libraries(AetherEngine
 aether_apply_common_options(AetherEngine)
 target_compile_definitions(AetherEngine PUBLIC GLM_ENABLE_EXPERIMENTAL=1)
 
-# Jolt is compiled without RTTI; match that so engine code that includes Jolt
-# headers stays ABI compatible. Both settings must agree with ThirdParty/'s
-# Jolt options (CPP_RTTI_ENABLED=OFF, CPP_EXCEPTIONS_ENABLED=OFF).
+# Jolt is compiled with RTTI and exceptions disabled
+# (CPP_RTTI_ENABLED=OFF, CPP_EXCEPTIONS_ENABLED=OFF in ThirdParty/CMakeLists),
+# so every translation unit that includes a Jolt header must match or the ODR is
+# violated: type_info symbols and exception-unwind tables would disagree between
+# the two sides of the boundary.
 #
-# Exceptions are a separate concern from the runtime library (see the MSVC
-# runtime notes in the root CMakeLists): /EHs-c- disables C++ exceptions for
-# these translation units only. That means std::function, nlohmann::json and
-# Catch2 -- which need exceptions -- must not be instantiated from them, so
-# anything that throws is caught at a boundary in a unit compiled normally.
+# Applying that to the *whole* engine was wrong, and was the cause of a crash on
+# the first MSVC build. Only PhysicsWorld.cpp includes Jolt, but /EHs-c- and
+# /GR- were applied to the entire target -- including Config.cpp, which parses
+# JSON with nlohmann::json inside try/catch. With unwinding disabled MSVC treats
+# __CxxFrameHandler3 as unreachable, so any exception leaves the frame without
+# running destructors; the process then dies with 0xc0000409 (fail-fast) rather
+# than reporting a caught parse error.
 #
-# C4530 ("C++ exception handler used, but unwind semantics are not enabled") is
-# expected from the standard library headers in these units. It is silenced
-# here rather than globally, because it is information about this file's
-# configuration rather than a defect: no exception can cross this boundary by
-# construction. The alternative -- plain /EHsc -- would not match Jolt's ABI.
+# The settings are therefore scoped to the Jolt boundary only. Every other
+# engine translation unit keeps normal exceptions, which is what the standard
+# library and nlohmann::json require.
+set(AETHER_JOLT_BOUNDARY_SOURCES
+    Physics/Source/PhysicsWorld.cpp
+)
+
 if(MSVC)
-    target_compile_options(AetherEngine PRIVATE /GR-)
-    target_compile_options(AetherEngine PRIVATE /EHs-c-)
-    # /wd4530: unwind semantics warning, as explained above.
-    # /wd4577: 'noexcept' used with no exception handling mode specified, which
-    #          follows directly from disabling exceptions.
-    target_compile_options(AetherEngine PRIVATE /wd4530 /wd4577)
+    set_source_files_properties(${AETHER_JOLT_BOUNDARY_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "/GR-;/EHs-c-;/wd4530;/wd4577")
+    # /wd4530: "C++ exception handler used, but unwind semantics are not enabled"
+    #          -- information about this configuration, not a defect.
+    # /wd4577: "noexcept used with no exception handling mode specified", which
+    #          follows directly from turning exceptions off.
 else()
-    target_compile_options(AetherEngine PRIVATE -fno-rtti)
+    set_source_files_properties(${AETHER_JOLT_BOUNDARY_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-fno-rtti")
 endif()
