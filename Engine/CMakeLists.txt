@@ -25,6 +25,7 @@ set(AETHER_ENGINE_PUBLIC_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/Assets/Include
     ${CMAKE_CURRENT_SOURCE_DIR}/Physics/Include
     ${CMAKE_CURRENT_SOURCE_DIR}/Renderer/Include
+    ${CMAKE_CURRENT_SOURCE_DIR}/World/Include
 )
 
 add_library(AetherEngine STATIC ${AETHER_ENGINE_SOURCES})
