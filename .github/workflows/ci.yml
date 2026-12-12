@@ -153,14 +153,24 @@ jobs:
       - name: Build the playable game
         shell: bash
         run: |
-          set -o pipefail
-          cmake -S . -B build/play -G "Visual Studio 17 2022" -A x64 \
-                -DAETHER_BUILD_INTERACTIVE=ON \
-                -DAETHER_BUILD_TESTS=OFF \
-                -DAETHER_BUILD_EDITOR=OFF \
-                -DAETHER_BUILD_TOOLS=OFF \
-                2>&1 | tee play-configure.log
-          cmake --build build/play --config Release --parallel --target AetherExcavationChallenge
+          : > play-build.log
+          {
+            cmake -S . -B build/play -G "Visual Studio 17 2022" -A x64 \
+                  -DAETHER_BUILD_INTERACTIVE=ON \
+                  -DAETHER_BUILD_TESTS=OFF \
+                  -DAETHER_BUILD_EDITOR=OFF \
+                  -DAETHER_BUILD_TOOLS=OFF
+            cmake --build build/play --config Release --parallel --target AetherExcavationChallenge
+          } 2>&1 | tee -a play-build.log
+          status=${PIPESTATUS[0]}
+          # Surface the real diagnostic as annotations: the raw job log is only
+          # reachable from a browser, so this is how the failure gets reported.
+          if [ "$status" -ne 0 ]; then
+            echo "::error::the playable game failed to build; first diagnostics:"
+            grep -n -iE "error [A-Z]+[0-9]+|CMake Error|fatal error|unresolved external|LNK[0-9]+" play-build.log \
+              | head -15 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$status"
 
       - name: Verify the playable game landed in bin
         shell: bash
