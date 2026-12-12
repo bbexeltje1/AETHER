@@ -1,3 +1,15 @@
+// miniaudio pulls in <windows.h> on Windows, and that header defines min and
+// max as macros unless NOMINMAX is set. Those macros then rewrite std::min and
+// std::max below into garbage, which MSVC reports as C2589 '(' illegal token on
+// right side of '::'. They must be defined before miniaudio is included, and
+// before any standard header that could see the macros.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
 #define MA_NO_DECODING
 #define MA_NO_ENCODING
 #define MINIAUDIO_IMPLEMENTATION
