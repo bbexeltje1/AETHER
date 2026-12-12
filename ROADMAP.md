@@ -40,11 +40,21 @@ Legend: **Done** = implemented + tested · **Partial** = real code, incomplete �
 > longer overrides the runtime, and both Jolt's and AETHER's targets resolve to
 > `MultiThreadedDLL`. See `Docs/BUILD_WINDOWS.md`.
 >
-> **The Windows build itself has not been verified in this environment** — there
-> is no Windows or MSVC toolchain available here, so the batch of expectations
-> that require a real MSVC link has not been confirmed. The dedicated CI job
-> (`Windows MSVC runtime consistency`) performs that verification on every push;
-> until it reports green, Windows should be treated as unverified.
+> **Verified on real MSVC.** There is no Windows toolchain in the development
+> sandbox, so the verification runs on GitHub-hosted `windows-2022` runners. On
+> commit `ed4d58c` all three CI jobs pass end to end: `Windows MSVC runtime
+> consistency` (Jolt's emitted flag is asserted, the game and all five test
+> executables link, every suite runs, `--selftest`, `--simulate` and `--render`),
+> `Windows x64 (MSVC Release)` (configure, build, `ctest`, self-test, rendered
+> frame) and `Linux (GCC, RelWithDebInfo)`.
+>
+> A second, unrelated fault surfaced during that verification. `/GR-` and
+> `/EHs-c-` were applied to the whole engine target to match Jolt, but only
+> `PhysicsWorld.cpp` includes Jolt. `Config.cpp` parses JSON inside `try`/`catch`
+> and, with unwinding disabled, a thrown `parse_error` left the frame without
+> running destructors, so `AetherTests_Core` died with `0xc0000409` while the
+> other four suites passed. The flags are now scoped to that one source file,
+> which removed the crash. See `Docs/BUILD_WINDOWS.md`.
 
 The renderer is real: a from-scratch software rasteriser with its own
 framebuffer, depth buffer, PNG output, culling, fog and debug lines. The window

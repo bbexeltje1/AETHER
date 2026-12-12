@@ -104,9 +104,17 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the `project()` calls inside vendored dependencies), Jolt's option is forced
   `OFF` before `add_subdirectory`, and `aether_verify_msvc_runtime` fails
   configure with the offending target names if any target disagrees. A dedicated
-  CI job verifies the whole chain on real MSVC. The `/EHs-c-` exception settings
-  and their `C4530`/`C4577` warnings are documented as a separate concern and
-  silenced in that one target.
+  CI job verifies the whole chain on real MSVC (all three jobs green as of
+  `ed4d58c`).
+- **`AetherTests_Core` crashed on MSVC (`0xc0000409`)**: `/GR-` and `/EHs-c-` were
+  applied to the entire `AetherEngine` target to match Jolt, although
+  `Physics/Source/PhysicsWorld.cpp` is the only translation unit that includes
+  Jolt. `Config.cpp` parses JSON with `nlohmann::json` inside `try`/`catch`; with
+  unwinding disabled the `parse_error` thrown for malformed input left the frame
+  without running destructors, so the process was killed by fail-fast with no
+  Catch2 summary, while the other four suites passed. The flags are now applied
+  with `set_source_files_properties` to that one source file. `C4530`/`C4577`
+  remain silenced with `/wd4530 /wd4577`, scoped the same way.
 - **Colour pipeline**: palettes, fog and sky colours were authored in sRGB but
   consumed as linear, so every dark value rendered too bright (0.42 became 0.68
   after output encoding). Lighting inputs are now decoded to linear exactly once

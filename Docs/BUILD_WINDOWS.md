@@ -150,21 +150,34 @@ for `/MT`, then check whether that dependency honours
 inheriting `CMAKE_MSVC_RUNTIME_LIBRARY`. Do not "fix" it by adding `/NODEFAULTLIB`
 or `/FORCE` — that defers the corruption instead of removing it.
 
-### Exceptions and `/EHs-c-`
+### Exceptions and `/EHs-c-` (source-file scope, not target scope)
 
-`AetherEngine` compiles with `/GR-` (no RTTI) and `/EHs-c-` (no C++ exception
-unwinding) to match how Jolt is built, since engine headers include Jolt types by
-value. This is independent of the runtime library and is not related to
-`LNK2038`.
+Jolt is built with `CPP_RTTI_ENABLED=OFF` and `CPP_EXCEPTIONS_ENABLED=OFF`, so any
+translation unit that includes a Jolt header must match it or the ODR breaks:
+`type_info` and exception-unwind tables would disagree across the boundary.
 
-Because exceptions are off in those translation units, MSVC reports **C4530**
-("C++ exception handler used, but unwind semantics are not enabled") when
-standard headers instantiate a throw path, and **C4577** ("`noexcept` used with no
-exception handling mode specified"). Both are silenced with `/wd4530 /wd4577` in
-that target only, with the reasoning recorded next to the flag. The consequence to
-keep in mind: nothing that must throw — `std::function`, `nlohmann::json`,
-Catch2 — may be instantiated from an `AetherEngine` translation unit; throwing
-work is caught at a boundary in a normally-compiled unit.
+`Physics/Source/PhysicsWorld.cpp` is the only such translation unit, so the
+settings are applied to **that file only**, via `set_source_files_properties`:
+
+```
+/GR-  /EHs-c-  /wd4530  /wd4577
+```
+
+This is independent of the runtime library and is unrelated to `LNK2038`.
+
+**Do not apply these to the whole target.** They were target-wide at first, and
+that caused the first MSVC build to crash: `Config.cpp` parses JSON with
+`nlohmann::json` inside `try`/`catch`, and with unwinding disabled the
+`parse_error` thrown for malformed input leaves the frame without running
+destructors. The process is then killed by fail-fast with `0xc0000409` and no
+Catch2 summary. On Linux the same code passed, because `-fno-rtti` alone does not
+remove unwinding.
+
+Because exceptions are off in that one unit, MSVC reports **C4530** ("C++ exception
+handler used, but unwind semantics are not enabled") when a standard header
+instantiates a throw path, and **C4577** ("`noexcept` used with no exception
+handling mode specified"). Both are silenced for that file only, with the
+reasoning recorded next to the flags.
 
 ## Toolset detection
 
