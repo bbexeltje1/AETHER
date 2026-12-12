@@ -98,11 +98,27 @@ jobs:
       - name: Test
         run: ctest --test-dir build/ci -C Release --output-on-failure
 
+      # The output layout differs between generators and configurations, so
+      # resolve the executable instead of assuming a Release subdirectory.
       - name: Game self-test (headless)
-        run: .\build\ci\bin\Release\AetherGame.exe --selftest
+        shell: bash
+        run: |
+          exe=$(find build/ci -name AetherGame.exe -type f | head -1)
+          if [ -z "$exe" ]; then
+            echo "::error::AetherGame.exe not found under build/ci"
+            find build/ci -name "*.exe" | head -20
+            exit 1
+          fi
+          echo "running $exe"
+          "$exe" --selftest
 
       - name: Render a frame
-        run: .\build\ci\bin\Release\AetherGame.exe --render outpost.png --simulate 60 --dust 0.4
+        shell: bash
+        run: |
+          exe=$(find build/ci -name AetherGame.exe -type f | head -1)
+          echo "running $exe"
+          "$exe" --render outpost.png --simulate 60 --dust 0.4
+          test -s outpost.png
 
       - name: Upload rendered frame
         uses: actions/upload-artifact@v4
