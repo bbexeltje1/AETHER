@@ -188,28 +188,30 @@ jobs:
           echo "--- test binaries found ---" | tee -a ctest.log
           find build/rt -name "AetherTests_*.exe" | tee -a ctest.log
           status=0
-          # Core crashes on MSVC (0xc0000409) while [log] passes. Run each
-          # [config] case on its own so the crash is attributed to one case, not
-          # to a whole tag.
-          coreexe="build/rt/bin/tests/AetherTests_Core.exe"
-          if [ -f "$coreexe" ]; then
-            # --list-tests prints "  <name>" followed by "      [tags]".
-            # Keep only lines indented exactly two spaces, which are the names.
-            "$coreexe" --list-tests 2>/dev/null \
-              | grep -E "^  [^ ]" | sed 's/^  //' > core_list.txt || true
-            echo "--- $(wc -l < core_list.txt) cases ---"
-            head -30 core_list.txt | tee -a ctest.log
-            while IFS= read -r tname; do
-              [ -n "$tname" ] || continue
-              set +e
-              "$coreexe" "$tname" --reporter compact > one.log 2>&1
-              rc=$?
-              set -e
-              if [ $rc -ne 0 ]; then
-                echo "::error::CRASH rc=$rc in: $tname"
-                tail -5 one.log | while IFS= read -r l; do echo "::error::   $l"; done
+          # Core crashes on MSVC (0xc0000409) while [log] passes. Get a stack:
+          # enable WER local dumps for the process, run the failing tag, and
+          # print a backtrace with cdb if it is on the image.
+          if [ -f build/rt/bin/tests/AetherTests_Core.exe ]; then
+            export WER_DUMP=1
+            reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps" /v DumpFolder /t REG_EXPAND_SZ /d "%CD%\\dumps" /f >/dev/null 2>&1 || true
+            reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps" /v DumpType /t REG_DWORD /d 2 /f >/dev/null 2>&1 || true
+            mkdir -p dumps
+            set +e
+            build/rt/bin/tests/AetherTests_Core.exe "[config]" --reporter compact > corecfg.log 2>&1
+            cfgrc=$?
+            set -e
+            echo "::error::[config] exit=$cfgrc"
+            tail -12 corecfg.log | while IFS= read -r line; do echo "::error::  $line"; done
+            ls -la dumps 2>/dev/null | tee -a ctest.log || true
+            dump=$(ls dumps/*.dmp 2>/dev/null | head -1)
+            if [ -n "$dump" ]; then
+              cdb=$(find "/c/Program Files (x86)/Windows Kits/10/Debuggers/x64" -name cdb.exe 2>/dev/null | head -1)
+              if [ -n "$cdb" ]; then
+                "$cdb" -z "$dump" -c "kb; q" 2>&1 | head -60 | while IFS= read -r l; do echo "::error::DBG $l"; done
+              else
+                echo "::error::no cdb.exe found for the dump"
               fi
-            done
+            fi
           fi
 
           # Core is the only failing suite on MSVC, so bisect it by tag first.
