@@ -38,6 +38,24 @@ jobs:
       - name: Build
         run: cmake --build build/ci --parallel 2
 
+      # The playable game is opt-in and normally never compiled in CI, so a
+      # Windows-only compile error in it could not be caught. SDL3's Linux video
+      # backend needs X11/Wayland headers that a bare runner lacks, so SDL is
+      # built with its dummy drivers: this proves the game compiles and links,
+      # not that it can open a window.
+      - name: Build the playable game (compile check)
+        run: |
+          cmake -S . -B build/play -G Ninja \
+                -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+                -DAETHER_BUILD_INTERACTIVE=ON \
+                -DAETHER_SDL_HEADLESS=ON \
+                -DAETHER_BUILD_TESTS=OFF \
+                -DAETHER_BUILD_EDITOR=OFF \
+                -DAETHER_BUILD_TOOLS=OFF \
+                -DAETHER_WARNINGS_AS_ERRORS=OFF
+          cmake --build build/play --parallel 2 --target AetherExcavationChallenge
+          test -x build/play/bin/AetherExcavationChallenge
+
       - name: Test
         run: ctest --test-dir build/ci --output-on-failure
 
@@ -127,6 +145,46 @@ jobs:
         with:
           name: outpost-frame-windows
           path: outpost.png
+
+      # The playable game is the whole point of the project and it is opt-in, so
+      # without this step a Windows-only compile or link error in it ships
+      # silently. The executable is also published as an artifact so it can be
+      # run without installing a toolchain.
+      - name: Build the playable game
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake -S . -B build/play -G "Visual Studio 17 2022" -A x64 \
+                -DAETHER_BUILD_INTERACTIVE=ON \
+                -DAETHER_BUILD_TESTS=OFF \
+                -DAETHER_BUILD_EDITOR=OFF \
+                -DAETHER_BUILD_TOOLS=OFF \
+                2>&1 | tee play-configure.log
+          cmake --build build/play --config Release --parallel --target AetherExcavationChallenge
+
+      - name: Verify the playable game landed in bin
+        shell: bash
+        run: |
+          exe="build/play/bin/AetherExcavationChallenge.exe"
+          if [ ! -f "$exe" ]; then
+            echo "::error::$exe was not produced"
+            find build/play -name "AetherExcavationChallenge*.exe" | head -5
+            exit 1
+          fi
+          echo "built $exe"
+          ls -la "$exe"
+          if ls build/play/bin/*.dll >/dev/null 2>&1; then
+            echo "runtime DLLs alongside the exe:"
+            ls build/play/bin/*.dll
+          else
+            echo "no DLLs next to the exe (SDL is static, as intended)"
+          fi
+
+      - name: Upload the playable game
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-excavation-windows
+          path: build/play/bin/AetherExcavationChallenge.exe
 
   # ---------------------------------------------------------------------------
   # MSVC runtime consistency.
