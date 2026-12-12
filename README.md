@@ -41,6 +41,10 @@ git pull
 run.bat
 ```
 
+In PowerShell that last line needs the current-directory prefix — ``.\run.bat``.
+PowerShell never runs commands from the current directory, so a bare `run.bat`
+reports "not recognized" even when the file is present.
+
 `run.bat` finds a compiler, configures and builds `build\win`, runs the tests,
 simulates ten minutes of world time, renders five frames of the outpost into
 `output\` and opens them. It is idempotent: run it again after a `git pull` and it

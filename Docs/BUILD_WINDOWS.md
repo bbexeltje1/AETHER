@@ -45,11 +45,37 @@ It locates the toolset, configures and builds `build\win`, runs the tests,
 simulates ten minutes of world time and renders frames into `output\`. It handles
 Build Tools and full Visual Studio alike — see *Toolset detection* below.
 
-Useful switches:
+From **PowerShell** the leading `.\` is required:
+
+```powershell
+.\run.bat
+```
+
+PowerShell never loads commands from the current directory, so a bare `run.bat`
+fails with *"The term 'run.bat' is not recognized"* even though the file is right
+there. This is the `about_Command_Precedence` rule, not a missing file, and the
+error message itself suggests the fix. `cmd.exe` accepts the bare name.
+
+Useful switches (`cmd.exe` form; in PowerShell use `$env:` and `;`):
 
 ```bat
 set AETHER_DRY_RUN=1 & run.bat     REM report the detected toolset, build nothing
 set AETHER_VSWHERE=C:\path\to\vswhere.exe & run.bat   REM force a specific vswhere
+```
+
+```powershell
+$env:AETHER_DRY_RUN=1; .\run.bat
+```
+
+**First build on a branch that changed the build configuration** — delete the
+cache first, so you are not testing a cached runtime-library value:
+
+```bat
+rmdir /s /q build\win & run.bat
+```
+
+```powershell
+Remove-Item -Recurse -Force build\win -ErrorAction SilentlyContinue; .\run.bat
 ```
 
 ## Build (PowerShell)
