@@ -1,0 +1,772 @@
+#include <Aether/Game/Terrain/DigScoopDumpLoop.h>
+#include <Aether/Game/Terrain/Terrain.h>
+#include <Aether/Game/Terrain/TerrainPhysicsSync.h>
+#include <Aether/Game/Character/PlayerVehicleInteraction.h>
+#include <SDL3/SDL.h>
+
+#include <Aether/Physics/PhysicsWorld.h>
+#include <Aether/Physics/Vehicle.h>
+#include <Aether/Assets/MeshBuilder.h>
+#include <Aether/Renderer/SceneRenderer.h>
+#include <Aether/Core/Config.h>
+#include "RuntimeAudio.h"
+#include <imgui.h>
+#include <backends/imgui_impl_sdl3.h>
+#include <backends/imgui_impl_sdlrenderer3.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <new>
+
+using namespace aether;
+using namespace aether::game;
+using namespace aether::render;
+
+namespace {
+constexpr int kWidth = 1120;
+constexpr int kHeight = 760;
+constexpr float kScale = 8.0f;
+constexpr float kTargetVolume = 0.35f;
+constexpr Vec3 kTrench(40.0f, 0.0f, 43.0f);
+constexpr Vec3 kDumpZone(54.0f, 0.0f, 43.0f);
+
+enum class AppScreen { MainMenu, Playing, Paused, Options };
+enum class OptionsTab { Graphics, Audio, Controls };
+enum class RebindAction { None, Forward, Backward, Left, Right, Interact, Scoop, Dump, Pause, Camera };
+
+enum class OptionsReturn { MainMenu, Paused };
+
+struct PlayerSettings {
+    float field_of_view = 70.0f;
+    float mouse_sensitivity = 0.0025f;
+    float master_volume = 0.8f;
+    float music_volume = 0.55f;
+    float effects_volume = 0.75f;
+    int width = 1120;
+    int height = 760;
+    bool vsync = true;
+    bool fullscreen = false;
+    SDL_Scancode forward = SDL_SCANCODE_W;
+    SDL_Scancode backward = SDL_SCANCODE_S;
+    SDL_Scancode left = SDL_SCANCODE_A;
+    SDL_Scancode right = SDL_SCANCODE_D;
+    SDL_Scancode interact = SDL_SCANCODE_E;
+    SDL_Scancode scoop = SDL_SCANCODE_SPACE;
+    SDL_Scancode dump = SDL_SCANCODE_Q;
+    SDL_Scancode pause = SDL_SCANCODE_ESCAPE;
+    SDL_Scancode camera = SDL_SCANCODE_C;
+};
+
+PlayerSettings load_player_settings(const std::filesystem::path& path) {
+    PlayerSettings settings;
+    Config config = Config::load_from_file(path);
+    settings.field_of_view = std::clamp(config.get_f32("video.fov", settings.field_of_view),
+                                        55.0f, 105.0f);
+    settings.mouse_sensitivity = std::clamp(config.get_f32("input.mouse_sensitivity",
+        settings.mouse_sensitivity), 0.0005f, 0.01f);
+    settings.master_volume = std::clamp(config.get_f32("audio.master", settings.master_volume), 0.0f, 1.0f);
+    settings.music_volume = std::clamp(config.get_f32("audio.music", settings.music_volume), 0.0f, 1.0f);
+    settings.effects_volume = std::clamp(config.get_f32("audio.effects", settings.effects_volume), 0.0f, 1.0f);
+    settings.width = config.get_i32("video.width", settings.width);
+    settings.height = config.get_i32("video.height", settings.height);
+    settings.vsync = config.get_bool("video.vsync", settings.vsync);
+    settings.fullscreen = config.get_bool("video.fullscreen", settings.fullscreen);
+    settings.forward = static_cast<SDL_Scancode>(config.get_i32("controls.forward", settings.forward));
+    settings.backward = static_cast<SDL_Scancode>(config.get_i32("controls.backward", settings.backward));
+    settings.left = static_cast<SDL_Scancode>(config.get_i32("controls.left", settings.left));
+    settings.right = static_cast<SDL_Scancode>(config.get_i32("controls.right", settings.right));
+    settings.interact = static_cast<SDL_Scancode>(config.get_i32("controls.interact", settings.interact));
+    settings.scoop = static_cast<SDL_Scancode>(config.get_i32("controls.scoop", settings.scoop));
+    settings.dump = static_cast<SDL_Scancode>(config.get_i32("controls.dump", settings.dump));
+    settings.pause = static_cast<SDL_Scancode>(config.get_i32("controls.pause", settings.pause));
+    settings.camera = static_cast<SDL_Scancode>(config.get_i32("controls.camera", settings.camera));
+    return settings;
+}
+
+void save_player_settings(const std::filesystem::path& path, const PlayerSettings& settings) {
+    Config config;
+    config.set_f64("video.fov", settings.field_of_view);
+    config.set_f64("video.width", settings.width);
+    config.set_f64("video.height", settings.height);
+    config.set_bool("video.vsync", settings.vsync);
+    config.set_bool("video.fullscreen", settings.fullscreen);
+    config.set_f64("input.mouse_sensitivity", settings.mouse_sensitivity);
+    config.set_f64("audio.master", settings.master_volume);
+    config.set_f64("audio.music", settings.music_volume);
+    config.set_f64("audio.effects", settings.effects_volume);
+    config.set_f64("controls.forward", settings.forward);
+    config.set_f64("controls.backward", settings.backward);
+    config.set_f64("controls.left", settings.left);
+    config.set_f64("controls.right", settings.right);
+    config.set_f64("controls.interact", settings.interact);
+    config.set_f64("controls.scoop", settings.scoop);
+    config.set_f64("controls.dump", settings.dump);
+    config.set_f64("controls.pause", settings.pause);
+    config.set_f64("controls.camera", settings.camera);
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (file) file << config.to_json(2) << '\n';
+}
+
+struct Challenge {
+    PhysicsWorld physics;
+    Terrain terrain;
+    TerrainPhysicsSync terrain_sync;
+    DigScoopDumpLoop bucket;
+    BodyId excavator = kInvalidBodyId;
+    std::unique_ptr<Vehicle> excavator_vehicle;
+    std::unique_ptr<PlayerVehicleInteraction> player;
+    SceneRenderer scene;
+    std::vector<TerrainDraw> terrain_draws;
+    MeshHandle excavator_mesh = kInvalidMesh;
+    MeshHandle person_mesh = kInvalidMesh;
+    float excavated = 0.0f;
+    float deposited = 0.0f;
+    bool completed = false;
+
+    Challenge() : physics(make_physics_settings()), terrain(make_settings()),
+                  terrain_sync(terrain, physics), bucket(terrain, 0.5f) {
+        terrain.generate_procedural();
+        terrain.flatten_area(Vec3(kTrench.x, 0.0f, kTrench.z), 22.0f, 15.0f, 0.0f);
+        terrain.flatten_area(Vec3(kDumpZone.x, 0.0f, kDumpZone.z), 3.5f, 4.0f, 0.0f);
+        terrain_sync.synchronize_after_edits();
+        BodyDefinition vehicle;
+        vehicle.debug_name = "excavation_rover_chassis";
+        vehicle.motion = BodyMotion::Dynamic;
+        vehicle.layer = CollisionLayer::Vehicle;
+        vehicle.transform.position = Vec3(kTrench.x - 10.0f, 1.1f, kTrench.z);
+        vehicle.shape = CollisionShapeDescription::make_box(Vec3(1.0f, 0.65f, 1.6f));
+        vehicle.mass_override_kg = 900.0f;
+        vehicle.material.friction = 0.8f;
+        vehicle.material.linear_damping = 0.25f;
+        vehicle.material.angular_damping = 0.9f;
+        excavator = physics.create_body(vehicle);
+        VehicleDefinition vehicle_definition;
+        vehicle_definition.chassis = excavator;
+        excavator_vehicle = std::make_unique<Vehicle>(physics, vehicle_definition);
+        CharacterDefinition character;
+        character.position = Vec3(kTrench.x - 17.0f, 1.0f, kTrench.z);
+        character.max_speed = 3.5f;
+        player = std::make_unique<PlayerVehicleInteraction>(physics, character, excavator, 3.5f);
+        initialize_scene();
+    }
+
+    void initialize_scene() {
+        RenderSettings settings;
+        settings.width = 800;
+        settings.height = 450;
+        settings.supersample = 1;
+        settings.exposure = 1.05f;
+        std::string error;
+        if (!scene.initialize(settings, &error)) {
+            std::fprintf(stderr, "3D scene renderer failed: %s\n", error.c_str());
+            return;
+        }
+        for (usize i = 0; i < terrain.chunk_count(); ++i) {
+            const TerrainChunk& chunk = terrain.chunk(i);
+            Transform origin;
+            origin.position = Vec3(chunk.chunk_x() * terrain.settings().chunk_size(), 0.0f,
+                                   chunk.chunk_z() * terrain.settings().chunk_size());
+            terrain_draws.push_back(TerrainDraw{scene.add_mesh(terrain.rebuild_chunk(i)), origin,
+                                                  chunk.world_bounds(terrain.settings().cell_size)});
+        }
+        MeshBuilder machine;
+        machine.add_box(Vec3(1.0f, 0.55f, 1.5f), Transform{}, kDefaultMaterial,
+                        Vec4(0.22f, 0.43f, 0.55f, 1.0f));
+        machine.add_box(Vec3(0.73f, 0.44f, 0.62f),
+                        Transform{Vec3(0.0f, 0.77f, -0.22f)}, kDefaultMaterial,
+                        Vec4(0.43f, 0.63f, 0.69f, 1.0f));
+        machine.add_box(Vec3(0.46f, 0.12f, 0.66f),
+                        Transform{Vec3(0.0f, 0.15f, 2.0f)}, kDefaultMaterial,
+                        Vec4(0.82f, 0.58f, 0.18f, 1.0f));
+        for (const f32 x : {-0.9f, 0.9f}) {
+            for (const f32 z : {-0.95f, 0.95f}) {
+                Transform wheel;
+                wheel.position = Vec3(x, -0.36f, z);
+                wheel.rotation = glm::angleAxis(glm::radians(90.0f), Vec3(0.0f, 0.0f, 1.0f));
+                machine.add_cylinder(0.35f, 0.35f, 0.16f, 12, wheel, kDefaultMaterial,
+                                     Vec4(0.10f, 0.12f, 0.13f, 1.0f));
+            }
+        }
+        excavator_mesh = scene.add_mesh(machine.build());
+        MeshBuilder person;
+        person.add_capsule(0.34f, 0.52f, 12, 5, Transform{}, kDefaultMaterial,
+                           Vec4(0.85f, 0.68f, 0.35f, 1.0f));
+        person_mesh = scene.add_mesh(person.build());
+    }
+
+    void refresh_scene_terrain() {
+        if (terrain_draws.size() != terrain.chunk_count()) return;
+        for (usize i = 0; i < terrain.chunk_count(); ++i) {
+            if (terrain.chunk(i).dirty())
+                terrain_draws[i].mesh = scene.add_mesh(terrain.rebuild_chunk(i));
+        }
+    }
+
+    CameraParams camera_params(f32 yaw, f32 pitch, bool first_person, f32 field_of_view) const {
+        const Transform vehicle = physics.get_transform(excavator);
+        const Vec3 actor = in_vehicle() ? vehicle.position : player_position();
+        const Vec3 forward = glm::normalize(Vec3(std::sin(yaw) * std::cos(pitch),
+                                                  std::sin(pitch),
+                                                  std::cos(yaw) * std::cos(pitch)));
+        CameraParams camera;
+        if (first_person) {
+            camera.position = actor + Vec3(0.0f, in_vehicle() ? 1.05f : 0.5f, 0.0f);
+            camera.target = camera.position + forward * 30.0f;
+            camera.vertical_fov_degrees = field_of_view;
+        } else {
+            const f32 distance = in_vehicle() ? 7.0f : 5.0f;
+            camera.position = actor - forward * distance + Vec3(0.0f, in_vehicle() ? 3.0f : 2.5f, 0.0f);
+            camera.target = actor + Vec3(0.0f, in_vehicle() ? 0.8f : 1.0f, 0.0f);
+            camera.vertical_fov_degrees = field_of_view;
+        }
+        if (!first_person) {
+            const Vec3 ray_vector = camera.position - camera.target;
+            const f32 ray_length = glm::length(ray_vector);
+            if (ray_length > 0.01f) {
+                const RaycastHit obstacle = physics.raycast_all(
+                    Ray{camera.target, ray_vector / ray_length}, ray_length,
+                    in_vehicle() ? excavator : kInvalidBodyId);
+                if (obstacle.hit)
+                    camera.position = obstacle.position + obstacle.normal * 0.25f;
+            }
+        }
+        camera.aspect_ratio = 800.0f / 450.0f;
+        camera.near_plane = 0.05f;
+        camera.far_plane = 180.0f;
+        return camera;
+    }
+
+    std::vector<SceneInstance> scene_instances(bool first_person) const {
+        std::vector<SceneInstance> instances;
+        if (excavator_mesh != kInvalidMesh && !(in_vehicle() && first_person)) {
+            SceneInstance vehicle;
+            vehicle.mesh = excavator_mesh;
+            vehicle.transform = physics.get_transform(excavator);
+            instances.push_back(vehicle);
+        }
+        if (!in_vehicle() && !first_person && person_mesh != kInvalidMesh) {
+            SceneInstance human;
+            human.mesh = person_mesh;
+            human.transform.position = player_position();
+            instances.push_back(human);
+        }
+        return instances;
+    }
+
+    static PhysicsWorldSettings make_physics_settings() {
+        PhysicsWorldSettings settings;
+        settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+        settings.fixed_timestep = 1.0f / 60.0f;
+        return settings;
+    }
+
+    static TerrainSettings make_settings() {
+        TerrainSettings settings;
+        settings.chunk_count_x = 8;
+        settings.chunk_count_z = 8;
+        settings.chunk_resolution = 16;
+        settings.height_scale = 0.0f;
+        return settings;
+    }
+
+    Vec3 vehicle_position() const { return physics.get_transform(excavator).position; }
+    Vec3 player_position() const { return player->character_state().position; }
+    bool in_vehicle() const { return player->mode() == PlayerControlMode::Vehicle; }
+
+    void dig() {
+        if (!in_vehicle()) return;
+        const Vec3 position = vehicle_position();
+        if (position.x < kTrench.x - 5.0f || position.x > kTrench.x + 5.0f) return;
+        const auto result = bucket.scoop(Vec3(position.x, 0.0f, position.z), 1.5f, 0.08f);
+        excavated += result.transferred_to_bucket;
+        if (result.transferred_to_bucket > 0.0f) {
+            terrain_sync.synchronize_after_edits();
+            refresh_scene_terrain();
+        }
+    }
+
+    void dump() {
+        if (!in_vehicle()) return;
+        const Vec3 position = vehicle_position();
+        if (glm::distance(Vec2(position.x, position.z), Vec2(kDumpZone.x, kDumpZone.z)) > 5.0f) return;
+        const auto result = bucket.dump(kDumpZone, 3.0f, 90.0f);
+        deposited += result.volume_moved;
+        completed = deposited >= kTargetVolume;
+        if (result.volume_moved > 0.0f) {
+            terrain_sync.synchronize_after_edits();
+            refresh_scene_terrain();
+        }
+    }
+
+    void update(const Vec3& desired_velocity, float dt) {
+        if (in_vehicle()) {
+            VehicleControls controls;
+            controls.throttle = -desired_velocity.z;
+            controls.steering = desired_velocity.x;
+            controls.brake = glm::length(desired_velocity) < 0.01f ? 0.25f : 0.0f;
+            excavator_vehicle->set_controls(controls);
+        } else {
+            player->move_on_foot(desired_velocity * 3.5f, dt);
+        }
+        physics.step();
+    }
+};
+
+void rect(SDL_Renderer* renderer, float x, float y, float w, float h,
+          Uint8 r, Uint8 g, Uint8 b) {
+    SDL_SetRenderDrawColor(renderer, r, g, b, 255);
+    const SDL_FRect area{x, y, w, h};
+    SDL_RenderFillRect(renderer, &area);
+}
+
+void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_texture,
+            Challenge& challenge, float yaw, float pitch, bool first_person,
+            float field_of_view) {
+    const CameraParams camera = challenge.camera_params(yaw, pitch, first_person, field_of_view);
+    const std::vector<SceneInstance> instances = challenge.scene_instances(first_person);
+    AtmosphereSettings atmosphere;
+    atmosphere.exposure = 1.05f;
+    const FrameResult frame_result = challenge.scene.render_frame(
+        camera, instances, challenge.terrain_draws, atmosphere, 0.0f, 0.75f);
+    const Framebuffer& frame = challenge.scene.device().resolved_framebuffer();
+    SDL_UpdateTexture(frame_texture, nullptr, frame.pixels.data(),
+                      static_cast<int>(frame.width * 4));
+    SDL_RenderClear(window_renderer);
+    SDL_RenderTexture(window_renderer, frame_texture, nullptr, nullptr);
+
+    // Lightweight immediate-mode HUD, composited after the 3D scene.
+    rect(window_renderer, 28.0f, 24.0f, 220.0f, 12.0f, 38, 45, 48);
+    rect(window_renderer, 28.0f, 24.0f,
+         220.0f * std::clamp(challenge.excavated / kTargetVolume, 0.0f, 1.0f),
+         12.0f, 224, 174, 73);
+    rect(window_renderer, 28.0f, 44.0f, 220.0f, 9.0f, 38, 45, 48);
+    rect(window_renderer, 28.0f, 44.0f,
+         220.0f * std::clamp(challenge.deposited / kTargetVolume, 0.0f, 1.0f),
+         9.0f, 90, 220, 140);
+    SDL_SetRenderDrawColor(window_renderer, 245, 240, 224, 255);
+    SDL_RenderDebugText(window_renderer, 28.0f, 8.0f, "CUT / LOAD");
+    SDL_RenderDebugText(window_renderer, 265.0f, 8.0f, "DELIVERED");
+    SDL_RenderDebugText(window_renderer, 28.0f, 68.0f, challenge.in_vehicle()
+        ? "EXCAVATOR: WASD drive | SPACE scoop | Q dump | E exit | C camera"
+        : (challenge.player->can_enter()
+            ? "ON FOOT: WASD move | E ENTER EXCAVATOR | C camera"
+            : "ON FOOT: WASD move | Walk to the excavator | C camera"));
+    SDL_RenderDebugText(window_renderer, 28.0f, 91.0f,
+        first_person ? "VIEW: FIRST PERSON" : "VIEW: THIRD PERSON");
+    char performance[80];
+    std::snprintf(performance, sizeof(performance), "Software scene render: %.1f ms",
+                  frame_result.stats.total_time_ms);
+    SDL_RenderDebugText(window_renderer, 28.0f, 114.0f, performance);
+    SDL_RenderDebugText(window_renderer, 28.0f, 720.0f,
+        "Mouse look   |   C first/third person   |   Esc pause");
+}
+
+void apply_style() {
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 12.0f;
+    style.ChildRounding = 9.0f;
+    style.FrameRounding = 6.0f;
+    style.PopupRounding = 7.0f;
+    style.ScrollbarRounding = 8.0f;
+    style.GrabRounding = 6.0f;
+    style.WindowPadding = ImVec2(24.0f, 22.0f);
+    style.FramePadding = ImVec2(12.0f, 8.0f);
+    style.ItemSpacing = ImVec2(12.0f, 12.0f);
+    style.Colors[ImGuiCol_WindowBg] = ImVec4(0.035f, 0.052f, 0.066f, 0.97f);
+    style.Colors[ImGuiCol_ChildBg] = ImVec4(0.055f, 0.075f, 0.09f, 1.0f);
+    style.Colors[ImGuiCol_Border] = ImVec4(0.18f, 0.25f, 0.28f, 0.72f);
+    style.Colors[ImGuiCol_Text] = ImVec4(0.88f, 0.91f, 0.88f, 1.0f);
+    style.Colors[ImGuiCol_TextDisabled] = ImVec4(0.43f, 0.5f, 0.52f, 1.0f);
+    style.Colors[ImGuiCol_Button] = ImVec4(0.12f, 0.2f, 0.23f, 1.0f);
+    style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.19f, 0.34f, 0.36f, 1.0f);
+    style.Colors[ImGuiCol_ButtonActive] = ImVec4(0.86f, 0.48f, 0.18f, 1.0f);
+    style.Colors[ImGuiCol_Header] = ImVec4(0.13f, 0.26f, 0.29f, 1.0f);
+    style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.2f, 0.38f, 0.39f, 1.0f);
+    style.Colors[ImGuiCol_HeaderActive] = ImVec4(0.75f, 0.4f, 0.16f, 1.0f);
+    style.Colors[ImGuiCol_FrameBg] = ImVec4(0.09f, 0.13f, 0.15f, 1.0f);
+    style.Colors[ImGuiCol_FrameBgHovered] = ImVec4(0.15f, 0.24f, 0.25f, 1.0f);
+    style.Colors[ImGuiCol_FrameBgActive] = ImVec4(0.2f, 0.3f, 0.3f, 1.0f);
+    style.Colors[ImGuiCol_SliderGrab] = ImVec4(0.95f, 0.58f, 0.24f, 1.0f);
+    style.Colors[ImGuiCol_CheckMark] = ImVec4(0.95f, 0.62f, 0.27f, 1.0f);
+}
+
+bool menu_button(const char* label, RuntimeAudio& audio, const ImVec2& size = ImVec2(0.0f, 42.0f)) {
+    const bool pressed = ImGui::Button(label, size);
+    if (pressed) audio.play_ui_click();
+    return pressed;
+}
+
+void binding_row(const char* label, SDL_Scancode& binding, RebindAction action,
+                 RebindAction& pending, bool& dirty, RuntimeAudio& audio) {
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(210.0f);
+    char button_label[96];
+    if (pending == action) {
+        std::snprintf(button_label, sizeof(button_label), "Press a key...##%s", label);
+    } else {
+        std::snprintf(button_label, sizeof(button_label), "%s##%s",
+                      SDL_GetScancodeName(binding), label);
+    }
+    if (menu_button(button_label, audio, ImVec2(205.0f, 36.0f))) pending = action;
+    if (pending == action) ImGui::SameLine(430.0f), ImGui::TextDisabled("Esc cancels");
+    (void)dirty;
+}
+
+bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& options_tab,
+                 PlayerSettings& settings, RuntimeAudio& audio, SDL_Window* window,
+                 SDL_Renderer* renderer, std::unique_ptr<Challenge>& challenge,
+                 RebindAction& pending_rebind, bool& running) {
+    bool save_settings = false;
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowBgAlpha(0.97f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                   ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings;
+    if (screen == AppScreen::MainMenu) {
+        const ImVec2 size(470.0f, 570.0f);
+        ImGui::SetNextWindowPos(ImVec2(70.0f, (io.DisplaySize.y - size.y) * 0.5f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+        if (ImGui::Begin("AETHER Main Menu", nullptr, flags)) {
+            ImGui::TextColored(ImVec4(0.96f, 0.58f, 0.24f, 1.0f), "A E T H E R");
+            ImGui::SameLine();
+            ImGui::TextDisabled("/ OUTPOST");
+            ImGui::Spacing();
+            ImGui::TextWrapped("A remote outpost. A harsh world. Make the landing zone livable.");
+            ImGui::Dummy(ImVec2(0.0f, 34.0f));
+            if (menu_button("BEGIN EXCAVATION", audio, ImVec2(-1.0f, 56.0f))) {
+                challenge = std::make_unique<Challenge>();
+                screen = AppScreen::Playing;
+            }
+            if (menu_button("OPTIONS", audio, ImVec2(-1.0f, 48.0f))) {
+                options_return = OptionsReturn::MainMenu;
+                options_tab = OptionsTab::Graphics;
+                screen = AppScreen::Options;
+            }
+            if (menu_button("QUIT", audio, ImVec2(-1.0f, 48.0f))) running = false;
+            ImGui::SetCursorPosY(size.y - 48.0f);
+            ImGui::TextDisabled("AETHER OUTPOST   |   EXCAVATION TRAINING");
+        }
+        ImGui::End();
+    } else if (screen == AppScreen::Paused) {
+        ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize,
+                                                      IM_COL32(4, 8, 12, 175));
+        const ImVec2 size(420.0f, 405.0f);
+        ImGui::SetNextWindowPos(ImVec2((io.DisplaySize.x - size.x) * 0.5f,
+                                       (io.DisplaySize.y - size.y) * 0.5f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+        if (ImGui::Begin("Game Paused", nullptr, flags)) {
+            ImGui::TextColored(ImVec4(0.96f, 0.58f, 0.24f, 1.0f), "PAUSED");
+            ImGui::Spacing();
+            if (menu_button("RESUME", audio, ImVec2(-1.0f, 50.0f))) screen = AppScreen::Playing;
+            if (menu_button("OPTIONS", audio, ImVec2(-1.0f, 46.0f))) {
+                options_return = OptionsReturn::Paused;
+                options_tab = OptionsTab::Graphics;
+                screen = AppScreen::Options;
+            }
+            if (menu_button("RETURN TO MAIN MENU", audio, ImVec2(-1.0f, 46.0f))) {
+                challenge.reset();
+                screen = AppScreen::MainMenu;
+            }
+            if (menu_button("QUIT GAME", audio, ImVec2(-1.0f, 46.0f))) running = false;
+        }
+        ImGui::End();
+    } else if (screen == AppScreen::Options) {
+        if (options_return == OptionsReturn::Paused)
+            ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize,
+                                                          IM_COL32(4, 8, 12, 175));
+        const ImVec2 size(680.0f, 610.0f);
+        ImGui::SetNextWindowPos(ImVec2((io.DisplaySize.x - size.x) * 0.5f,
+                                       (io.DisplaySize.y - size.y) * 0.5f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+        if (ImGui::Begin("AETHER Options", nullptr, flags)) {
+            ImGui::TextColored(ImVec4(0.96f, 0.58f, 0.24f, 1.0f), "OPTIONS");
+            ImGui::SameLine();
+            ImGui::TextDisabled("PLAYER SETTINGS");
+            ImGui::Separator();
+            if (ImGui::BeginTabBar("OptionsTabs")) {
+                if (ImGui::BeginTabItem("DISPLAY")) { options_tab = OptionsTab::Graphics; ImGui::EndTabItem(); }
+                if (ImGui::BeginTabItem("AUDIO")) { options_tab = OptionsTab::Audio; ImGui::EndTabItem(); }
+                if (ImGui::BeginTabItem("CONTROLS")) { options_tab = OptionsTab::Controls; ImGui::EndTabItem(); }
+                ImGui::EndTabBar();
+            }
+            ImGui::Spacing();
+            if (options_tab == OptionsTab::Graphics) {
+                ImGui::TextUnformatted("DISPLAY & CAMERA");
+                ImGui::Separator();
+                if (ImGui::SliderFloat("Field of view", &settings.field_of_view, 55.0f, 105.0f, "%.0f deg")) save_settings = true;
+                if (ImGui::SliderFloat("Mouse sensitivity", &settings.mouse_sensitivity,
+                                       0.0005f, 0.01f, "%.4f")) save_settings = true;
+                const char* resolutions[] = {"960 x 540", "1120 x 760", "1600 x 900"};
+                int resolution = settings.width >= 1500 ? 2 : (settings.width <= 960 ? 0 : 1);
+                if (ImGui::Combo("Window size", &resolution, resolutions, 3)) {
+                    const int widths[] = {960, 1120, 1600};
+                    const int heights[] = {540, 760, 900};
+                    settings.width = widths[resolution];
+                    settings.height = heights[resolution];
+                    SDL_SetWindowSize(window, settings.width, settings.height);
+                    save_settings = true;
+                }
+                if (ImGui::Checkbox("Fullscreen", &settings.fullscreen)) {
+                    SDL_SetWindowFullscreen(window, settings.fullscreen);
+                    save_settings = true;
+                }
+                if (ImGui::Checkbox("Vertical sync", &settings.vsync)) {
+                    SDL_SetRenderVSync(renderer, settings.vsync ? 1 : 0);
+                    save_settings = true;
+                }
+            } else if (options_tab == OptionsTab::Audio) {
+                ImGui::TextUnformatted("SOUND MIX");
+                ImGui::Separator();
+                if (ImGui::SliderFloat("Master", &settings.master_volume, 0.0f, 1.0f, "%.0f%%", 100.0f)) save_settings = true;
+                if (ImGui::SliderFloat("Music", &settings.music_volume, 0.0f, 1.0f, "%.0f%%", 100.0f)) save_settings = true;
+                if (ImGui::SliderFloat("Effects", &settings.effects_volume, 0.0f, 1.0f, "%.0f%%", 100.0f)) save_settings = true;
+                audio.set_gains(settings.master_volume, settings.music_volume, settings.effects_volume);
+                ImGui::TextDisabled(audio.available()
+                    ? "UI feedback sounds active. Music gain is saved for soundtrack playback."
+                    : "Audio device unavailable; settings will be applied when audio starts.");
+            } else {
+                ImGui::TextUnformatted("KEY BINDINGS");
+                ImGui::Separator();
+                binding_row("Move forward", settings.forward, RebindAction::Forward, pending_rebind, save_settings, audio);
+                binding_row("Move backward", settings.backward, RebindAction::Backward, pending_rebind, save_settings, audio);
+                binding_row("Move left", settings.left, RebindAction::Left, pending_rebind, save_settings, audio);
+                binding_row("Move right", settings.right, RebindAction::Right, pending_rebind, save_settings, audio);
+                binding_row("Interact / enter", settings.interact, RebindAction::Interact, pending_rebind, save_settings, audio);
+                binding_row("Scoop", settings.scoop, RebindAction::Scoop, pending_rebind, save_settings, audio);
+                binding_row("Dump", settings.dump, RebindAction::Dump, pending_rebind, save_settings, audio);
+                binding_row("Pause", settings.pause, RebindAction::Pause, pending_rebind, save_settings, audio);
+                binding_row("Camera toggle", settings.camera, RebindAction::Camera, pending_rebind, save_settings, audio);
+                if (menu_button("RESET DEFAULT BINDINGS", audio)) {
+                    settings.forward = SDL_SCANCODE_W; settings.backward = SDL_SCANCODE_S;
+                    settings.left = SDL_SCANCODE_A; settings.right = SDL_SCANCODE_D;
+                    settings.interact = SDL_SCANCODE_E; settings.scoop = SDL_SCANCODE_SPACE;
+                    settings.dump = SDL_SCANCODE_Q; settings.pause = SDL_SCANCODE_ESCAPE;
+                    settings.camera = SDL_SCANCODE_C; save_settings = true;
+                }
+            }
+            ImGui::SetCursorPosY(size.y - 62.0f);
+            if (menu_button("APPLY & BACK", audio, ImVec2(190.0f, 42.0f))) {
+                save_settings = true;
+                screen = options_return == OptionsReturn::Paused ? AppScreen::Paused : AppScreen::MainMenu;
+            }
+            ImGui::SameLine();
+            if (menu_button("CANCEL", audio, ImVec2(150.0f, 42.0f)))
+                screen = options_return == OptionsReturn::Paused ? AppScreen::Paused : AppScreen::MainMenu;
+        }
+        ImGui::End();
+    }
+    return save_settings;
+}
+
+void assign_binding(PlayerSettings& settings, RebindAction action, SDL_Scancode key) {
+    switch (action) {
+        case RebindAction::Forward: settings.forward = key; break;
+        case RebindAction::Backward: settings.backward = key; break;
+        case RebindAction::Left: settings.left = key; break;
+        case RebindAction::Right: settings.right = key; break;
+        case RebindAction::Interact: settings.interact = key; break;
+        case RebindAction::Scoop: settings.scoop = key; break;
+        case RebindAction::Dump: settings.dump = key; break;
+        case RebindAction::Pause: settings.pause = key; break;
+        case RebindAction::Camera: settings.camera = key; break;
+        case RebindAction::None: break;
+    }
+}
+} // namespace
+
+int main() {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+        std::fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    const char* preference_directory = SDL_GetPrefPath("Aether", "AETHER");
+    const std::filesystem::path settings_path = preference_directory != nullptr
+        ? std::filesystem::path(preference_directory) / "settings.json"
+        : std::filesystem::path("Aether.Settings.json");
+    if (preference_directory != nullptr) SDL_free(const_cast<char*>(preference_directory));
+    PlayerSettings settings = load_player_settings(settings_path);
+    RuntimeAudio audio;
+    audio.initialize();
+    audio.set_gains(settings.master_volume, settings.music_volume, settings.effects_volume);
+
+    SDL_Window* window = SDL_CreateWindow("AETHER: OUTPOST", settings.width, settings.height,
+        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, nullptr) : nullptr;
+    if (window == nullptr || renderer == nullptr) {
+        std::fprintf(stderr, "SDL window/renderer failed: %s\n", SDL_GetError());
+        if (renderer != nullptr) SDL_DestroyRenderer(renderer);
+        if (window != nullptr) SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+    SDL_SetRenderVSync(renderer, settings.vsync ? 1 : 0);
+    if (settings.fullscreen) SDL_SetWindowFullscreen(window, true);
+
+    constexpr int kRenderWidth = 800;
+    constexpr int kRenderHeight = 450;
+    SDL_Texture* frame_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+        SDL_TEXTUREACCESS_STREAMING, kRenderWidth, kRenderHeight);
+    if (frame_texture == nullptr) {
+        std::fprintf(stderr, "SDL frame texture failed: %s\n", SDL_GetError());
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    apply_style();
+    const bool platform_ready = ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+    const bool renderer_ready = platform_ready && ImGui_ImplSDLRenderer3_Init(renderer);
+    if (!renderer_ready) {
+        std::fprintf(stderr, "Dear ImGui SDL backend initialization failed\n");
+        if (platform_ready) ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
+        SDL_DestroyTexture(frame_texture);
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+
+    AppScreen screen = AppScreen::MainMenu;
+    OptionsReturn options_return = OptionsReturn::MainMenu;
+    OptionsTab options_tab = OptionsTab::Graphics;
+    RebindAction pending_rebind = RebindAction::None;
+    std::unique_ptr<Challenge> challenge;
+    bool running = true;
+    bool first_person = false;
+    bool mouse_captured = false;
+    float camera_yaw = 0.0f;
+    float camera_pitch = -0.08f;
+    float accumulator = 0.0f;
+    Uint64 previous = SDL_GetTicks();
+
+    while (running) {
+        bool settings_changed = false;
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            ImGui_ImplSDL3_ProcessEvent(&event);
+            if (event.type == SDL_EVENT_QUIT) {
+                running = false;
+                continue;
+            }
+            if (event.type == SDL_EVENT_MOUSE_MOTION && screen == AppScreen::Playing) {
+                camera_yaw += event.motion.xrel * settings.mouse_sensitivity;
+                camera_pitch = std::clamp(camera_pitch - event.motion.yrel * settings.mouse_sensitivity,
+                                          -1.15f, 0.55f);
+            }
+            if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) continue;
+            const SDL_Scancode key = event.key.scancode;
+            if (pending_rebind != RebindAction::None && screen == AppScreen::Options) {
+                if (key != SDL_SCANCODE_ESCAPE) {
+                    assign_binding(settings, pending_rebind, key);
+                    settings_changed = true;
+                }
+                pending_rebind = RebindAction::None;
+                continue;
+            }
+            if (screen == AppScreen::Playing && challenge != nullptr) {
+                if (key == settings.pause) {
+                    screen = AppScreen::Paused;
+                    continue;
+                }
+                if (key == settings.interact) challenge->player->interact();
+                else if (key == settings.scoop) challenge->dig();
+                else if (key == settings.dump) challenge->dump();
+                else if (key == settings.camera) first_person = !first_person;
+            } else if (screen == AppScreen::Paused && key == settings.pause) {
+                screen = AppScreen::Playing;
+            } else if (screen == AppScreen::Options && key == SDL_SCANCODE_ESCAPE) {
+                screen = options_return == OptionsReturn::Paused
+                    ? AppScreen::Paused : AppScreen::MainMenu;
+                pending_rebind = RebindAction::None;
+            } else if (screen == AppScreen::MainMenu && key == SDL_SCANCODE_ESCAPE) {
+                running = false;
+            }
+        }
+
+        const Uint64 now = SDL_GetTicks();
+        const float dt = std::min(static_cast<float>(now - previous) / 1000.0f, 0.05f);
+        previous = now;
+        if (screen == AppScreen::Playing && challenge != nullptr) {
+            const bool* keys = SDL_GetKeyboardState(nullptr);
+            const f32 input_x = (keys[settings.right] ? 1.0f : 0.0f) -
+                                (keys[settings.left] ? 1.0f : 0.0f);
+            const f32 input_forward = (keys[settings.forward] ? 1.0f : 0.0f) -
+                                      (keys[settings.backward] ? 1.0f : 0.0f);
+            Vec3 desired_velocity;
+            if (challenge->in_vehicle()) {
+                desired_velocity = Vec3(input_x, 0.0f, -input_forward);
+            } else {
+                const Vec3 forward(std::sin(camera_yaw), 0.0f, std::cos(camera_yaw));
+                const Vec3 right(std::cos(camera_yaw), 0.0f, -std::sin(camera_yaw));
+                desired_velocity = right * input_x + forward * input_forward;
+            }
+            if (glm::length(desired_velocity) > 1.0f)
+                desired_velocity = glm::normalize(desired_velocity);
+            accumulator += dt;
+            u32 simulation_steps = 0;
+            while (accumulator >= challenge->physics.fixed_timestep() && simulation_steps < 4) {
+                challenge->update(desired_velocity, challenge->physics.fixed_timestep());
+                accumulator -= challenge->physics.fixed_timestep();
+                ++simulation_steps;
+            }
+            if (simulation_steps == 4 && accumulator >= challenge->physics.fixed_timestep())
+                accumulator = 0.0f;
+        } else {
+            accumulator = 0.0f;
+        }
+
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+        if (challenge != nullptr && (screen == AppScreen::Playing || screen == AppScreen::Paused ||
+                                     (screen == AppScreen::Options && options_return == OptionsReturn::Paused))) {
+            render_challenge_frame(renderer, frame_texture, *challenge, camera_yaw, camera_pitch,
+                                   first_person, settings.field_of_view);
+        } else {
+            SDL_SetRenderDrawColor(renderer, 5, 12, 18, 255);
+            SDL_RenderClear(renderer);
+            // Restrained menu backdrop accents match the warm outpost hazard palette.
+            SDL_SetRenderDrawColor(renderer, 210, 121, 47, 255);
+            SDL_RenderLine(renderer, 0.0f, static_cast<float>(settings.height) - 5.0f,
+                           static_cast<float>(settings.width), static_cast<float>(settings.height) - 5.0f);
+        }
+
+        settings_changed |= draw_app_ui(screen, options_return, options_tab, settings, audio,
+                                        window, renderer, challenge, pending_rebind, running);
+        if (settings_changed) save_player_settings(settings_path, settings);
+        audio.set_gains(settings.master_volume, settings.music_volume, settings.effects_volume);
+
+        const bool should_capture_mouse = screen == AppScreen::Playing;
+        if (should_capture_mouse != mouse_captured) {
+            SDL_SetWindowRelativeMouseMode(window, should_capture_mouse);
+            mouse_captured = should_capture_mouse;
+        }
+
+        ImGui::Render();
+        ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+        SDL_RenderPresent(renderer);
+        if (settings.vsync) SDL_Delay(1);
+    }
+
+    save_player_settings(settings_path, settings);
+    ImGui_ImplSDLRenderer3_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui::DestroyContext();
+    SDL_DestroyTexture(frame_texture);
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    audio.shutdown();
+    SDL_Quit();
+    return 0;
+}

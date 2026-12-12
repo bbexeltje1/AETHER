@@ -15,6 +15,10 @@
 #include <Aether/Game/Outpost/OutpostBuilder.h>
 #include <Aether/Game/Outpost/OutpostView.h>
 #include <Aether/Game/Terrain/Terrain.h>
+#include <Aether/Game/Terrain/JoltDiggingTool.h>
+#include <Aether/Game/Terrain/TerrainPhysicsSync.h>
+#include <Aether/Game/Vehicle/RoverTerrainInteractor.h>
+#include <Aether/Physics/Vehicle.h>
 #include <Aether/Renderer/SceneRenderer.h>
 
 #include <cmath>
@@ -48,6 +52,10 @@ struct Options {
     enum class View { Establishing, Ground } view = View::Establishing;
     /// Draws collision proxies and the pad grid as debug lines.
     bool debug_draw = false;
+    bool rover_tracks = false;
+    bool rover_tracks_before = false;
+    bool dig_loop = false;
+    bool dig_loop_before = false;
 };
 
 Options parse_arguments(int argc, char** argv) {
@@ -74,6 +82,16 @@ Options parse_arguments(int argc, char** argv) {
             options.view = Options::View::Ground;
         } else if (std::strcmp(argument, "--debug-draw") == 0) {
             options.debug_draw = true;
+        } else if (std::strcmp(argument, "--rover-tracks") == 0) {
+            options.rover_tracks = true;
+        } else if (std::strcmp(argument, "--rover-tracks-before") == 0) {
+            options.rover_tracks = true;
+            options.rover_tracks_before = true;
+        } else if (std::strcmp(argument, "--dig-loop") == 0) {
+            options.dig_loop = true;
+        } else if (std::strcmp(argument, "--dig-loop-before") == 0) {
+            options.dig_loop = true;
+            options.dig_loop_before = true;
         } else if (std::strcmp(argument, "--verbose") == 0) {
             options.verbose = true;
         } else if (std::strcmp(argument, "--config") == 0 && i + 1 < argc) {
@@ -90,6 +108,10 @@ Options parse_arguments(int argc, char** argv) {
                 "  --daylight 0..1    override daylight factor for the frame\n"
                 "  --ground-view      use a standing eye-level camera\n"
                 "  --debug-draw       draw collision proxies and the pad grid\n"
+                "  --rover-tracks     run and render an offline rover track demo\n"
+                "  --rover-tracks-before render its undeformed starting state\n"
+                "  --dig-loop         run/render hinged bucket excavation and pile dump\n"
+                "  --dig-loop-before  render the undeformed digging lane\n"
                 "  --verbose          log every weather and power transition\n");
             std::exit(0);
         }
@@ -272,14 +294,14 @@ struct WorldBundle {
     Outpost outpost;
     WorldSimulation weather;
 
-    explicit WorldBundle(const WorldConfig& config)
-        : terrain([&config] {
+    explicit WorldBundle(const WorldConfig& config, bool rover_track_demo = false)
+        : terrain([&config, rover_track_demo] {
               TerrainSettings settings;
               settings.seed = 20241211;
-              settings.chunk_count_x = 8;
-              settings.chunk_count_z = 8;
-              settings.chunk_resolution = 16;
-              settings.cell_size = 3.0f;
+              settings.chunk_count_x = rover_track_demo ? 4u : 8u;
+              settings.chunk_count_z = rover_track_demo ? 4u : 8u;
+              settings.chunk_resolution = rover_track_demo ? 64u : 16u;
+              settings.cell_size = rover_track_demo ? 0.5f : 3.0f;
               settings.height_scale = 9.0f;
               (void)config;
               return settings;
@@ -301,8 +323,143 @@ struct WorldBundle {
 /// Runs the simulation for `seconds` and renders one frame, then writes a PNG.
 int render_frame(const Options& options, const WorldConfig& config) {
     using namespace aether::render;
-    WorldBundle world(config);
+    const bool terrain_demo = options.rover_tracks || options.dig_loop;
+    WorldBundle world(config, terrain_demo);
     world.generate();
+    Vec3 rover_lane_center{0.0f};
+    f32 rover_lane_height = 0.0f;
+    if (terrain_demo) {
+        rover_lane_center = Vec3(world.outpost.settings.pad_center.x + 35.0f, 0.0f,
+                                 world.outpost.settings.pad_center.z - 5.0f);
+        rover_lane_height = world.terrain.height_at_world(rover_lane_center);
+        world.terrain.flatten_area(rover_lane_center, 6.0f, 22.0f, rover_lane_height);
+    }
+
+    u32 rover_track_segments = 0;
+    Vec3 driven_rover_position{0.0f};
+    Quat driven_rover_rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    Vec3 digging_bucket_position{0.0f};
+    Quat digging_bucket_rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    f32 digging_volume = 0.0f;
+    f32 soil_resistance = 0.0f;
+    f32 settled_volume = 0.0f;
+    if (options.rover_tracks) {
+        driven_rover_position = Vec3(rover_lane_center.x,
+                                     rover_lane_height + 1.03f,
+                                     rover_lane_center.z + 6.0f);
+    }
+    if (options.rover_tracks && !options.rover_tracks_before) {
+        PhysicsWorldSettings physics_settings;
+        physics_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+        physics_settings.fixed_timestep = config.fixed_timestep > 0.0f
+                                              ? config.fixed_timestep : 1.0f / 60.0f;
+        PhysicsWorld physics(physics_settings);
+        BodyDefinition ground;
+        ground.debug_name = "rover_track_demo_ground";
+        ground.motion = BodyMotion::Static;
+        ground.layer = CollisionLayer::Static;
+        ground.transform.position = Vec3(rover_lane_center.x,
+                                          rover_lane_height - 0.5f,
+                                          rover_lane_center.z);
+        ground.shape = CollisionShapeDescription::make_box(Vec3(8.0f, 0.5f, 24.0f));
+        if (physics.create_body(ground) == kInvalidBodyId) return 1;
+
+        BodyDefinition chassis;
+        chassis.debug_name = "rover_track_demo_chassis";
+        chassis.motion = BodyMotion::Dynamic;
+        chassis.layer = CollisionLayer::Vehicle;
+        chassis.transform.position = Vec3(rover_lane_center.x,
+                                          rover_lane_height + 1.2f,
+                                          rover_lane_center.z - 17.0f);
+        chassis.shape = CollisionShapeDescription::make_box(Vec3(1.05f, 0.32f, 1.9f));
+        chassis.mass_override_kg = 900.0f;
+        chassis.material.linear_damping = 0.02f;
+        chassis.material.angular_damping = 0.08f;
+        const BodyId chassis_id = physics.create_body(chassis);
+        if (chassis_id == kInvalidBodyId) return 1;
+        VehicleDefinition vehicle_definition;
+        vehicle_definition.chassis = chassis_id;
+        Vehicle vehicle(physics, vehicle_definition);
+        if (!vehicle.valid()) return 1;
+        RoverTerrainInteractionSettings track_settings;
+        track_settings.track_width_m = 0.7f; // Resolve the rut across 0.5 m heightfield samples.
+        track_settings.nominal_track_depth_m = 0.025f; // Exaggerated demo tuning for visible still-frame inspection.
+        track_settings.max_track_depth_m = 0.06f;
+        RoverTerrainInteractor interactor(world.terrain, track_settings);
+
+        const f32 fixed_dt = physics.fixed_timestep();
+        for (u32 step = 0; step < static_cast<u32>(2.0f / fixed_dt); ++step) {
+            physics.step();
+        }
+        vehicle.set_controls(VehicleControls{0.72f, 0.0f, 0.0f, 0.0f});
+        for (u32 step = 0; step < static_cast<u32>(2.5f / fixed_dt); ++step) {
+            physics.step();
+            rover_track_segments += interactor.update(vehicle, fixed_dt).track_segments;
+        }
+        vehicle.set_controls(VehicleControls{0.0f, 0.0f, 0.8f, 0.0f});
+        for (u32 step = 0; step < static_cast<u32>(1.0f / fixed_dt); ++step) {
+            physics.step();
+            rover_track_segments += interactor.update(vehicle, fixed_dt).track_segments;
+        }
+        const Transform final_transform = physics.get_transform(chassis_id);
+        driven_rover_position = final_transform.position;
+        driven_rover_rotation = final_transform.rotation;
+        std::printf("rover track demo   : %u terrain track segments, final pos (%.2f, %.2f, %.2f)\n",
+                    rover_track_segments, driven_rover_position.x, driven_rover_position.y,
+                    driven_rover_position.z);
+    }
+
+    if (options.dig_loop) {
+        digging_bucket_position = Vec3(rover_lane_center.x, rover_lane_height + 0.9f,
+                                      rover_lane_center.z - 12.0f);
+        if (!options.dig_loop_before) {
+            PhysicsWorldSettings physics_settings;
+            physics_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+            physics_settings.fixed_timestep = config.fixed_timestep > 0.0f
+                                                  ? config.fixed_timestep : 1.0f / 60.0f;
+            PhysicsWorld physics(physics_settings);
+            TerrainPhysicsSync terrain_sync(world.terrain, physics);
+            JoltDiggingTool tool(physics, world.terrain, terrain_sync,
+                                 digging_bucket_position, 0.5f);
+            if (!tool.valid()) return 1;
+            tool.command_hinge(-1.3f, 700.0f);
+            physics.apply_force(tool.bucket_body(), Vec3(0.0f, 0.0f, 900.0f));
+            const u32 cut_steps = static_cast<u32>(2.0f / physics.fixed_timestep());
+            for (u32 tick = 0; tick < cut_steps; ++tick) {
+                physics.step();
+                const ExcavationStepResult step = tool.update(physics.fixed_timestep(), true);
+                digging_volume += step.excavated_volume;
+                soil_resistance = std::max(soil_resistance, step.soil_resistance_newtons);
+            }
+            tool.command_hinge(1.3f, 700.0f);
+            const u32 dump_steps = static_cast<u32>(25.0f / physics.fixed_timestep());
+            for (u32 tick = 0; tick < dump_steps; ++tick) {
+                physics.step();
+                const ExcavationStepResult step = tool.update(physics.fixed_timestep(), false);
+                settled_volume += step.volume_settled;
+            }
+            const Transform bucket_transform = physics.get_transform(tool.bucket_body());
+            digging_bucket_position = bucket_transform.position;
+            digging_bucket_rotation = bucket_transform.rotation;
+            const f32 dump_mass_kg = digging_volume * 1500.0f;
+            const f32 dump_drop_height = std::max(0.0f, bucket_transform.position.y - rover_lane_height);
+            const f32 drop_time = std::sqrt(2.0f * dump_drop_height / 9.81f);
+            if (tool.payload().current_fill_volume > 1e-6f) {
+                const f32 dump_duration = 2.0f * drop_time + 4.0f;
+                const u32 extra_steps = static_cast<u32>(dump_duration / physics.fixed_timestep());
+                for (u32 tick = 0; tick < extra_steps; ++tick) {
+                    physics.step();
+                    const ExcavationStepResult step = tool.update(physics.fixed_timestep(), false);
+                    settled_volume += step.volume_settled;
+                }
+            }
+            std::printf("dig-scoop-dump    : excavated %.6f m^3, soil resistance %.1f N, "
+                        "dump load %.2f kg, drop height %.2f m, settled %.6f m^3, "
+                        "bucket %.6f m^3, clumps %.6f m^3\n",
+                        digging_volume, soil_resistance, dump_mass_kg, dump_drop_height,
+                        settled_volume, tool.payload().current_fill_volume, tool.clump_volume());
+        }
+    }
 
     const std::string validation = validate_outpost(world.outpost);
     if (!validation.empty()) {
@@ -351,6 +508,35 @@ int render_frame(const Options& options, const WorldConfig& config) {
     view.build_meshes(world.outpost, renderer);
     std::vector<SceneInstance> instances;
     view.build_instances(world.outpost, instances);
+    if (options.rover_tracks) {
+        SceneInstance driven_rover;
+        driven_rover.mesh = renderer.add_mesh(generate_prop_mesh(PropKind::RoverChassis, 0xA37Eull));
+        driven_rover.transform.position = driven_rover_position;
+        driven_rover.transform.rotation = driven_rover_rotation;
+        instances.push_back(driven_rover);
+        constexpr f32 wheel_offsets[4][2] = {{-0.82f, 1.15f}, {0.82f, 1.15f},
+                                              {-0.82f, -1.15f}, {0.82f, -1.15f}};
+        const MeshHandle wheel_mesh = renderer.add_mesh(generate_prop_mesh(PropKind::RoverWheel, 0xA37Eull));
+        for (const auto& offset : wheel_offsets) {
+            SceneInstance wheel;
+            wheel.mesh = wheel_mesh;
+            wheel.transform.position = driven_rover_position +
+                driven_rover_rotation * Vec3(offset[0], -0.28f, offset[1]);
+            wheel.transform.rotation = driven_rover_rotation *
+                glm::angleAxis(glm::radians(90.0f), Vec3(0.0f, 0.0f, 1.0f));
+            instances.push_back(wheel);
+        }
+    }
+    if (options.dig_loop) {
+        MeshBuilder bucket_builder;
+        bucket_builder.add_box(Vec3(0.62f, 0.28f, 0.78f), Transform{}, kDefaultMaterial,
+                               Vec4(0.68f, 0.46f, 0.22f, 1.0f));
+        SceneInstance bucket_instance;
+        bucket_instance.mesh = renderer.add_mesh(bucket_builder.build());
+        bucket_instance.transform.position = digging_bucket_position;
+        bucket_instance.transform.rotation = digging_bucket_rotation;
+        instances.push_back(bucket_instance);
+    }
 
     const f32 dust = options.force_dust >= 0.0f
                          ? std::clamp(options.force_dust, 0.0f, 1.0f)
@@ -362,6 +548,15 @@ int render_frame(const Options& options, const WorldConfig& config) {
     CameraParams camera = options.view == Options::View::Ground
                               ? outpost_ground_shot(world.outpost)
                               : outpost_establishing_shot(world.outpost);
+    if (options.rover_tracks || options.dig_loop) {
+        camera.position = Vec3(rover_lane_center.x + 8.0f,
+                               rover_lane_height + (options.dig_loop ? 3.2f : 5.0f),
+                               rover_lane_center.z - (options.dig_loop ? 7.0f : 10.0f));
+        camera.target = Vec3(rover_lane_center.x,
+                             rover_lane_height,
+                             rover_lane_center.z + 1.0f);
+        camera.vertical_fov_degrees = options.dig_loop ? 42.0f : 48.0f;
+    }
 
     if (options.debug_draw) {
         // Collision proxies: proof that collision geometry is separate from the
@@ -398,7 +593,10 @@ int render_frame(const Options& options, const WorldConfig& config) {
     std::printf("output             : %s (%ux%u, supersample %u)\n",
                 options.render_path.c_str(), options.width, options.height,
                 options.supersample);
-    std::printf("camera             : establishing shot at (%.1f, %.1f, %.1f)\n",
+    std::printf("camera             : %s at (%.1f, %.1f, %.1f)\n",
+                options.dig_loop ? "dig-loop demo" :
+                    (options.rover_tracks ? "rover track demo" :
+                     (options.view == Options::View::Ground ? "ground-level shot" : "establishing shot")),
                 camera.position.x, camera.position.y, camera.position.z);
     std::printf("world time         : %s, weather %s\n",
                 world.weather.time().clock_string().c_str(), to_string(world.weather.weather()));

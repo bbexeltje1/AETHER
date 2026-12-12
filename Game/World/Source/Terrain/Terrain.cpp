@@ -93,6 +93,9 @@ TerrainMaterialProperties material_properties(TerrainMaterial material) {
             properties.compaction_resistance = 0.75f;
             properties.rolling_resistance = 0.16f;
             properties.dust_lift_factor = 0.55f;
+            properties.shear_strength_pa = 35000.0f;
+            properties.angle_of_repose_degrees = 34.0f;
+            properties.max_talus_angle_degrees = 36.0f;
             properties.color = Vec4(0.34f, 0.28f, 0.21f, 1.0f);
             break;
         case TerrainMaterial::Rock:
@@ -100,6 +103,9 @@ TerrainMaterialProperties material_properties(TerrainMaterial material) {
             properties.compaction_resistance = 0.05f;
             properties.rolling_resistance = 0.09f;
             properties.dust_lift_factor = 0.08f;
+            properties.shear_strength_pa = 3500000.0f;
+            properties.angle_of_repose_degrees = 90.0f;
+            properties.max_talus_angle_degrees = 82.0f;
             properties.color = Vec4(0.26f, 0.24f, 0.23f, 1.0f);
             break;
         case TerrainMaterial::Sand:
@@ -107,6 +113,9 @@ TerrainMaterialProperties material_properties(TerrainMaterial material) {
             properties.compaction_resistance = 0.95f;
             properties.rolling_resistance = 0.24f;
             properties.dust_lift_factor = 1.0f;
+            properties.shear_strength_pa = 18000.0f;
+            properties.angle_of_repose_degrees = 32.0f;
+            properties.max_talus_angle_degrees = 34.0f;
             properties.color = Vec4(0.46f, 0.38f, 0.26f, 1.0f);
             break;
         case TerrainMaterial::Compacted:
@@ -114,6 +123,9 @@ TerrainMaterialProperties material_properties(TerrainMaterial material) {
             properties.compaction_resistance = 0.1f;
             properties.rolling_resistance = 0.08f;
             properties.dust_lift_factor = 0.2f;
+            properties.shear_strength_pa = 180000.0f;
+            properties.angle_of_repose_degrees = 30.0f;
+            properties.max_talus_angle_degrees = 44.0f;
             properties.color = Vec4(0.30f, 0.26f, 0.21f, 1.0f);
             break;
     }
@@ -164,6 +176,14 @@ void TerrainChunk::set_height_at(u32 local_x, u32 local_z, f32 height) {
     const u32 z = std::min(local_z, size - 1);
     heights_[static_cast<usize>(z) * size + x] = height;
     dirty_ = true;
+    if (!height_dirty_bounds_.valid) {
+        height_dirty_bounds_ = TerrainSampleBounds{x, z, x, z, true};
+    } else {
+        height_dirty_bounds_.min_x = std::min(height_dirty_bounds_.min_x, x);
+        height_dirty_bounds_.min_z = std::min(height_dirty_bounds_.min_z, z);
+        height_dirty_bounds_.max_x = std::max(height_dirty_bounds_.max_x, x);
+        height_dirty_bounds_.max_z = std::max(height_dirty_bounds_.max_z, z);
+    }
 }
 
 TerrainMaterial TerrainChunk::material_at(u32 local_x, u32 local_z) const {
@@ -474,7 +494,8 @@ TerrainChunk* Terrain::chunk_for_edit(f32 world_x, f32 world_z) {
 
 TerrainEditResult Terrain::apply_brush(const Vec3& center, f32 radius, f32 height_change,
                                        bool require_loose_material,
-                                       TerrainMaterial material_override, bool has_override) {
+                                       TerrainMaterial material_override, bool has_override,
+                                       bool account_loose_pool) {
     TerrainEditResult result;
     if (radius <= 0.0f || height_change == 0.0f) return result;
 
@@ -561,8 +582,10 @@ TerrainEditResult Terrain::apply_brush(const Vec3& center, f32 radius, f32 heigh
             if (touched) {
                 // Material accounting: digging adds to the loose pool (so it can
                 // be re-deposited), depositing consumes from it.
-                current.set_loose_volume(current.loose_volume() + removed_volume -
-                                         added_volume);
+                if (account_loose_pool) {
+                    current.set_loose_volume(current.loose_volume() + removed_volume -
+                                             added_volume);
+                }
                 current.mark_dirty();
                 volume_moved += removed_volume + added_volume;
                 ++chunks_touched;
@@ -676,21 +699,40 @@ TerrainEditResult Terrain::apply_wind_erosion(f32 delta_seconds, const Vec3& win
 void Terrain::relax_edges(u32 iterations) {
     for (u32 iteration = 0; iteration < iterations; ++iteration) {
         for (TerrainChunk& current : chunks_) {
-            const u32 verts_per_side = settings_.chunk_resolution + 1;
-            // Simple weighted average smoothing with a small factor preserves the
-            // large-scale shape while removing single-cell spikes from brushes.
-            std::vector<f32> copy = current.heights();
-            for (u32 local_z = 1; local_z + 1 < verts_per_side; ++local_z) {
-                for (u32 local_x = 1; local_x + 1 < verts_per_side; ++local_x) {
-                    const f32 center = copy[static_cast<usize>(local_z) * verts_per_side +
-                                            local_x];
-                    const f32 neighbours =
-                        copy[static_cast<usize>(local_z) * verts_per_side + local_x - 1] +
-                        copy[static_cast<usize>(local_z) * verts_per_side + local_x + 1] +
-                        copy[static_cast<usize>(local_z - 1) * verts_per_side + local_x] +
-                        copy[static_cast<usize>(local_z + 1) * verts_per_side + local_x];
-                    current.set_height_at(local_x, local_z,
-                                          center * 0.6f + neighbours * 0.1f);
+            const u32 side = current.resolution() + 1;
+            const std::vector<f32> heights = current.heights();
+            std::vector<f32> delta(heights.size(), 0.0f);
+            for (u32 z = 1; z + 1 < side; ++z) {
+                for (u32 x = 1; x + 1 < side; ++x) {
+                    const usize index = static_cast<usize>(z) * side + x;
+                    const f32 max_talus = glm::radians(
+                        material_properties(current.material_at(x, z)).max_talus_angle_degrees);
+                    const f32 allowed_step = std::tan(std::min(max_talus, glm::radians(89.0f))) *
+                                             settings_.cell_size;
+                    constexpr i32 dx[4] = {-1, 1, 0, 0};
+                    constexpr i32 dz[4] = {0, 0, -1, 1};
+                    for (u32 n = 0; n < 4; ++n) {
+                        const u32 nx = static_cast<u32>(static_cast<i32>(x) + dx[n]);
+                        const u32 nz = static_cast<u32>(static_cast<i32>(z) + dz[n]);
+                        if (nx == 0 || nz == 0 || nx + 1 >= side || nz + 1 >= side) continue;
+                        const usize neighbour = static_cast<usize>(nz) * side + nx;
+                        const f32 difference = heights[index] - heights[neighbour];
+                        const f32 excess = std::abs(difference) - allowed_step;
+                        if (excess <= 0.0f) continue;
+                        const f32 transfer = excess * 0.0625f;
+                        const f32 sign = difference > 0.0f ? 1.0f : -1.0f;
+                        delta[index] -= sign * transfer;
+                        delta[neighbour] += sign * transfer;
+                    }
+                }
+            }
+            for (u32 z = 1; z + 1 < side; ++z) {
+                for (u32 x = 1; x + 1 < side; ++x) {
+                    const usize index = static_cast<usize>(z) * side + x;
+                    if (std::abs(delta[index]) > 1e-6f)
+                        current.set_height_at(x, z, std::clamp(heights[index] + delta[index],
+                                                               settings_.min_height,
+                                                               settings_.max_height));
                 }
             }
         }

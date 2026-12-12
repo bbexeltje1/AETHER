@@ -4,6 +4,7 @@
 // raycasts and body lifecycle. Determinism is verified within a single run
 // (identical setups produce identical results with the same step count).
 #include <Aether/Physics/PhysicsWorld.h>
+#include <Aether/Physics/Vehicle.h>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -47,6 +48,400 @@ BodyDefinition static_ground(const Vec3& position = Vec3(0.0f, -0.5f, 0.0f),
 }
 
 }  // namespace
+
+TEST_CASE("Jolt virtual character walks and stays supported by ground", "[physics][character][terrain]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    REQUIRE(world.create_body(static_ground()) != kInvalidBodyId);
+    CharacterDefinition definition;
+    definition.position = Vec3(0.0f, 1.4f, 0.0f);
+    definition.max_speed = 3.5f;
+    const CharacterId player = world.create_character(definition);
+    REQUIRE(player != kInvalidCharacterId);
+    for (u32 i = 0; i < 120; ++i) {
+        world.move_character(player, Vec3(0.0f), world.fixed_timestep());
+        world.step();
+    }
+    const CharacterState grounded = world.get_character_state(player);
+    CHECK(grounded.grounded);
+    CHECK(grounded.position.y == Approx(0.9f).margin(0.15f));
+    for (u32 i = 0; i < 60; ++i) {
+        world.move_character(player, Vec3(8.0f, 0.0f, 0.0f), world.fixed_timestep());
+        world.step();
+    }
+    const CharacterState walked = world.get_character_state(player);
+    CHECK(walked.position.x == Approx(3.5f).margin(0.35f));
+    CHECK(walked.grounded);
+}
+
+TEST_CASE("Force-limited hinged tool motor moves a bucket within its travel limits", "[physics][terrain]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    BodyDefinition bucket = dynamic_box(Vec3(0.0f, 2.0f, 0.0f), Vec3(0.5f), "hinged_bucket_test");
+    bucket.mass_override_kg = 80.0f;
+    const BodyId body = world.create_body(bucket);
+    REQUIRE(body != kInvalidBodyId);
+    const ConstraintId hinge = world.create_hinged_tool(body, Vec3(0.0f, 2.4f, -0.3f),
+                                                         Vec3(1.0f, 0.0f, 0.0f),
+                                                         -0.8f, 0.8f, 250.0f);
+    REQUIRE(hinge != kInvalidConstraintId);
+    world.set_hinged_tool_motor(hinge, 1.0f, 250.0f);
+    simulate(world, 0.8f);
+    REQUIRE(world.get_hinged_tool_angle(hinge) > 0.05f);
+    REQUIRE(world.get_hinged_tool_angle(hinge) <= 0.85f);
+    world.set_hinged_tool_motor(hinge, -100.0f, 1e9f);
+    simulate(world, 0.3f);
+    REQUIRE(world.get_hinged_tool_angle(hinge) >= -0.85f);
+}
+
+TEST_CASE("Heightfield patches update live collision and wake bodies above them", "[physics][terrain]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    const std::vector<f32> flat_heights(9 * 9, 0.0f);
+    const BodyId terrain = world.create_heightfield("mutable_test_heightfield", flat_heights,
+                                                     9, 1.0f, Vec3(-4.0f, 0.0f, -4.0f));
+    REQUIRE(terrain != kInvalidBodyId);
+
+    BodyDefinition body = dynamic_box(Vec3(0.0f, 2.0f, 0.0f), Vec3(0.4f), "heightfield_probe");
+    body.mass_override_kg = 10.0f;
+    const BodyId probe = world.create_body(body);
+    REQUIRE(probe != kInvalidBodyId);
+    simulate(world, 2.0f);
+    REQUIRE(world.get_transform(probe).position.y < 1.0f);
+    world.deactivate(probe);
+
+    std::vector<f32> raised_patch(4 * 4, 3.0f);
+    REQUIRE(world.update_heightfield(terrain, 2, 2, 4, 4, raised_patch));
+    const RaycastHit raised_hit = world.raycast(Ray{Vec3(0.0f, 6.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f)}, 10.0f);
+    REQUIRE(raised_hit.hit);
+    CHECK(raised_hit.position.y > 2.5f);
+    REQUIRE(world.is_active(probe));
+    Transform above_new_surface = world.get_transform(probe);
+    above_new_surface.position.y = 5.0f;
+    world.set_transform(probe, above_new_surface);
+    simulate(world, 1.0f);
+    REQUIRE(world.get_transform(probe).position.y > 2.5f);
+    REQUIRE_FALSE(world.update_heightfield(terrain, 1, 2, 4, 4, raised_patch));
+}
+
+TEST_CASE("Jolt four-wheel vehicle settles and responds to throttle", "[physics][vehicle]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    world.create_body(static_ground());
+
+    BodyDefinition chassis_definition = dynamic_box(Vec3(0.0f, 1.0f, 0.0f),
+                                                   Vec3(1.05f, 0.32f, 1.9f), "vehicle_chassis");
+    chassis_definition.layer = CollisionLayer::Vehicle;
+    chassis_definition.mass_override_kg = 900.0f;
+    chassis_definition.material.linear_damping = 0.02f;
+    chassis_definition.material.angular_damping = 0.08f;
+    const BodyId chassis = world.create_body(chassis_definition);
+    REQUIRE(chassis != kInvalidBodyId);
+
+    VehicleDefinition definition;
+    definition.chassis = chassis;
+    Vehicle vehicle(world, definition);
+    REQUIRE(vehicle.valid());
+
+    simulate(world, 2.0f);
+    auto wheels = vehicle.wheel_states();
+    REQUIRE(std::count_if(wheels.begin(), wheels.end(), [](const auto& w) { return w.in_contact; }) >= 3);
+    const f32 settled_y = world.get_transform(chassis).position.y;
+    REQUIRE(settled_y > 0.45f);
+    REQUIRE(settled_y < 1.4f);
+
+    vehicle.set_controls(VehicleControls{1.0f, 0.0f, 0.0f, 0.0f});
+    simulate(world, 2.0f);
+    const Vec3 driven_position = world.get_transform(chassis).position;
+    const Vec3 driven_velocity = world.get_linear_velocity(chassis);
+    wheels = vehicle.wheel_states();
+    INFO("vehicle position=" << driven_position.x << ", " << driven_position.y << ", " << driven_position.z
+         << " velocity=" << driven_velocity.x << ", " << driven_velocity.y << ", " << driven_velocity.z
+         << " wheel omegas=" << wheels[0].angular_velocity << ", " << wheels[1].angular_velocity
+         << ", " << wheels[2].angular_velocity << ", " << wheels[3].angular_velocity
+         << " contacts=" << wheels[0].in_contact << wheels[1].in_contact << wheels[2].in_contact << wheels[3].in_contact
+         << " normal impulses=" << wheels[0].normal_impulse << ", " << wheels[1].normal_impulse
+         << ", " << wheels[2].normal_impulse << ", " << wheels[3].normal_impulse
+         << " slips=" << wheels[2].longitudinal_slip << ", " << wheels[3].longitudinal_slip
+         << " tire friction=" << wheels[2].longitudinal_friction << ", " << wheels[3].longitudinal_friction
+         << " longitudinal lambda=" << wheels[2].longitudinal_impulse << ", " << wheels[3].longitudinal_impulse
+         << " axes=" << wheels[2].contact_longitudinal.x << ", " << wheels[2].contact_longitudinal.y << ", " << wheels[2].contact_longitudinal.z);
+    REQUIRE(driven_position.z > 0.15f);
+    REQUIRE(driven_velocity.z > 0.1f);
+    wheels = vehicle.wheel_states();
+    REQUIRE(std::any_of(wheels.begin(), wheels.end(), [](const auto& w) {
+        return w.in_contact && std::abs(w.angular_velocity) > 0.1f;
+    }));
+}
+
+TEST_CASE("Vehicle braking reduces speed and steering produces lateral motion", "[physics][vehicle]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    world.create_body(static_ground());
+
+    BodyDefinition chassis_definition = dynamic_box(Vec3(0.0f, 1.0f, 0.0f),
+                                                   Vec3(1.05f, 0.32f, 1.9f), "vehicle_brake_steer");
+    chassis_definition.layer = CollisionLayer::Vehicle;
+    chassis_definition.mass_override_kg = 900.0f;
+    chassis_definition.material.linear_damping = 0.02f;
+    chassis_definition.material.angular_damping = 0.08f;
+    const BodyId chassis = world.create_body(chassis_definition);
+    REQUIRE(chassis != kInvalidBodyId);
+    VehicleDefinition definition;
+    definition.chassis = chassis;
+    Vehicle vehicle(world, definition);
+    REQUIRE(vehicle.valid());
+
+    simulate(world, 2.0f);
+    vehicle.set_controls(VehicleControls{1.0f, 0.0f, 0.0f, 0.0f});
+    simulate(world, 2.0f);
+    const f32 speed_before_braking = glm::length(world.get_linear_velocity(chassis));
+    REQUIRE(speed_before_braking > 0.1f);
+
+    vehicle.set_controls(VehicleControls{0.0f, 0.0f, 1.0f, 0.0f});
+    simulate(world, 1.0f);
+    const f32 speed_after_braking = glm::length(world.get_linear_velocity(chassis));
+    REQUIRE(speed_after_braking < speed_before_braking);
+
+    vehicle.set_controls(VehicleControls{0.75f, 0.65f, 0.0f, 0.0f});
+    simulate(world, 2.0f);
+    REQUIRE(std::abs(world.get_transform(chassis).position.x) > 0.05f);
+}
+
+TEST_CASE("Identical fixed-step vehicle inputs reproduce chassis motion", "[physics][vehicle][determinism]") {
+    const auto run_trace = [] {
+        PhysicsWorldSettings settings;
+        settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+        PhysicsWorld world(settings);
+        world.create_body(static_ground());
+        BodyDefinition chassis_definition = dynamic_box(Vec3(0.0f, 1.0f, 0.0f),
+                                                       Vec3(1.05f, 0.32f, 1.9f), "vehicle_replay");
+        chassis_definition.layer = CollisionLayer::Vehicle;
+        chassis_definition.mass_override_kg = 900.0f;
+        const BodyId chassis = world.create_body(chassis_definition);
+        VehicleDefinition definition;
+        definition.chassis = chassis;
+        Vehicle vehicle(world, definition);
+        for (u32 i = 0; i < 120; ++i) {
+            vehicle.set_controls(VehicleControls{0.8f, i < 60 ? 0.15f : -0.1f, 0.0f, 0.0f});
+            world.step();
+        }
+        return world.get_transform(chassis).position;
+    };
+
+    const Vec3 first = run_trace();
+    const Vec3 second = run_trace();
+    REQUIRE(first.z > 0.1f);
+    REQUIRE(glm::distance(first, second) < 0.05f);
+}
+
+TEST_CASE("Jolt vehicle climbs an inclined static surface", "[physics][vehicle][terrain]") {
+    constexpr f32 incline = glm::radians(8.0f);
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    BodyDefinition ground = static_ground(Vec3(0.0f, -0.5f, 0.0f), Vec3(80.0f, 0.5f, 80.0f));
+    ground.transform.rotation = glm::angleAxis(-incline, Vec3(1.0f, 0.0f, 0.0f));
+    REQUIRE(world.create_body(ground) != kInvalidBodyId);
+
+    BodyDefinition chassis_definition = dynamic_box(Vec3(0.0f, 2.65f, -15.0f),
+                                                   Vec3(1.05f, 0.32f, 1.9f), "vehicle_incline");
+    chassis_definition.transform.rotation = ground.transform.rotation;
+    chassis_definition.layer = CollisionLayer::Vehicle;
+    chassis_definition.mass_override_kg = 900.0f;
+    const BodyId chassis = world.create_body(chassis_definition);
+    REQUIRE(chassis != kInvalidBodyId);
+    VehicleDefinition definition;
+    definition.chassis = chassis;
+    Vehicle vehicle(world, definition);
+    REQUIRE(vehicle.valid());
+
+    simulate(world, 2.0f);
+    const f32 start_z = world.get_transform(chassis).position.z;
+    vehicle.set_controls(VehicleControls{1.0f, 0.0f, 0.0f, 0.0f});
+    simulate(world, 5.0f);
+    const BodyState final_state = world.get_state(chassis);
+    const auto wheels = vehicle.wheel_states();
+    REQUIRE(final_state.position.z > start_z + 0.5f);
+    REQUIRE(std::count_if(wheels.begin(), wheels.end(), [](const auto& w) { return w.in_contact; }) >= 3);
+    REQUIRE(std::isfinite(final_state.position.y));
+}
+
+TEST_CASE("Vehicle drives from flat ground onto a ramp", "[physics][vehicle][terrain]") {
+    constexpr f32 ramp_angle = glm::radians(8.0f);
+    constexpr f32 ramp_half_length = 14.0f;
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    REQUIRE(world.create_body(static_ground()) != kInvalidBodyId);
+
+    BodyDefinition ramp;
+    ramp.debug_name = "vehicle_test_ramp";
+    ramp.motion = BodyMotion::Static;
+    ramp.layer = CollisionLayer::Static;
+    ramp.transform.rotation = glm::angleAxis(-ramp_angle, Vec3(1.0f, 0.0f, 0.0f));
+    ramp.transform.position = Vec3(0.0f, ramp_half_length * std::sin(ramp_angle) - 0.2f,
+                                   ramp_half_length * std::cos(ramp_angle));
+    ramp.shape = CollisionShapeDescription::make_box(Vec3(5.0f, 0.2f, ramp_half_length));
+    REQUIRE(world.create_body(ramp) != kInvalidBodyId);
+
+    BodyDefinition chassis_definition = dynamic_box(Vec3(0.0f, 1.0f, -8.0f),
+                                                   Vec3(1.05f, 0.32f, 1.9f), "vehicle_ramp");
+    chassis_definition.layer = CollisionLayer::Vehicle;
+    chassis_definition.mass_override_kg = 900.0f;
+    const BodyId chassis = world.create_body(chassis_definition);
+    REQUIRE(chassis != kInvalidBodyId);
+    VehicleDefinition definition;
+    definition.chassis = chassis;
+    Vehicle vehicle(world, definition);
+    REQUIRE(vehicle.valid());
+
+    simulate(world, 1.5f);
+    const f32 start_z = world.get_transform(chassis).position.z;
+    vehicle.set_controls(VehicleControls{1.0f, 0.0f, 0.0f, 0.0f});
+    u32 max_contacting_wheels = 0;
+    for (u32 i = 0; i < 600; ++i) {
+        world.step();
+        const auto wheels = vehicle.wheel_states();
+        const u32 contacts = static_cast<u32>(std::count_if(wheels.begin(), wheels.end(),
+            [](const auto& wheel) { return wheel.in_contact; }));
+        max_contacting_wheels = std::max(max_contacting_wheels, contacts);
+    }
+    const Vec3 final_position = world.get_transform(chassis).position;
+    REQUIRE(final_position.z > start_z + 3.0f);
+    REQUIRE(max_contacting_wheels >= 3);
+    REQUIRE(std::isfinite(final_position.y));
+}
+
+TEST_CASE("Vehicle suspension responds to an asymmetric uneven-ground obstacle", "[physics][vehicle][terrain]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    REQUIRE(world.create_body(static_ground()) != kInvalidBodyId);
+
+    BodyDefinition bump;
+    bump.debug_name = "uneven_ground_bump";
+    bump.motion = BodyMotion::Static;
+    bump.layer = CollisionLayer::Static;
+    bump.transform.position = Vec3(-0.82f, 0.12f, -2.5f);
+    bump.shape = CollisionShapeDescription::make_box(Vec3(0.45f, 0.12f, 0.55f));
+    REQUIRE(world.create_body(bump) != kInvalidBodyId);
+
+    BodyDefinition chassis_definition = dynamic_box(Vec3(0.0f, 1.0f, -8.0f),
+                                                   Vec3(1.05f, 0.32f, 1.9f), "vehicle_rough_ground");
+    chassis_definition.layer = CollisionLayer::Vehicle;
+    chassis_definition.mass_override_kg = 900.0f;
+    const BodyId chassis = world.create_body(chassis_definition);
+    REQUIRE(chassis != kInvalidBodyId);
+    VehicleDefinition definition;
+    definition.chassis = chassis;
+    Vehicle vehicle(world, definition);
+    REQUIRE(vehicle.valid());
+
+    simulate(world, 1.5f);
+    const auto resting_wheels = vehicle.wheel_states();
+    std::array<f32, 4> initial_lengths{};
+    for (usize i = 0; i < initial_lengths.size(); ++i) {
+        initial_lengths[i] = resting_wheels[i].suspension_length;
+    }
+
+    vehicle.set_controls(VehicleControls{1.0f, 0.0f, 0.0f, 0.0f});
+    f32 max_travel_change = 0.0f;
+    for (u32 i = 0; i < 360; ++i) {
+        world.step();
+        const auto wheels = vehicle.wheel_states();
+        for (usize wheel = 0; wheel < wheels.size(); ++wheel) {
+            if (wheels[wheel].in_contact) {
+                max_travel_change = std::max(max_travel_change,
+                    std::abs(wheels[wheel].suspension_length - initial_lengths[wheel]));
+            }
+        }
+    }
+
+    REQUIRE(world.get_transform(chassis).position.z > -5.0f);
+    REQUIRE(max_travel_change > 0.02f);
+}
+
+TEST_CASE("Per-wheel surface grip provider changes tire response", "[physics][vehicle][surface]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    REQUIRE(world.create_body(static_ground()) != kInvalidBodyId);
+
+    const auto make_chassis = [&](f32 x, const char* name) {
+        BodyDefinition body = dynamic_box(Vec3(x, 1.0f, -10.0f),
+                                          Vec3(1.05f, 0.32f, 1.9f), name);
+        body.layer = CollisionLayer::Vehicle;
+        body.mass_override_kg = 900.0f;
+        return world.create_body(body);
+    };
+    const BodyId high_grip_body = make_chassis(-8.0f, "vehicle_high_grip");
+    const BodyId low_grip_body = make_chassis(8.0f, "vehicle_low_grip");
+    REQUIRE(high_grip_body != kInvalidBodyId);
+    REQUIRE(low_grip_body != kInvalidBodyId);
+
+    VehicleDefinition high_definition;
+    high_definition.chassis = high_grip_body;
+    Vehicle high_grip(world, high_definition);
+    VehicleDefinition low_definition;
+    low_definition.chassis = low_grip_body;
+    Vehicle low_grip(world, low_definition);
+    REQUIRE(high_grip.valid());
+    REQUIRE(low_grip.valid());
+
+    const SurfaceGripProvider provider = [](const Vec3& contact, u32) {
+        return SurfaceGrip{contact.x < 0.0f ? 1.0f : 0.15f,
+                           contact.x < 0.0f ? 1.0f : 0.2f};
+    };
+    high_grip.set_surface_grip_provider(provider);
+    low_grip.set_surface_grip_provider(provider);
+    simulate(world, 1.5f);
+    high_grip.set_controls(VehicleControls{1.0f, 0.0f, 0.0f, 0.0f});
+    low_grip.set_controls(VehicleControls{1.0f, 0.0f, 0.0f, 0.0f});
+    simulate(world, 3.0f);
+
+    const f32 high_distance = world.get_transform(high_grip_body).position.z + 10.0f;
+    const f32 low_distance = world.get_transform(low_grip_body).position.z + 10.0f;
+    REQUIRE(high_distance > low_distance + 0.1f);
+
+    const auto high_wheels = high_grip.wheel_states();
+    const auto low_wheels = low_grip.wheel_states();
+    f32 high_friction_sum = 0.0f;
+    f32 low_friction_sum = 0.0f;
+    u32 high_contacts = 0;
+    u32 low_contacts = 0;
+    for (usize i = 0; i < high_wheels.size(); ++i) {
+        if (high_wheels[i].in_contact) {
+            high_friction_sum += high_wheels[i].longitudinal_friction;
+            ++high_contacts;
+        }
+        if (low_wheels[i].in_contact) {
+            low_friction_sum += low_wheels[i].longitudinal_friction;
+            ++low_contacts;
+        }
+    }
+    REQUIRE(high_contacts >= 3);
+    REQUIRE(low_contacts >= 3);
+    REQUIRE(high_friction_sum / static_cast<f32>(high_contacts) >
+            low_friction_sum / static_cast<f32>(low_contacts));
+}
+
+TEST_CASE("Vehicle rejects an invalid chassis without crashing", "[physics][vehicle]") {
+    PhysicsWorld world;
+    VehicleDefinition invalid_definition;
+    invalid_definition.chassis = kInvalidBodyId;
+    Vehicle invalid(world, invalid_definition);
+    REQUIRE_FALSE(invalid.valid());
+    invalid.set_controls(VehicleControls{4.0f, -4.0f, 2.0f, 3.0f});
+    const auto invalid_wheels = invalid.wheel_states();
+    REQUIRE(std::none_of(invalid_wheels.begin(), invalid_wheels.end(),
+                         [](const auto& wheel) { return wheel.in_contact; }));
+}
 
 TEST_CASE("A new world reports its configuration", "[physics][world]") {
     PhysicsWorldSettings settings;

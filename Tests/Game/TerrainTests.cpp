@@ -3,8 +3,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <Aether/Game/Terrain/Terrain.h>
+#include <Aether/Game/Terrain/DigScoopDumpLoop.h>
+#include <Aether/Game/Terrain/JoltDiggingTool.h>
+#include <Aether/Game/Terrain/TerrainPhysicsSync.h>
+#include <Aether/Game/Vehicle/TerrainVehicleGrip.h>
+#include <Aether/Game/Vehicle/RoverTerrainInteractor.h>
 
 #include <cmath>
+#include <limits>
 #include <set>
 
 using namespace aether;
@@ -193,6 +199,30 @@ TEST_CASE("Material lookup uses per-cell data", "[game][terrain]") {
     }
 }
 
+TEST_CASE("Terrain material provider supplies per-wheel vehicle grip", "[game][terrain][vehicle]") {
+    Terrain terrain(small_settings());
+    const SurfaceGripProvider provider = make_terrain_surface_grip_provider(terrain);
+    for (const TerrainMaterial material : {TerrainMaterial::LooseGround, TerrainMaterial::Rock,
+                                           TerrainMaterial::Sand, TerrainMaterial::Compacted}) {
+        for (usize chunk_index = 0; chunk_index < terrain.chunk_count(); ++chunk_index) {
+            TerrainChunk& chunk = terrain.chunk(chunk_index);
+            for (u32 z = 0; z < chunk.resolution(); ++z) {
+                for (u32 x = 0; x < chunk.resolution(); ++x) {
+                    chunk.set_material_at(x, z, material);
+                }
+            }
+        }
+        const SurfaceGrip grip = provider(Vec3(8.0f, 0.0f, 8.0f), 2);
+        const f32 expected = material_properties(material).friction;
+        REQUIRE(grip.longitudinal == Approx(expected));
+        REQUIRE(grip.lateral == Approx(expected));
+    }
+
+    // Out-of-bounds samples use the terrain's documented fallback material.
+    const SurfaceGrip outside = provider(Vec3(-2.0f, 0.0f, 8.0f), 0);
+    REQUIRE(outside.longitudinal == Approx(material_properties(TerrainMaterial::Rock).friction));
+}
+
 TEST_CASE("Material properties differ meaningfully between surfaces",
           "[game][terrain]") {
     const auto sand = material_properties(TerrainMaterial::Sand);
@@ -327,6 +357,262 @@ TEST_CASE("Compaction marks the surface compacted without excavating",
     REQUIRE(terrain.material_at_world(8.0f, 8.0f) == TerrainMaterial::Compacted);
     // Compaction is a small change, never a crater.
     REQUIRE(terrain.height_at_world(8.0f, 8.0f) > -0.1f);
+}
+
+TEST_CASE("Rover telemetry persistently creates loaded tracks and dirties touched chunks", "[game][terrain][vehicle]") {
+    TerrainSettings settings = small_settings();
+    settings.chunk_count_x = 4;
+    Terrain terrain(settings);
+    terrain.rebuild_dirty_chunks();
+    RoverTerrainInteractor interactor(terrain);
+    std::array<VehicleWheelState, 4> wheels{};
+    wheels[0].in_contact = true;
+    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].contact_position = Vec3(6.0f, 0.0f, 6.0f);
+    REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
+    wheels[0].contact_position.x = 6.6f;
+    const RoverTerrainUpdate result = interactor.update(wheels, 1.0f / 60.0f);
+    REQUIRE(result.track_segments == 1);
+    REQUIRE(result.material_volume_moved > 0.0f);
+    REQUIRE(terrain.material_at_world(6.3f, 6.0f) == TerrainMaterial::Compacted);
+    REQUIRE(terrain.chunk(0).dirty());
+}
+
+TEST_CASE("Rover telemetry handles unloaded wheels, invalid samples, and terrain boundaries", "[game][terrain][vehicle]") {
+    Terrain terrain(small_settings());
+    terrain.rebuild_dirty_chunks();
+    RoverTerrainInteractor interactor(terrain);
+    std::array<VehicleWheelState, 4> wheels{};
+    wheels[0].in_contact = true;
+    wheels[0].contact_position = Vec3(1.0f, 0.0f, 1.0f);
+    interactor.update(wheels, 1.0f / 60.0f);
+    wheels[0].contact_position.x = 1.6f;
+    REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
+    wheels[0].normal_impulse = std::numeric_limits<f32>::quiet_NaN();
+    REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
+    wheels[0].contact_position.x = std::numeric_limits<f32>::infinity();
+    REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
+    wheels[0].contact_position = Vec3(15.5f, 0.0f, 15.5f);
+    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    interactor.update(wheels, 1.0f / 60.0f);
+    wheels[0].contact_position.x = 16.0f;
+    const RoverTerrainUpdate edge_result = interactor.update(wheels, 1.0f / 60.0f);
+    REQUIRE(edge_result.track_segments <= 1);
+}
+
+TEST_CASE("Rover track depth responds monotonically to wheel load and slip", "[game][terrain][vehicle]") {
+    auto run_track = [](f32 load_scale, f32 slip) {
+        Terrain terrain(small_settings());
+        RoverTerrainInteractionSettings settings;
+        settings.nominal_track_depth_m = 0.01f;
+        settings.slip_depth_gain = 0.5f;
+        RoverTerrainInteractor interactor(terrain, settings);
+        std::array<VehicleWheelState, 4> wheels{};
+        wheels[0].in_contact = true;
+        wheels[0].normal_impulse = load_scale * 2200.0f / 60.0f;
+        wheels[0].contact_position = Vec3(4.0f, 0.0f, 4.0f);
+        interactor.update(wheels, 1.0f / 60.0f);
+        wheels[0].contact_position.x = 4.6f;
+        wheels[0].longitudinal_slip = slip;
+        interactor.update(wheels, 1.0f / 60.0f);
+        return terrain.height_at_world(4.3f, 4.0f);
+    };
+    const f32 low_load = run_track(0.5f, 0.0f);
+    const f32 high_load = run_track(1.0f, 0.0f);
+    const f32 high_slip = run_track(1.0f, 1.0f);
+    REQUIRE(high_load < low_load);
+    REQUIRE(high_slip < high_load);
+}
+
+TEST_CASE("Dig scoop dump conserves terrain plus bucket volume", "[game][terrain][excavation]") {
+    Terrain terrain(small_settings());
+    DigScoopDumpLoop loop(terrain, 0.35f);
+    const f32 initial_system_volume = total_height(terrain) + total_loose(terrain) +
+                                      loop.payload().current_fill_volume;
+    const DigOperationResult scoop = loop.scoop(Vec3(4.0f, 0.0f, 4.0f), 1.4f, 0.4f);
+    REQUIRE(scoop.excavated_volume > 0.0f);
+    REQUIRE(scoop.transferred_to_bucket > 0.0f);
+    REQUIRE(scoop.resistive_force_newtons > 0.0f);
+    REQUIRE(loop.payload().current_fill_volume <= loop.payload().capacity_volume);
+    REQUIRE(total_height(terrain) + total_loose(terrain) + loop.payload().current_fill_volume
+            == Approx(initial_system_volume).margin(0.002f));
+
+    const TerrainEditResult blocked_dump = loop.dump(Vec3(12.0f, 0.0f, 12.0f), 1.4f, 0.0f);
+    REQUIRE_FALSE(blocked_dump.applied);
+    const TerrainEditResult pile = loop.dump(Vec3(12.0f, 0.0f, 12.0f), 1.4f, 90.0f);
+    REQUIRE(pile.applied);
+    REQUIRE(pile.volume_moved > 0.0f);
+    REQUIRE(loop.payload().current_fill_volume == Approx(0.0f).margin(1e-5f));
+    REQUIRE(total_height(terrain) + total_loose(terrain) + loop.payload().current_fill_volume
+            == Approx(initial_system_volume).margin(0.002f));
+    REQUIRE(terrain.material_at_world(12.0f, 12.0f) == scoop.material);
+}
+
+TEST_CASE("Terrain dirty subgrids update Jolt collision so a body falls into a trench", "[game][terrain][physics][integration]") {
+    TerrainSettings terrain_settings = small_settings();
+    Terrain terrain(terrain_settings);
+    PhysicsWorldSettings physics_settings;
+    physics_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld physics(physics_settings);
+    TerrainPhysicsSync sync(terrain, physics);
+    REQUIRE(sync.body_for_chunk(0) != kInvalidBodyId);
+
+    BodyDefinition body;
+    body.debug_name = "trench_probe";
+    body.motion = BodyMotion::Dynamic;
+    body.layer = CollisionLayer::Dynamic;
+    body.transform.position = Vec3(4.0f, 3.0f, 4.0f);
+    body.shape = CollisionShapeDescription::make_box(Vec3(0.35f));
+    body.mass_override_kg = 12.0f;
+    const BodyId probe = physics.create_body(body);
+    REQUIRE(probe != kInvalidBodyId);
+    for (u32 tick = 0; tick < 180; ++tick) physics.step();
+    REQUIRE(physics.get_transform(probe).position.y > 0.25f);
+
+    const TerrainEditResult trench = terrain.dig(Vec3(4.0f, 0.0f, 4.0f), 1.8f, 1.0f);
+    REQUIRE(trench.applied);
+    REQUIRE(sync.synchronize_after_edits() > 0);
+    REQUIRE_FALSE(terrain.chunk(0).height_dirty_bounds().valid);
+    for (u32 tick = 0; tick < 90; ++tick) physics.step();
+    REQUIRE(physics.get_transform(probe).position.y < 0.25f);
+}
+
+TEST_CASE("Hinged Jolt bucket scoops, resists soil, dumps a clump and settles conservatively", "[game][terrain][excavation][integration]") {
+    Terrain terrain(small_settings());
+    PhysicsWorldSettings physics_settings;
+    physics_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld physics(physics_settings);
+    TerrainPhysicsSync sync(terrain, physics);
+    JoltDiggingTool tool(physics, terrain, sync, Vec3(4.0f, 0.9f, 4.0f), 0.5f);
+    REQUIRE(tool.valid());
+    const f32 initial_volume = total_height(terrain) + total_loose(terrain);
+    tool.command_hinge(-1.3f, 700.0f);
+    f32 excavated = 0.0f;
+    f32 peak_resistance = 0.0f;
+    f32 peak_bucket = 0.0f;
+    for (u32 tick = 0; tick < 100; ++tick) {
+        physics.step();
+        const ExcavationStepResult step = tool.update(physics.fixed_timestep(), true);
+        excavated += step.excavated_volume;
+        peak_resistance = std::max(peak_resistance, step.soil_resistance_newtons);
+        peak_bucket = std::max(peak_bucket, step.bucket_volume);
+    }
+    INFO("hinge=" << tool.hinge_angle() << " edge=" << tool.cutting_edge_position().x << ","
+         << tool.cutting_edge_position().y << "," << tool.cutting_edge_position().z
+         << " edge ground=" << terrain.height_at_world(tool.cutting_edge_position())
+         << " bucket position=" << physics.get_transform(tool.bucket_body()).position.y);
+    REQUIRE(excavated > 0.0f);
+    REQUIRE(peak_resistance > 0.0f);
+    REQUIRE(peak_bucket > 0.0f);
+    REQUIRE(peak_bucket <= 0.5f);
+    tool.command_hinge(1.3f, 700.0f);
+    f32 settled = 0.0f;
+    f32 max_clump_volume = 0.0f;
+    f32 final_bucket_volume = peak_bucket;
+    for (u32 tick = 0; tick < 1200; ++tick) {
+        physics.step();
+        const ExcavationStepResult step = tool.update(physics.fixed_timestep(), false);
+        settled += step.volume_settled;
+        max_clump_volume = std::max(max_clump_volume, tool.clump_volume());
+        final_bucket_volume = step.bucket_volume;
+    }
+    const f32 final_volume = total_height(terrain) + total_loose(terrain) +
+                             tool.clump_volume() + final_bucket_volume;
+    INFO("excavated=" << excavated << " resistance=" << peak_resistance
+         << " max clumps=" << max_clump_volume << " settled=" << settled
+         << " remaining bucket=" << final_bucket_volume);
+    REQUIRE(final_volume == Approx(initial_volume).margin(0.02f));
+    REQUIRE(max_clump_volume > 0.0f);
+    REQUIRE(settled > 0.0f);
+    REQUIRE(final_bucket_volume == Approx(0.0f).margin(1e-4f));
+}
+
+TEST_CASE("A Jolt-driven rover leaves terrain tracks end to end", "[game][terrain][vehicle][integration]") {
+    Terrain terrain(small_settings());
+    terrain.flatten_area(Vec3(8.0f, 0.0f, 8.0f), 7.0f, 7.0f, 0.0f);
+    PhysicsWorldSettings physics_settings;
+    physics_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld physics(physics_settings);
+    BodyDefinition ground;
+    ground.debug_name = "rover_track_test_ground";
+    ground.motion = BodyMotion::Static;
+    ground.layer = CollisionLayer::Static;
+    ground.transform.position = Vec3(8.0f, -0.5f, 8.0f);
+    ground.shape = CollisionShapeDescription::make_box(Vec3(8.0f, 0.5f, 8.0f));
+    REQUIRE(physics.create_body(ground) != kInvalidBodyId);
+    BodyDefinition chassis;
+    chassis.debug_name = "rover_track_test_chassis";
+    chassis.motion = BodyMotion::Dynamic;
+    chassis.layer = CollisionLayer::Vehicle;
+    chassis.transform.position = Vec3(8.0f, 1.2f, 2.0f);
+    chassis.shape = CollisionShapeDescription::make_box(Vec3(1.05f, 0.32f, 1.9f));
+    chassis.mass_override_kg = 900.0f;
+    const BodyId chassis_id = physics.create_body(chassis);
+    REQUIRE(chassis_id != kInvalidBodyId);
+    VehicleDefinition definition;
+    definition.chassis = chassis_id;
+    Vehicle vehicle(physics, definition);
+    REQUIRE(vehicle.valid());
+    RoverTerrainInteractor interactor(terrain);
+    const f32 dt = physics.fixed_timestep();
+    for (u32 tick = 0; tick < 120; ++tick) physics.step();
+    vehicle.set_controls(VehicleControls{0.72f, 0.0f, 0.0f, 0.0f});
+    u32 segments = 0;
+    for (u32 tick = 0; tick < 150; ++tick) {
+        physics.step();
+        segments += interactor.update(vehicle, dt).track_segments;
+    }
+    const Vec3 final_position = physics.get_transform(chassis_id).position;
+    REQUIRE(final_position.z > 5.0f);
+    REQUIRE(final_position.y > 0.3f);
+    REQUIRE(segments > 0);
+    REQUIRE(terrain.material_at_world(8.0f, 4.0f) == TerrainMaterial::Compacted);
+}
+
+TEST_CASE("Rover tracks mark both chunks across a seam and survive terrain save-load", "[game][terrain][vehicle]") {
+    Terrain terrain(small_settings());
+    terrain.rebuild_dirty_chunks();
+    RoverTerrainInteractor interactor(terrain);
+    std::array<VehicleWheelState, 4> wheels{};
+    wheels[0].in_contact = true;
+    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].contact_position = Vec3(7.7f, 0.0f, 4.0f);
+    interactor.update(wheels, 1.0f / 60.0f);
+    wheels[0].contact_position.x = 8.3f;
+    REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 1);
+    REQUIRE(terrain.chunk(0).dirty());
+    REQUIRE(terrain.chunk(1).dirty());
+
+    const f32 rut_height = terrain.height_at_world(8.0f, 4.0f);
+    const std::string save = terrain.serialize();
+    Terrain loaded(small_settings());
+    std::string error;
+    REQUIRE(loaded.deserialize(save, &error));
+    REQUIRE(error.empty());
+    REQUIRE(loaded.height_at_world(8.0f, 4.0f) == Approx(rut_height).margin(0.0006f));
+    REQUIRE(loaded.material_at_world(8.0f, 4.0f) == TerrainMaterial::Compacted);
+}
+
+TEST_CASE("Rover tracks respect slip and safely reset contact history", "[game][terrain][vehicle]") {
+    Terrain terrain(small_settings());
+    terrain.rebuild_dirty_chunks();
+    RoverTerrainInteractor interactor(terrain);
+    std::array<VehicleWheelState, 4> wheels{};
+    wheels[0].in_contact = true;
+    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].contact_position = Vec3(4.0f, 0.0f, 4.0f);
+    interactor.update(wheels, 1.0f / 60.0f);
+    wheels[0].contact_position.x = 4.6f;
+    wheels[0].longitudinal_slip = 1.0f;
+    REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 1);
+    const f32 marked_height = terrain.height_at_world(4.3f, 4.0f);
+    wheels[0].in_contact = false;
+    interactor.update(wheels, 1.0f / 60.0f);
+    wheels[0].in_contact = true;
+    wheels[0].contact_position.x = 10.0f;
+    REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
+    REQUIRE(terrain.height_at_world(4.3f, 4.0f) == Approx(marked_height));
+    REQUIRE(interactor.update(wheels, 0.0f).track_segments == 0);
 }
 
 TEST_CASE("Vehicle tracks draw a continuous compacted line between two points",

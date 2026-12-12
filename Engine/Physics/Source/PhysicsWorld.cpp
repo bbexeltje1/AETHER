@@ -1,5 +1,6 @@
 // AETHER Engine -- Jolt Physics integration.
 #include <Aether/Physics/PhysicsWorld.h>
+#include <Aether/Physics/Vehicle.h>
 
 #include <Aether/Core/Assert.h>
 #include <Aether/Core/Log.h>
@@ -11,8 +12,10 @@
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Body/MotionProperties.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollidePointResult.h>
@@ -24,6 +27,7 @@
 #include <Jolt/Physics/Collision/Shape/CompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/MutableCompoundShape.h>
@@ -32,11 +36,15 @@
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/StateRecorderImpl.h>
+#include <Jolt/Physics/Vehicle/VehicleConstraint.h>
+#include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
+#include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
 #include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
@@ -50,6 +58,8 @@ namespace aether {
 using namespace physics_detail;
 
 namespace {
+
+std::atomic<u32> g_body_generation{1};
 
 // ---------------------------------------------------------------------------
 // Filters
@@ -321,6 +331,22 @@ struct PhysicsWorld::Impl {
     std::function<void(BodyId, BodyId, const Vec3&, f32)> user_contact_listener;
     std::function<BodyId(const JPH::BodyID&)> jolt_id_resolver;
     std::unordered_map<u32, BodyId> jolt_to_aether;
+    std::unordered_map<BodyId, f32> heightfield_cell_sizes;
+    struct HingedTool {
+        JPH::Ref<JPH::HingeConstraint> constraint;
+        BodyId body = kInvalidBodyId;
+        BodyId anchor_body = kInvalidBodyId;
+    };
+    std::unordered_map<ConstraintId, HingedTool> hinged_tools;
+    ConstraintId next_constraint_id = 1;
+    struct VirtualCharacter {
+        JPH::Ref<JPH::CharacterVirtual> character;
+        f32 max_speed = 4.5f;
+        f32 jump_speed = 5.0f;
+        f32 step_height = 0.35f;
+    };
+    std::unordered_map<CharacterId, VirtualCharacter> characters;
+    CharacterId next_character_id = 1;
 
     /// Our slots. Indexed by slot index; Jolt indices are reused so the
     /// generation counter is what makes BodyIds unique.
@@ -462,6 +488,86 @@ PhysicsWorld& PhysicsWorld::operator=(PhysicsWorld&&) noexcept = default;
 // ---------------------------------------------------------------------------
 // Bodies
 // ---------------------------------------------------------------------------
+CharacterId PhysicsWorld::create_character(const CharacterDefinition& definition) {
+    if (!impl_ || !is_finite(definition.position) || !(definition.radius > 0.05f) ||
+        !(definition.half_height >= 0.0f) || !(definition.max_speed > 0.0f) ||
+        !std::isfinite(definition.radius) || !std::isfinite(definition.half_height) ||
+        !std::isfinite(definition.max_slope_degrees)) return kInvalidCharacterId;
+    JPH::Ref<JPH::CharacterVirtualSettings> settings = new JPH::CharacterVirtualSettings();
+    JPH::RefConst<JPH::Shape> capsule = new JPH::CapsuleShape(definition.half_height,
+                                                              definition.radius);
+    settings->mShape = capsule;
+    settings->mMaxSlopeAngle = JPH::DegreesToRadians(std::clamp(definition.max_slope_degrees,
+                                                                 0.0f, 89.0f));
+    settings->mMaxStrength = 100.0f;
+    settings->mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -definition.radius);
+    JPH::Ref<JPH::CharacterVirtual> character = new JPH::CharacterVirtual(
+        settings, to_jolt_position(definition.position), JPH::Quat::sIdentity(), 0,
+        &impl_->system);
+    const CharacterId id = impl_->next_character_id++;
+    impl_->characters.emplace(id, Impl::VirtualCharacter{
+        std::move(character), definition.max_speed, definition.jump_speed, definition.step_height});
+    return id;
+}
+
+bool PhysicsWorld::move_character(CharacterId id, const Vec3& desired_horizontal_velocity,
+                                  f32 delta_seconds, bool jump) {
+    if (!impl_ || !is_finite(desired_horizontal_velocity) || !(delta_seconds > 0.0f) ||
+        !std::isfinite(delta_seconds)) return false;
+    const auto it = impl_->characters.find(id);
+    if (it == impl_->characters.end()) return false;
+    JPH::CharacterVirtual& character = *it->second.character;
+    Vec3 desired = desired_horizontal_velocity;
+    desired.y = 0.0f;
+    const f32 speed = glm::length(desired);
+    if (speed > it->second.max_speed) desired *= it->second.max_speed / speed;
+    JPH::Vec3 velocity = character.GetLinearVelocity();
+    velocity.SetX(desired.x);
+    velocity.SetZ(desired.z);
+    if (character.GetGroundState() == JPH::CharacterBase::EGroundState::OnGround) {
+        if (velocity.GetY() < 0.0f) velocity.SetY(0.0f);
+        if (jump) velocity.SetY(it->second.jump_speed);
+    } else {
+        velocity += to_jolt(gravity()) * delta_seconds;
+    }
+    character.SetLinearVelocity(velocity);
+    JPH::CharacterVirtual::ExtendedUpdateSettings update_settings;
+    update_settings.mStickToFloorStepDown = JPH::Vec3(0.0f, -0.5f, 0.0f);
+    update_settings.mWalkStairsStepUp = JPH::Vec3(0.0f, it->second.step_height, 0.0f);
+    character.ExtendedUpdate(delta_seconds, to_jolt(gravity()), update_settings,
+        impl_->system.GetDefaultBroadPhaseLayerFilter(static_cast<JPH::ObjectLayer>(2)),
+        impl_->system.GetDefaultLayerFilter(static_cast<JPH::ObjectLayer>(2)),
+        JPH::BodyFilter{}, JPH::ShapeFilter{}, impl_->temp_allocator);
+    return true;
+}
+
+CharacterState PhysicsWorld::get_character_state(CharacterId id) const {
+    CharacterState result;
+    if (!impl_) return result;
+    const auto it = impl_->characters.find(id);
+    if (it == impl_->characters.end()) return result;
+    result.position = from_jolt_position(it->second.character->GetPosition());
+    result.velocity = from_jolt(it->second.character->GetLinearVelocity());
+    result.grounded = it->second.character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
+    return result;
+}
+
+void PhysicsWorld::destroy_character(CharacterId id) {
+    if (impl_) impl_->characters.erase(id);
+}
+
+void PhysicsWorld::set_character_position(CharacterId id, const Vec3& position) {
+    if (!impl_ || !is_finite(position)) return;
+    const auto it = impl_->characters.find(id);
+    if (it == impl_->characters.end()) return;
+    it->second.character->SetPosition(to_jolt_position(position));
+    it->second.character->SetLinearVelocity(JPH::Vec3::sZero());
+    it->second.character->RefreshContacts(
+        impl_->system.GetDefaultBroadPhaseLayerFilter(static_cast<JPH::ObjectLayer>(2)),
+        impl_->system.GetDefaultLayerFilter(static_cast<JPH::ObjectLayer>(2)),
+        JPH::BodyFilter{}, JPH::ShapeFilter{}, impl_->temp_allocator);
+}
+
 BodyId PhysicsWorld::create_body(const BodyDefinition& definition) {
     if (!definition.shape.is_defined()) {
         AETHER_ERROR("physics") << "create_body('" << definition.debug_name
@@ -525,8 +631,7 @@ BodyId PhysicsWorld::create_body(const BodyDefinition& definition) {
         jolt_id, definition.motion == BodyMotion::Static ? JPH::EActivation::DontActivate
                                                          : to_activation(definition.allow_sleep));
 
-    static std::atomic<u32> generation_counter{1};
-    const u32 generation = generation_counter.fetch_add(1) & 0x7FFFu;
+    const u32 generation = g_body_generation.fetch_add(1) & 0x7FFFu;
     const BodyId id = impl_->allocate_slot(jolt_id, generation == 0 ? 1 : generation);
     BodySlot* slot = impl_->slot(id);
     AETHER_ASSERT(slot != nullptr);
@@ -544,7 +649,99 @@ BodyId PhysicsWorld::create_body(const BodyDefinition& definition) {
     return id;
 }
 
+BodyId PhysicsWorld::create_heightfield(const std::string& debug_name,
+                                        const std::vector<f32>& heights,
+                                        u32 sample_count, f32 cell_size,
+                                        const Vec3& origin) {
+    if (sample_count < 3 || heights.size() != static_cast<usize>(sample_count) * sample_count ||
+        !std::all_of(heights.begin(), heights.end(), [](f32 height) { return std::isfinite(height); }) ||
+        !std::isfinite(cell_size) || cell_size <= 0.0f || !std::isfinite(origin.x) ||
+        !std::isfinite(origin.y) || !std::isfinite(origin.z)) {
+        AETHER_ERROR("physics") << "invalid heightfield parameters for '" << debug_name << "'";
+        return kInvalidBodyId;
+    }
+    JPH::HeightFieldShapeSettings shape_settings(
+        heights.data(), JPH::Vec3::sZero(), JPH::Vec3(cell_size, 1.0f, cell_size), sample_count);
+    shape_settings.mBlockSize = 2;
+    shape_settings.mBitsPerSample = 16;
+    shape_settings.mMinHeightValue = -128.0f;
+    shape_settings.mMaxHeightValue = 128.0f;
+    auto shape_result = shape_settings.Create();
+    if (shape_result.HasError()) {
+        AETHER_ERROR("physics") << "heightfield creation failed: " << shape_result.GetError().c_str();
+        return kInvalidBodyId;
+    }
+    JPH::ShapeRefC shape = shape_result.Get();
+    JPH::BodyCreationSettings body_settings(
+        shape, to_jolt_position(origin), JPH::Quat::sIdentity(), JPH::EMotionType::Static,
+        to_object_layer(CollisionLayer::Static, false));
+    body_settings.mFriction = 0.9f;
+    JPH::Body* body = impl_->system.GetBodyInterface().CreateBody(body_settings);
+    if (body == nullptr) return kInvalidBodyId;
+    const JPH::BodyID jolt_id = body->GetID();
+    impl_->system.GetBodyInterface().AddBody(jolt_id, JPH::EActivation::DontActivate);
+    const u32 generation = g_body_generation.fetch_add(1) & 0x7FFFu;
+    const BodyId id = impl_->allocate_slot(jolt_id, generation == 0 ? 1 : generation);
+    BodySlot* slot = impl_->slot(id);
+    AETHER_ASSERT(slot != nullptr);
+    slot->motion = BodyMotion::Static;
+    slot->layer = CollisionLayer::Static;
+    impl_->jolt_to_aether[jolt_id.GetIndex()] = id;
+    impl_->previous_positions[id & 0xFFFFu] = origin;
+    impl_->previous_rotations[id & 0xFFFFu] = Quat(1.0f, 0.0f, 0.0f, 0.0f);
+    impl_->heightfield_cell_sizes[id] = cell_size;
+    impl_->sync_stats(impl_->stats.active_bodies);
+    return id;
+}
+
+bool PhysicsWorld::update_heightfield(BodyId id, u32 x, u32 z, u32 width, u32 height,
+                                      const std::vector<f32>& patch) {
+    BodySlot* slot = impl_->slot(id);
+    const auto cell_size_it = impl_->heightfield_cell_sizes.find(id);
+    if (slot == nullptr || cell_size_it == impl_->heightfield_cell_sizes.end() || width == 0 ||
+        height == 0 || patch.size() != static_cast<usize>(width) * height ||
+        (x & 1u) != 0 || (z & 1u) != 0 || (width & 1u) != 0 || (height & 1u) != 0) {
+        return false;
+    }
+    const f32 cell_size = cell_size_it->second;
+    JPH::Ref<JPH::HeightFieldShape> updated_shape;
+    Vec3 origin;
+    {
+        JPH::BodyLockWrite lock(impl_->system.GetBodyLockInterface(), slot->jolt);
+        if (!lock.Succeeded()) return false;
+        JPH::Body& body = lock.GetBody();
+        if (body.GetShape()->GetSubType() != JPH::EShapeSubType::HeightField) return false;
+        auto* field = static_cast<JPH::HeightFieldShape*>(const_cast<JPH::Shape*>(body.GetShape()));
+        if (x + width > field->GetSampleCount() || z + height > field->GetSampleCount()) return false;
+        origin = from_jolt_position(body.GetPosition());
+        updated_shape = field->Clone();
+        updated_shape->SetHeights(x, z, width, height, patch.data(), width,
+                                  impl_->temp_allocator, 0.996195f);
+    }
+    auto& body_interface = impl_->system.GetBodyInterface();
+    body_interface.SetShape(slot->jolt, updated_shape, false, JPH::EActivation::Activate);
+    const JPH::Vec3 min_point(origin.x + (static_cast<f32>(x) - 2.0f) * cell_size,
+                              origin.y - 100.0f,
+                              origin.z + (static_cast<f32>(z) - 2.0f) * cell_size);
+    const JPH::Vec3 max_point(origin.x + (static_cast<f32>(x + width) + 2.0f) * cell_size,
+                              origin.y + 100.0f,
+                              origin.z + (static_cast<f32>(z + height) + 2.0f) * cell_size);
+    body_interface.ActivateBodiesInAABox(JPH::AABox(min_point, max_point),
+                                         JPH::BroadPhaseLayerFilter(),
+                                         JPH::ObjectLayerFilter());
+    return true;
+}
+
 void PhysicsWorld::destroy_body(BodyId id) {
+    impl_->heightfield_cell_sizes.erase(id);
+    for (auto it = impl_->hinged_tools.begin(); it != impl_->hinged_tools.end();) {
+        if (it->second.body == id || it->second.anchor_body == id) {
+            impl_->system.RemoveConstraint(it->second.constraint);
+            it = impl_->hinged_tools.erase(it);
+        } else {
+            ++it;
+        }
+    }
     impl_->free_body(id);
     impl_->sync_stats(impl_->stats.active_bodies);
 }
@@ -552,7 +749,14 @@ void PhysicsWorld::destroy_body(BodyId id) {
 bool PhysicsWorld::is_valid(BodyId id) const { return impl_->slot(id) != nullptr; }
 
 void PhysicsWorld::clear() {
+    impl_->characters.clear();
+    for (auto& [constraint_id, binding] : impl_->hinged_tools) {
+        (void)constraint_id;
+        impl_->system.RemoveConstraint(binding.constraint);
+    }
+    impl_->hinged_tools.clear();
     for (BodyId id : all_bodies()) impl_->free_body(id);
+    impl_->heightfield_cell_sizes.clear();
     impl_->stable_index.clear();
     impl_->stats = PhysicsStats{};
     impl_->step_count = 0;
@@ -702,6 +906,99 @@ void PhysicsWorld::set_angular_damping(BodyId id, f32 damping) {
                      [damping](JPH::Body&, JPH::MotionProperties& m) {
                          m.SetAngularDamping(std::max(0.0f, damping));
                      });
+}
+
+bool PhysicsWorld::set_shape(BodyId id, const CollisionShapeDescription& description,
+                             bool update_mass_properties) {
+    BodySlot* slot = impl_->slot(id);
+    if (slot == nullptr || slot->motion == BodyMotion::Static) return false;
+    std::string error;
+    if (!validate_shape(description, &error)) return false;
+    JPH::ShapeRefC shape = build_shape(description, &error);
+    if (shape == nullptr) return false;
+    impl_->system.GetBodyInterface().SetShape(slot->jolt, shape, update_mass_properties,
+                                              JPH::EActivation::Activate);
+    return true;
+}
+
+ConstraintId PhysicsWorld::create_hinged_tool(BodyId id, const Vec3& world_anchor,
+                                               const Vec3& world_axis,
+                                               f32 min_angle_radians,
+                                               f32 max_angle_radians,
+                                               f32 max_torque_nm,
+                                               BodyId anchor_body_id) {
+    BodySlot* slot = impl_->slot(id);
+    BodySlot* anchor_slot = anchor_body_id == kInvalidBodyId ? nullptr : impl_->slot(anchor_body_id);
+    if (slot == nullptr || slot->motion != BodyMotion::Dynamic ||
+        (anchor_body_id != kInvalidBodyId && anchor_slot == nullptr) || anchor_body_id == id ||
+        !std::isfinite(world_anchor.x) || !std::isfinite(world_anchor.y) ||
+        !std::isfinite(world_anchor.z) || !std::isfinite(max_torque_nm) ||
+        max_torque_nm <= 0.0f || !std::isfinite(min_angle_radians) ||
+        !std::isfinite(max_angle_radians) || min_angle_radians > max_angle_radians) {
+        return kInvalidConstraintId;
+    }
+    Vec3 axis = world_axis;
+    if (glm::length2(axis) < 1e-8f) return kInvalidConstraintId;
+    axis = glm::normalize(axis);
+    Vec3 normal = std::abs(axis.x) < 0.8f ? glm::cross(axis, Vec3(1.0f, 0.0f, 0.0f))
+                                          : glm::cross(axis, Vec3(0.0f, 1.0f, 0.0f));
+    normal = glm::normalize(normal);
+    JPH::Ref<JPH::HingeConstraint> hinge;
+    {
+        JPH::BodyLockRead lock1(impl_->system.GetBodyLockInterface(), slot->jolt);
+        if (!lock1.Succeeded()) return kInvalidConstraintId;
+        JPH::HingeConstraintSettings settings;
+        settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+        settings.mPoint1 = to_jolt_position(world_anchor);
+        settings.mPoint2 = to_jolt_position(world_anchor);
+        settings.mHingeAxis1 = to_jolt(axis);
+        settings.mHingeAxis2 = to_jolt(axis);
+        settings.mNormalAxis1 = to_jolt(normal);
+        settings.mNormalAxis2 = to_jolt(normal);
+        settings.mLimitsMin = std::clamp(min_angle_radians, -JPH::JPH_PI, 0.0f);
+        settings.mLimitsMax = std::clamp(max_angle_radians, 0.0f, JPH::JPH_PI);
+        settings.mMotorSettings = JPH::MotorSettings(3.0f, 0.8f, 0.0f,
+                                                      std::clamp(max_torque_nm, 1.0f, 100000.0f));
+        JPH::TwoBodyConstraint* raw = nullptr;
+        if (anchor_slot == nullptr) {
+            raw = settings.Create(const_cast<JPH::Body&>(lock1.GetBody()),
+                                  JPH::Body::sFixedToWorld);
+        } else {
+            JPH::BodyLockRead lock2(impl_->system.GetBodyLockInterface(), anchor_slot->jolt);
+            if (!lock2.Succeeded()) return kInvalidConstraintId;
+            raw = settings.Create(const_cast<JPH::Body&>(lock1.GetBody()),
+                                  const_cast<JPH::Body&>(lock2.GetBody()));
+        }
+        auto* typed = static_cast<JPH::HingeConstraint*>(raw);
+        if (typed == nullptr) return kInvalidConstraintId;
+        hinge = typed;
+    }
+    impl_->system.AddConstraint(hinge);
+    const ConstraintId constraint_id = impl_->next_constraint_id++;
+    impl_->hinged_tools.emplace(constraint_id,
+        Impl::HingedTool{hinge, id, anchor_body_id});
+    return constraint_id;
+}
+
+void PhysicsWorld::set_hinged_tool_motor(ConstraintId id, f32 target_velocity_rad_s,
+                                          f32 max_torque_nm, bool enabled) {
+    const auto it = impl_->hinged_tools.find(id);
+    if (it == impl_->hinged_tools.end()) return;
+    JPH::HingeConstraint& hinge = *it->second.constraint;
+    if (!std::isfinite(target_velocity_rad_s) || !std::isfinite(max_torque_nm)) {
+        hinge.SetMotorState(JPH::EMotorState::Off);
+        return;
+    }
+    const f32 torque = std::clamp(std::abs(max_torque_nm), 1.0f, 100000.0f);
+    hinge.GetMotorSettings().SetTorqueLimit(torque);
+    hinge.SetTargetAngularVelocity(std::clamp(target_velocity_rad_s, -8.0f, 8.0f));
+    hinge.SetMotorState(enabled ? JPH::EMotorState::Velocity : JPH::EMotorState::Off);
+    activate(it->second.body);
+}
+
+f32 PhysicsWorld::get_hinged_tool_angle(ConstraintId id) const {
+    const auto it = impl_->hinged_tools.find(id);
+    return it == impl_->hinged_tools.end() ? 0.0f : it->second.constraint->GetCurrentAngle();
 }
 
 BodyMotion PhysicsWorld::motion_type(BodyId id) const {
@@ -986,6 +1283,176 @@ const void* PhysicsWorld::native_world() const { return &impl_->system; }
 bool PhysicsWorld::validate_shape(const CollisionShapeDescription& shape,
                                   std::string* why_not) {
     return shape.validate(why_not);
+}
+
+// ---------------------------------------------------------------------------
+// AETHER vehicle facade. Jolt types and handles remain in this translation unit.
+// ---------------------------------------------------------------------------
+struct Vehicle::Impl {
+    PhysicsWorld* world = nullptr;
+    BodyId chassis_id = kInvalidBodyId;
+    JPH::Ref<JPH::VehicleConstraint> constraint;
+    JPH::Ref<JPH::VehicleCollisionTesterRay> collision_tester;
+    SurfaceGripProvider surface_grip_provider;
+};
+
+Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
+    : impl_(std::make_unique<Impl>()) {
+    impl_->world = &world;
+    impl_->chassis_id = definition.chassis;
+    PhysicsWorld::Impl& physics = *world.impl_;
+    BodySlot* chassis_slot = physics.slot(definition.chassis);
+    if (chassis_slot == nullptr || chassis_slot->motion != BodyMotion::Dynamic) {
+        impl_.reset();
+        return;
+    }
+
+    JPH::BodyLockWrite body_lock(physics.system.GetBodyLockInterface(), chassis_slot->jolt);
+    if (!body_lock.Succeeded()) {
+        impl_.reset();
+        return;
+    }
+
+    JPH::VehicleConstraintSettings settings;
+    settings.mUp = JPH::Vec3::sAxisY();
+    settings.mForward = JPH::Vec3::sAxisZ();
+    auto controller_settings = new JPH::WheeledVehicleControllerSettings();
+    controller_settings->mEngine.mMaxTorque = 420.0f;
+    controller_settings->mEngine.mNormalizedTorque.Clear();
+    controller_settings->mEngine.mNormalizedTorque.AddPoint(0.0f, 0.65f);
+    controller_settings->mEngine.mNormalizedTorque.AddPoint(0.45f, 1.0f);
+    controller_settings->mEngine.mNormalizedTorque.AddPoint(1.0f, 0.72f);
+    JPH::VehicleDifferentialSettings rear_diff;
+    rear_diff.mLeftWheel = 2;
+    rear_diff.mRightWheel = 3;
+    rear_diff.mDifferentialRatio = 3.42f;
+    rear_diff.mEngineTorqueRatio = 1.0f;
+    controller_settings->mDifferentials.push_back(rear_diff);
+    settings.mController = controller_settings;
+
+    for (const VehicleWheelConfig& wheel : definition.wheels) {
+        if (wheel.radius <= 0.0f || wheel.width <= 0.0f ||
+            wheel.suspension_min_length < 0.0f ||
+            wheel.suspension_max_length <= wheel.suspension_min_length ||
+            wheel.suspension_frequency_hz <= 0.0f || wheel.suspension_damping < 0.0f) {
+            impl_.reset();
+            return;
+        }
+        auto wheel_settings = new JPH::WheelSettingsWV();
+        wheel_settings->mPosition = to_jolt(wheel.attachment);
+        wheel_settings->mRadius = wheel.radius;
+        wheel_settings->mWidth = wheel.width;
+        wheel_settings->mSuspensionMinLength = wheel.suspension_min_length;
+        wheel_settings->mSuspensionMaxLength = wheel.suspension_max_length;
+        wheel_settings->mSuspensionSpring = JPH::SpringSettings(
+            JPH::ESpringMode::FrequencyAndDamping, wheel.suspension_frequency_hz,
+            wheel.suspension_damping);
+        wheel_settings->mMaxSteerAngle = wheel.max_steer_angle_radians;
+        wheel_settings->mMaxBrakeTorque = wheel.max_brake_torque_nm;
+        wheel_settings->mMaxHandBrakeTorque = wheel.max_handbrake_torque_nm;
+        // Scale Jolt's validated default curve shape rather than inventing a new
+        // tire model. The x coordinates are slip ratio and slip angle degrees.
+        const f32 longitudinal_scale = std::max(0.0f, wheel.longitudinal_friction);
+        const f32 lateral_scale = std::max(0.0f, wheel.lateral_friction);
+        wheel_settings->mLongitudinalFriction.Clear();
+        wheel_settings->mLongitudinalFriction.AddPoint(0.0f, 0.0f);
+        wheel_settings->mLongitudinalFriction.AddPoint(0.06f, 1.2f * longitudinal_scale);
+        wheel_settings->mLongitudinalFriction.AddPoint(0.2f, 1.0f * longitudinal_scale);
+        wheel_settings->mLongitudinalFriction.AddPoint(3.0f, 0.8f * longitudinal_scale);
+        wheel_settings->mLateralFriction.Clear();
+        wheel_settings->mLateralFriction.AddPoint(0.0f, 0.0f);
+        wheel_settings->mLateralFriction.AddPoint(3.0f, 1.2f * lateral_scale);
+        wheel_settings->mLateralFriction.AddPoint(20.0f, 1.0f * lateral_scale);
+        wheel_settings->mLateralFriction.AddPoint(45.0f, 0.8f * lateral_scale);
+        settings.mWheels.push_back(wheel_settings);
+    }
+
+    impl_->constraint = new JPH::VehicleConstraint(body_lock.GetBody(), settings);
+    impl_->collision_tester = new JPH::VehicleCollisionTesterRay(
+        static_cast<JPH::ObjectLayer>(3), JPH::Vec3::sAxisY());
+    impl_->constraint->SetVehicleCollisionTester(impl_->collision_tester);
+    Impl* vehicle_impl = impl_.get();
+    impl_->constraint->SetCombineFriction(
+        [vehicle_impl](JPH::uint wheel_index, float& longitudinal, float& lateral,
+                       const JPH::Body& surface_body, const JPH::SubShapeID&) {
+            const f32 body_friction = std::max(0.0f, surface_body.GetFriction());
+            longitudinal = std::sqrt(std::max(0.0f, longitudinal) * body_friction);
+            lateral = std::sqrt(std::max(0.0f, lateral) * body_friction);
+            if (!vehicle_impl->surface_grip_provider || wheel_index >= 4) return;
+            const JPH::Wheel* wheel = vehicle_impl->constraint->GetWheel(wheel_index);
+            if (wheel == nullptr || !wheel->HasContact()) return;
+            const Vec3 contact = from_jolt_position(wheel->GetContactPosition());
+            const SurfaceGrip grip = vehicle_impl->surface_grip_provider(contact, wheel_index);
+            const auto bounded_scale = [](f32 scale) {
+                return scale >= 0.0f ? std::min(scale, 4.0f) : 0.0f;
+            };
+            longitudinal *= bounded_scale(grip.longitudinal);
+            lateral *= bounded_scale(grip.lateral);
+        });
+    physics.system.AddConstraint(impl_->constraint);
+    physics.system.AddStepListener(impl_->constraint);
+}
+
+Vehicle::~Vehicle() {
+    if (!impl_ || !impl_->constraint || impl_->world == nullptr) return;
+    JPH::PhysicsSystem& system = impl_->world->impl_->system;
+    system.RemoveStepListener(impl_->constraint);
+    system.RemoveConstraint(impl_->constraint);
+}
+
+bool Vehicle::valid() const {
+    return impl_ != nullptr && impl_->constraint != nullptr;
+}
+
+void Vehicle::set_surface_grip_provider(SurfaceGripProvider provider) {
+    if (impl_) impl_->surface_grip_provider = std::move(provider);
+}
+
+void Vehicle::set_controls(const VehicleControls& controls) {
+    if (!impl_ || !impl_->constraint) return;
+    auto* controller = static_cast<JPH::WheeledVehicleController*>(impl_->constraint->GetController());
+    if (controller == nullptr) return;
+    const VehicleControls bounded{
+        std::clamp(controls.throttle, -1.0f, 1.0f),
+        std::clamp(controls.steering, -1.0f, 1.0f),
+        std::clamp(controls.brake, 0.0f, 1.0f),
+        std::clamp(controls.handbrake, 0.0f, 1.0f)};
+    controller->SetDriverInput(bounded.throttle, bounded.steering, bounded.brake,
+                                bounded.handbrake);
+    // Jolt may put the chassis to sleep while parked. Driver input is a real
+    // wake-up event; otherwise the wheel step listener can update wheel spin
+    // while the chassis remains immobile.
+    if (bounded.throttle != 0.0f || bounded.steering != 0.0f ||
+        bounded.brake != 0.0f || bounded.handbrake != 0.0f) {
+        impl_->world->activate(impl_->chassis_id);
+    }
+}
+
+std::array<VehicleWheelState, 4> Vehicle::wheel_states() const {
+    std::array<VehicleWheelState, 4> states{};
+    if (!impl_ || !impl_->constraint) return states;
+    for (u32 i = 0; i < states.size(); ++i) {
+        const auto* wheel = static_cast<const JPH::WheelWV*>(impl_->constraint->GetWheel(i));
+        if (wheel == nullptr) continue;
+        states[i].in_contact = wheel->HasContact();
+        states[i].suspension_length = wheel->GetSuspensionLength();
+        states[i].angular_velocity = wheel->GetAngularVelocity();
+        states[i].longitudinal_slip = wheel->mLongitudinalSlip;
+        states[i].lateral_slip = wheel->mLateralSlip;
+        states[i].longitudinal_friction = wheel->mCombinedLongitudinalFriction;
+        states[i].lateral_friction = wheel->mCombinedLateralFriction;
+        states[i].normal_impulse = wheel->GetSuspensionLambda();
+        states[i].longitudinal_impulse = wheel->GetLongitudinalLambda();
+        if (wheel->HasContact()) {
+            states[i].contact_longitudinal = from_jolt(wheel->GetContactLongitudinal());
+            states[i].contact_position = from_jolt_position(wheel->GetContactPosition());
+        }
+    }
+    return states;
+}
+
+BodyId Vehicle::chassis() const {
+    return impl_ ? impl_->chassis_id : kInvalidBodyId;
 }
 
 }  // namespace aether
