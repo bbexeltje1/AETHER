@@ -151,10 +151,9 @@ jobs:
       # silently. The executable is also published as an artifact so it can be
       # run without installing a toolchain.
       - name: Build the playable game
-        shell: bash
-        # No -e on purpose: the pipeline below must survive a failing build so the
-        # diagnostics can be printed as annotations. The step still fails at the end
-        # because the final command exits with the build status.
+        # bash {0} rather than bash: the default is bash -e, which aborts at the
+        # failed pipeline before the diagnostics below can be printed. Without -e
+        # the step still fails, because the last command exits with the build status.
         shell: bash {0}
         run: |
           : > play-build.log
