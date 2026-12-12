@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, "arena/**"]
+    # dev is the integrated branch: every push to it must compile and test on
+    # both Linux and Windows, otherwise a broken merge lands silently.
+    branches: [main, dev, "arena/**"]
   pull_request:
   workflow_dispatch:
 
