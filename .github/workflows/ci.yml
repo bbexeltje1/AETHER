@@ -200,8 +200,14 @@ jobs:
             fi
             echo "--- $exe" | tee -a ctest.log
             # --success shows which case passed last, which localises a crash.
+            # No set -e, but capture explicitly and log to stdout, because a
+            # non-zero exit inside a `run:` step aborts the step: the diagnostic
+            # lines below would never execute.
+            set +e
             "$exe" --reporter compact --success > "raw_$suite.log" 2>&1
             rc=$?
+            set -e
+            echo "   exit code: $rc" | tee -a ctest.log
             cat "raw_$suite.log" >> ctest.log
             if [ $rc -ne 0 ]; then
               echo "::error::AetherTests_$suite exited with code $rc"
