@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -205,7 +206,9 @@ void TerrainChunk::set_material_at(u32 local_x, u32 local_z, TerrainMaterial mat
     dirty_ = true;
 }
 
-MeshData TerrainChunk::build_mesh(const TerrainSettings& settings) const {
+MeshData TerrainChunk::build_mesh(const TerrainSettings& settings, const f32* edge_west,
+                                  const f32* edge_east, const f32* edge_north,
+                                  const f32* edge_south) const {
     const u32 size = resolution_ + 1;
     MeshData mesh;
     mesh.vertices.resize(vertex_count());
@@ -213,11 +216,18 @@ MeshData TerrainChunk::build_mesh(const TerrainSettings& settings) const {
         for (u32 x = 0; x < size; ++x) {
             const usize index = static_cast<usize>(z) * size + x;
             const f32 height = heights_[index];
-            const f32 left = heights_[static_cast<usize>(z) * size + (x > 0 ? x - 1 : x)];
-            const f32 right = heights_[static_cast<usize>(z) * size +
-                                       (x + 1 < size ? x + 1 : x)];
-            const f32 down = heights_[static_cast<usize>(z > 0 ? z - 1 : z) * size + x];
-            const f32 up = heights_[static_cast<usize>(z + 1 < size ? z + 1 : z) * size + x];
+            // Central differences, so the normal of a border vertex is computed
+            // from the same three samples on both sides of a chunk seam. Only the
+            // outermost row/column of a chunk has to reach into its neighbour;
+            // interior vertices never do.
+            const f32 left = x > 0 ? heights_[static_cast<usize>(z) * size + (x - 1)]
+                                   : (edge_west != nullptr ? edge_west[z] : height);
+            const f32 right = x + 1 < size ? heights_[static_cast<usize>(z) * size + (x + 1)]
+                                           : (edge_east != nullptr ? edge_east[z] : height);
+            const f32 down = z > 0 ? heights_[static_cast<usize>(z - 1) * size + x]
+                                   : (edge_north != nullptr ? edge_north[x] : height);
+            const f32 up = z + 1 < size ? heights_[static_cast<usize>(z + 1) * size + x]
+                                        : (edge_south != nullptr ? edge_south[x] : height);
 
             Vertex& vertex = mesh.vertices[index];
             // World position is applied by the renderer via the chunk transform;
@@ -228,10 +238,19 @@ MeshData TerrainChunk::build_mesh(const TerrainSettings& settings) const {
             vertex.position =
                 Vec3(static_cast<f32>(x) * settings.cell_size, height,
                      static_cast<f32>(z) * settings.cell_size);
-            // The normal must use the same units as the positions.
+            // The normal must use the same units as the positions, and the same
+            // slope estimate on both sides of a chunk seam: `spacing` covers a
+            // two-cell span, so a border vertex with no neighbour on one side has
+            // to extrapolate that one-cell difference to two cells or its normal
+            // tilts differently from the neighbour's, which is exactly the
+            // straight lighting line that used to cross the ground at every chunk
+            // boundary.
             const f32 spacing = 2.0f * settings.cell_size;
-            vertex.normal = glm::normalize(
-                Vec3(left - right, spacing, down - up));
+            const f32 span_x = (x > 0 ? 1.0f : 0.0f) + (x + 1 < size ? 1.0f : 0.0f);
+            const f32 span_z = (z > 0 ? 1.0f : 0.0f) + (z + 1 < size ? 1.0f : 0.0f);
+            const f32 dx = (left - right) * (span_x > 0.0f ? 2.0f / span_x : 0.0f);
+            const f32 dz = (down - up) * (span_z > 0.0f ? 2.0f / span_z : 0.0f);
+            vertex.normal = glm::normalize(Vec3(dx, spacing, dz));
             vertex.uv = Vec2(static_cast<f32>(x) / static_cast<f32>(resolution_),
                              static_cast<f32>(z) / static_cast<f32>(resolution_));
 
@@ -241,8 +260,20 @@ MeshData TerrainChunk::build_mesh(const TerrainSettings& settings) const {
                 static_cast<TerrainMaterial>(std::min<u8>(materials_[cell], 3));
             const auto properties = material_properties(material);
             // Slight per-vertex variation keeps the low-poly surface readable.
-            const f32 variation = 0.9f + 0.2f * value_noise(static_cast<f32>(x) * 0.7f,
-                                                            static_cast<f32>(z) * 0.7f,
+            //
+            // The noise is sampled in *global* cell coordinates, not chunk-local
+            // ones. With local coordinates the pattern restarted at every chunk
+            // border, so the two vertices either side of a seam drew a different
+            // tint and the seam rendered as a straight bright/dark line across
+            // the ground - the "grid" that used to be visible on every flat area.
+            // Global coordinates make the noise continuous across the whole map,
+            // and the seam vertices still agree exactly.
+            const f32 global_x =
+                static_cast<f32>(chunk_x_ * resolution_ + x);
+            const f32 global_z =
+                static_cast<f32>(chunk_z_ * resolution_ + z);
+            const f32 variation = 0.9f + 0.2f * value_noise(global_x * 0.7f,
+                                                            global_z * 0.7f,
                                                             settings.seed);
             vertex.color = Vertex::pack_color(
                 Vec4(properties.color.x * variation, properties.color.y * variation,
@@ -438,8 +469,24 @@ f32 Terrain::flatten_area(const Vec3& center, f32 half_width, f32 half_depth, f3
                 }
             }
         }
-        if (touched) {
-            current.mark_dirty();
+        if (touched) current.mark_dirty();
+    }
+
+    // Materials are stamped in a second pass, after every chunk's heights have
+    // been written. Deciding a cell's material from `height_at_world` while the
+    // heights were still being stamped chunk by chunk read the neighbour's
+    // *pre-flatten* height across a seam, so the border cell of every chunk failed
+    // the test and kept its loose-ground colour. That is the pale grid of squares
+    // that covered the graded yard.
+    for (TerrainChunk& current : chunks_) {
+        const f32 chunk_x = chunk_world_x(current, settings_.cell_size);
+        const f32 chunk_z = chunk_world_z(current, settings_.cell_size);
+        const f32 chunk_size = settings_.chunk_size();
+        if (center.x - half_width > chunk_x + chunk_size || center.x + half_width < chunk_x ||
+            center.z - half_depth > chunk_z + chunk_size || center.z + half_depth < chunk_z) {
+            continue;
+        }
+        {
             // Compacted pad: the outpost landing area.
             //
             // Per cell, and only where this call actually changed the height. The
@@ -458,15 +505,29 @@ f32 Terrain::flatten_area(const Vec3& center, f32 half_width, f32 half_depth, f3
                         std::abs(world_z - center.z) > half_depth) {
                         continue;
                     }
-                    // Both corners of the cell must have been levelled by this
-                    // call, otherwise the stamp bleeds past the pad by a cell.
-                    const auto levelled = [&](u32 vx, u32 vz) {
-                        if (vx >= settings_.chunk_resolution || vz >= settings_.chunk_resolution)
-                            return false;
-                        return std::abs(current.height_at(vx, vz) - adjusted) <= 1e-4f;
+                    // Every corner of the cell must have been levelled, otherwise
+                    // the stamp bleeds past the pad by a cell.
+                    //
+                    // This is decided from world-space heights rather than local
+                    // indices. The previous version read the chunk's own array and
+                    // rejected the far corner of its last row/column outright
+                    // (`>= resolution -> false`), so no chunk ever marked its final
+                    // column or row as compacted. Inside a graded yard that left a
+                    // 0.5 m stripe of loose-ground colour along every chunk edge,
+                    // which rendered as a pale grid of squares across the ground.
+                    // height_at_world already resolves the neighbouring chunk, so
+                    // it is continuous over a seam by construction.
+                    const auto corner_is_level = [&](f32 wx, f32 wz) {
+                        return std::abs(height_at_world(wx, wz) - adjusted) <= 1e-4f;
                     };
-                    if (levelled(cell_x, cell_z) && levelled(cell_x + 1, cell_z + 1)) {
+                    const f32 x0 = chunk_x + static_cast<f32>(cell_x) * settings_.cell_size;
+                    const f32 z0 = chunk_z + static_cast<f32>(cell_z) * settings_.cell_size;
+                    const f32 x1 = x0 + settings_.cell_size;
+                    const f32 z1 = z0 + settings_.cell_size;
+                    if (corner_is_level(x0, z0) && corner_is_level(x1, z0) &&
+                        corner_is_level(x0, z1) && corner_is_level(x1, z1)) {
                         current.set_material_at(cell_x, cell_z, TerrainMaterial::Compacted);
+                        current.mark_dirty();
                     }
                 }
             }
@@ -476,31 +537,81 @@ f32 Terrain::flatten_area(const Vec3& center, f32 half_width, f32 half_depth, f3
 }
 
 void Terrain::smooth_area(const Vec3& center, f32 radius, f32 strength) {
-    for (TerrainChunk& current : chunks_) {
-        const u32 verts_per_side = settings_.chunk_resolution + 1;
+    const f32 amount = std::clamp(strength, 0.0f, 1.0f);
+    const u32 side = settings_.chunk_resolution + 1;
+
+    // Sample through the chunk, not from its local array, so a chunk border picks
+    // up the neighbour's heights instead of clamping to itself.
+    //
+    // The old loop ran over the interior vertices only (1 .. resolution-1) and
+    // indexed heights_ directly. That left a ring of unsmoothed border vertices
+    // around every chunk while its interior was blended, so after the four
+    // smoothing passes the constructor runs, each 16 m chunk had a raised lip along
+    // every edge. The lip is what drew the pale grid across the graded yard: the
+    // slope at a seam was continuous in the height field only because both chunks
+    // clamped to the same value, and the *second* difference across the seam was
+    // not, which is a visible crease under Lambert shading.
+    //
+    // Heights are read from an immutable snapshot so the result does not depend on
+    // chunk iteration order: otherwise smoothing a border from one side used the
+    // neighbour's already-smoothed values and the two sides disagreed again.
+    const std::vector<f32> snapshot = gather_heights();
+
+    auto height_at_global = [&](i64 global_x, i64 global_z) -> f32 {
+        const i64 max_x = static_cast<i64>(settings_.chunk_count_x * settings_.chunk_resolution);
+        const i64 max_z = static_cast<i64>(settings_.chunk_count_z * settings_.chunk_resolution);
+        const i64 gx = std::clamp<i64>(global_x, 0, max_x);
+        const i64 gz = std::clamp<i64>(global_z, 0, max_z);
+        const usize cx = static_cast<usize>(gx) / settings_.chunk_resolution;
+        const usize cz = static_cast<usize>(gz) / settings_.chunk_resolution;
+        const u32 lx = static_cast<u32>(gx) % settings_.chunk_resolution;
+        const u32 lz = static_cast<u32>(gz) % settings_.chunk_resolution;
+        return snapshot[(cz * settings_.chunk_count_x + cx) * side * side + lz * side + lx];
+    };
+
+    for (usize index = 0; index < chunks_.size(); ++index) {
+        TerrainChunk& current = chunks_[index];
         const f32 chunk_x = chunk_world_x(current, settings_.cell_size);
         const f32 chunk_z = chunk_world_z(current, settings_.cell_size);
-        for (u32 local_z = 1; local_z + 1 < verts_per_side; ++local_z) {
-            for (u32 local_x = 1; local_x + 1 < verts_per_side; ++local_x) {
+        const i64 base_x = static_cast<i64>(current.chunk_x()) * settings_.chunk_resolution;
+        const i64 base_z = static_cast<i64>(current.chunk_z()) * settings_.chunk_resolution;
+        bool touched = false;
+        for (u32 local_z = 0; local_z < side; ++local_z) {
+            for (u32 local_x = 0; local_x < side; ++local_x) {
                 const f32 world_x = chunk_x + static_cast<f32>(local_x) * settings_.cell_size;
                 const f32 world_z = chunk_z + static_cast<f32>(local_z) * settings_.cell_size;
                 if (glm::distance(Vec2(world_x, world_z), Vec2(center.x, center.z)) > radius) {
                     continue;
                 }
-                const f32 average =
-                    (current.height_at(local_x - 1, local_z) +
-                     current.height_at(local_x + 1, local_z) +
-                     current.height_at(local_x, local_z - 1) +
-                     current.height_at(local_x, local_z + 1)) *
-                    0.25f;
-                const f32 mixed =
-                    current.height_at(local_x, local_z) +
-                    (average - current.height_at(local_x, local_z)) *
-                        std::clamp(strength, 0.0f, 1.0f);
+                const i64 gx = base_x + static_cast<i64>(local_x);
+                const i64 gz = base_z + static_cast<i64>(local_z);
+                const f32 self = height_at_global(gx, gz);
+                const f32 average = (height_at_global(gx - 1, gz) + height_at_global(gx + 1, gz) +
+                                     height_at_global(gx, gz - 1) + height_at_global(gx, gz + 1)) *
+                                    0.25f;
+                const f32 mixed = self + (average - self) * amount;
+                if (mixed == self) continue;
                 current.set_height_at(local_x, local_z, mixed);
+                touched = true;
+            }
+        }
+        if (touched) current.mark_dirty();
+    }
+}
+
+std::vector<f32> Terrain::gather_heights() const {
+    const u32 side = settings_.chunk_resolution + 1;
+    std::vector<f32> out(chunks_.size() * static_cast<usize>(side) * side, 0.0f);
+    for (usize index = 0; index < chunks_.size(); ++index) {
+        const TerrainChunk& current = chunks_[index];
+        for (u32 z = 0; z < side; ++z) {
+            for (u32 x = 0; x < side; ++x) {
+                out[index * static_cast<usize>(side) * side + static_cast<usize>(z) * side + x] =
+                    current.height_at(x, z);
             }
         }
     }
+    return out;
 }
 
 TerrainChunk* Terrain::chunk_for_edit(f32 world_x, f32 world_z) {
@@ -841,9 +952,10 @@ TerrainMaterialProperties Terrain::properties_at_world(f32 world_x, f32 world_z)
 u32 Terrain::rebuild_dirty_chunks() {
     u32 rebuilt = 0;
     usize triangles = 0;
-    for (TerrainChunk& current : chunks_) {
+    for (usize index = 0; index < chunks_.size(); ++index) {
+        TerrainChunk& current = chunks_[index];
         if (!current.dirty()) continue;
-        const MeshData mesh = current.build_mesh(settings_);
+        const MeshData mesh = build_chunk_mesh(index);
         triangles += mesh.triangle_count();
         current.clear_dirty();
         ++rebuilt;
@@ -855,8 +967,61 @@ u32 Terrain::rebuild_dirty_chunks() {
 
 MeshData Terrain::rebuild_chunk(usize index) {
     if (index >= chunks_.size()) return MeshData{};
+    const MeshData mesh = build_chunk_mesh(index);
     chunks_[index].clear_dirty();
-    return chunks_[index].build_mesh(settings_);
+    return mesh;
+}
+
+MeshData Terrain::build_chunk_mesh(usize index) const {
+    const TerrainChunk& current = chunks_[index];
+    const u32 side = current.resolution() + 1;
+    const u32 last = current.resolution();
+    const u32 columns = settings_.chunk_count_x;
+
+    // Gather the coincident neighbour row/column for each existing seam. Heights
+    // already agree across a seam (see the chunk-border test), so these exist
+    // purely so border normals are central differences like every interior
+    // vertex; otherwise each seam rendered as a lit crease.
+    std::array<f32, 512> west{}, east{}, north{}, south{};
+    const f32* edge_west = nullptr;
+    const f32* edge_east = nullptr;
+    const f32* edge_north = nullptr;
+    const f32* edge_south = nullptr;
+    if (side > west.size()) {
+        // Pathological chunk resolution: skip the seam sampling rather than
+        // overrun the scratch rows.
+        return current.build_mesh(settings_);
+    }
+    // West/east share a z row, so their samples run along x.
+    //
+    // The coincident border vertex (this chunk's local 0 == the western
+    // neighbour's local last) is the same height, so it cannot supply a second
+    // sample. Central differencing across the seam needs the neighbour's
+    // *interior* vertex one cell further out; using the shared vertex instead
+    // silently collapsed to the same one-sided difference the fix was meant to
+    // remove, which is why the seam only dimmed instead of disappearing.
+    if (current.chunk_x() > 0) {
+        const TerrainChunk& neighbour = chunks_[index - 1];
+        for (u32 z = 0; z < side; ++z) west[z] = neighbour.height_at(last - 1, z);
+        edge_west = west.data();
+    }
+    if (current.chunk_x() + 1 < columns) {
+        const TerrainChunk& neighbour = chunks_[index + 1];
+        for (u32 z = 0; z < side; ++z) east[z] = neighbour.height_at(1, z);
+        edge_east = east.data();
+    }
+    // North/south share an x column, so their samples run along z.
+    if (current.chunk_z() > 0) {
+        const TerrainChunk& neighbour = chunks_[index - columns];
+        for (u32 x = 0; x < side; ++x) north[x] = neighbour.height_at(x, last - 1);
+        edge_north = north.data();
+    }
+    if (current.chunk_z() + 1 < settings_.chunk_count_z) {
+        const TerrainChunk& neighbour = chunks_[index + columns];
+        for (u32 x = 0; x < side; ++x) south[x] = neighbour.height_at(x, 1);
+        edge_south = south.data();
+    }
+    return current.build_mesh(settings_, edge_west, edge_east, edge_north, edge_south);
 }
 
 Terrain::CollisionMesh Terrain::build_collision_mesh(const TerrainChunk& current) const {

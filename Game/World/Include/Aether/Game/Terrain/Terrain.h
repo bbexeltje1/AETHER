@@ -112,7 +112,17 @@ public:
 
     /// Builds the render mesh from the current fields. Called only for dirty
     /// chunks, by Terrain::rebuild_dirty_chunks().
-    MeshData build_mesh(const TerrainSettings& settings) const;
+    ///
+    /// `edge_west/east/north/south` carry the neighbouring chunk's *coincident*
+    /// row or column of heights (or nullptr at the world border). Normals are
+    /// derived from central differences, so a chunk that used a one-sided
+    /// difference at its border produced a normal that disagreed with its
+    /// neighbour's, and the seam showed up as a straight lighting line across the
+    /// ground. Sampling across the seam removes it. The heights themselves already
+    /// agree, so this only changes shading, never geometry.
+    MeshData build_mesh(const TerrainSettings& settings, const f32* edge_west = nullptr,
+                        const f32* edge_east = nullptr, const f32* edge_north = nullptr,
+                        const f32* edge_south = nullptr) const;
 
     /// Serializes just the fields that change: heights, materials, loose volume.
     std::string serialize() const;
@@ -199,7 +209,8 @@ public:
 
     /// Rebuilds meshes for dirty chunks. Returns the number rebuilt.
     u32 rebuild_dirty_chunks();
-    /// Rebuilds one chunk regardless of dirty state (editor use).
+    /// Rebuilds one chunk regardless of dirty state (editor use). Neighbour rows
+    /// are gathered so the rebuilt mesh shades continuously across chunk seams.
     MeshData rebuild_chunk(usize index);
 
     /// Triangles produced by the last rebuild, for the performance overlay.
@@ -229,6 +240,17 @@ public:
     void set_edit_listener(EditListener listener) { edit_listener_ = std::move(listener); }
 
 private:
+    /// Builds one chunk's mesh with its neighbours' seam rows attached, so the
+    /// border normals are central differences. Shared by rebuild_chunk and
+    /// rebuild_dirty_chunks.
+    MeshData build_chunk_mesh(usize index) const;
+
+    /// Flat snapshot of every chunk's heights, in the same chunk-major order as
+    /// chunks_. Lets an edit read a stable field while writing to the live one, so
+    /// the result does not depend on chunk iteration order (which made two chunks
+    /// sharing a border disagree about that border).
+    std::vector<f32> gather_heights() const;
+
     TerrainSettings settings_;
     std::vector<TerrainChunk> chunks_;
     usize last_rebuild_triangles_ = 0;
