@@ -80,6 +80,7 @@ aether_add_test_suite(AetherTests_Game
     Game/WorldSimulationTests.cpp
     Game/TerrainTests.cpp
     Game/OutpostTests.cpp
+    Game/OutpostColliderTests.cpp
     Game/CharacterInteractionTests.cpp
 )
 target_link_libraries(AetherTests_Game PRIVATE AetherGameWorld)

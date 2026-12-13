@@ -1,6 +1,7 @@
 #include <Aether/Game/Environment/WorldSimulation.h>
 #include <Aether/Game/Vehicle/RoverTerrainInteractor.h>
 #include <Aether/Game/Outpost/OutpostBuilder.h>
+#include <Aether/Game/Outpost/OutpostColliders.h>
 #include <Aether/Game/Outpost/OutpostView.h>
 #include <Aether/Game/Terrain/DigScoopDumpLoop.h>
 #include <Aether/Game/Terrain/JoltDiggingTool.h>
@@ -149,6 +150,9 @@ struct Challenge {
     /// much worse than the offline render of the same terrain.
     Outpost outpost;
     OutpostView outpost_view;
+    /// Static bodies generated from the outpost's authored PropCollision data.
+    /// Kept so the checks can report how many structures are solid.
+    OutpostColliderReport outpost_colliders;
     /// Weather, and the outpost's power network. Both existed and neither was
     /// stepped by the playable game: the offline world ran them, the game did not,
     /// so the settlement was scenery with no simulation behind it.
@@ -223,6 +227,20 @@ struct Challenge {
         terrain.flatten_area(layout.pad_center, 13.0f, 13.0f, layout.pad_height);
         layout.pad_height = terrain.height_at_world(kOutpost.x, kOutpost.z);
         outpost = build_outpost(layout);
+        // Give the settlement real collision before anything is spawned into it.
+        //
+        // PropCollision was authored and validated all along, but the only code
+        // that ever read it drew a debug wireframe in the offline renderer; the
+        // playable game created exactly one body (the excavator below), so every
+        // building, the landing pad and the scattered crates and rocks were camera
+        // geometry you drove and walked straight through. Static bodies cost no
+        // per-step work and are what makes the outpost a place rather than a
+        // backdrop.
+        {
+            OutpostColliderSettings colliders;
+            colliders.spawn_point = Vec3(kTrench.x - 14.0f, 0.0f, kTrench.z);
+            outpost_colliders = create_outpost_colliders(physics, outpost, colliders);
+        }
         terrain_sync.synchronize_after_edits();
         BodyDefinition vehicle;
         vehicle.debug_name = "excavation_rover_chassis";
@@ -1088,6 +1106,33 @@ int run_gameplay_check() {
         std::printf("      outpost: %u placements\n",
                     static_cast<unsigned>(probe.outpost.placements.size()));
         check(probe.outpost.placements.size() > 10u, "the outpost is populated");
+
+        // ... and it must be solid. Buildings, the pad and the scattered props were
+        // drawn but never given collision, so the whole settlement could be driven
+        // and walked through. A downward ray onto a hab module has to stop on it.
+        std::printf("      outpost collision: %u static bodies (%u floor decor skipped)\n",
+                    static_cast<unsigned>(probe.outpost_colliders.bodies_created),
+                    static_cast<unsigned>(probe.outpost_colliders.skipped_floor_decor));
+        check(probe.outpost_colliders.bodies_created > 10u,
+              "the outpost has real collision geometry");
+        {
+            const OutpostPlacement* hab = nullptr;
+            for (const OutpostPlacement& placement : probe.outpost.placements) {
+                if (placement.kind == PropKind::HabModule) { hab = &placement; break; }
+            }
+            bool blocked = false;
+            if (hab != nullptr) {
+                const Vec3 top = hab->transform.position + hab->collision.offset +
+                                 Vec3(0.0f, hab->collision.half_extents.y, 0.0f);
+                Ray ray;
+                ray.origin = top + Vec3(0.0f, 6.0f, 0.0f);
+                ray.direction = Vec3(0.0f, -1.0f, 0.0f);
+                const RaycastHit hit = probe.physics.raycast(ray, 40.0f);
+                // Within a centimetre of the roof, and it is one of ours.
+                blocked = hit.hit && std::abs(hit.distance - 6.0f - 0.02f) < 0.05f;
+            }
+            check(blocked, "a building stops a ray instead of being see-through");
+        }
 
         // The three things the player controls must be in the draw list. They were
         // not: OutpostView::build_instances() clears the vector it is given, and

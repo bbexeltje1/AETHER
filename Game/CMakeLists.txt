@@ -6,6 +6,7 @@
 add_library(AetherGameWorld STATIC
     World/Source/Outpost/OutpostBuilder.cpp
     World/Source/Outpost/OutpostView.cpp
+    World/Source/Outpost/OutpostColliders.cpp
     World/Source/Electrical/ElectricalNetwork.cpp
     World/Source/Environment/WorldSimulation.cpp
     World/Source/Terrain/Terrain.cpp
@@ -36,7 +37,7 @@ endif()
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES
     World/Source/Outpost/OutpostBuilder.cpp
     World/Source/Outpost/OutpostView.cpp
-    World/Source/Outpost/OutpostView.cpp
+    World/Source/Outpost/OutpostColliders.cpp
     World/Source/Electrical/ElectricalNetwork.cpp
     World/Source/Environment/WorldSimulation.cpp
     World/Source/Terrain/Terrain.cpp
