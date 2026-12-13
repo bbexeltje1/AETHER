@@ -94,6 +94,16 @@ struct RenderSettings {
     /// sRGB encode the final image. Off is useful for numeric tests.
     bool gamma_correct = true;
     bool draw_wireframe = false;
+    /// Screen-space ambient occlusion strength, 0 disables it.
+    ///
+    /// The scene is flat shaded with per-vertex colours and there is no shadow
+    /// map, so geometry that meets the ground - a hab module, a crate, a wheel -
+    /// had no contact shadow and read as a cardboard cut-out pasted onto the sand.
+    /// This darkens creases from the depth buffer alone (a difference of Gaussian
+    /// on inverse depth), which needs no extra geometry, no lighting pass and no
+    /// per-object work, and is deterministic: the same frame always produces the
+    /// same bytes, which the image tests depend on.
+    f32 shadow_strength = 0.0f;
 };
 
 /// A transform + mesh pair submitted for drawing. The mesh is owned by the

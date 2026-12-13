@@ -55,23 +55,20 @@ TEST_CASE("Every collidable placement becomes a static body", "[game][outpost][p
     PhysicsWorld physics(world_settings());
     const OutpostColliderReport report = create_outpost_colliders(physics, outpost, settings);
 
-    u32 collidable = 0;
-    u32 floor_decor = 0;
+    // Floor decor is collided by default now - the pad is a slab you drive onto
+    // and debris is rubble you can hit - so every authored shape must produce one
+    // body and nothing may be counted twice.
+    u32 authored = 0;
     for (const OutpostPlacement& placement : outpost.placements) {
-        if (placement.kind == PropKind::LandingPad || placement.kind == PropKind::Debris) {
-            ++floor_decor;
-        } else if (placement.collision.kind != CollisionShapeKind::None) {
-            ++collidable;
-        }
+        if (placement.collision.kind != CollisionShapeKind::None) ++authored;
     }
-    REQUIRE(report.bodies_created == collidable);
-    REQUIRE(report.bodies.size() == collidable);
-    REQUIRE(report.skipped_floor_decor == floor_decor);
+    REQUIRE(report.bodies_created == authored);
+    REQUIRE(report.bodies.size() == authored);
+    REQUIRE(report.bodies_created == outpost.placements.size());
+    REQUIRE(report.skipped_floor_decor == 0);
     REQUIRE(report.skipped_no_shape == 0);
     REQUIRE(report.skipped_unsupported_shape == 0);
-    // Nothing may silently drop out: every placement is either a body or
-    // deliberately excluded floor decor.
-    REQUIRE(collidable + floor_decor == outpost.placements.size());
+    REQUIRE(report.skipped_spawn_clearance == 0);
 }
 
 TEST_CASE("Outpost bodies are static, so they never enter the active set",
@@ -117,24 +114,53 @@ TEST_CASE("A ray hits a hab module instead of passing through it",
     REQUIRE(hit.distance == Approx(expected).margin(0.2f));
 }
 
-TEST_CASE("The landing pad and debris do not duplicate the ground",
+TEST_CASE("The landing pad is a solid slab underfoot",
           "[game][outpost][physics]") {
+    // It used to be skipped as "floor decor", so you could see a pad and drive
+    // straight through it. It now collides as a thin static slab.
     const Outpost outpost = build_outpost(small_layout());
     PhysicsWorld physics(world_settings());
     OutpostColliderSettings settings;
     settings.spawn_point = Vec3(500.0f, 0.0f, 500.0f);
     const OutpostColliderReport report = create_outpost_colliders(physics, outpost, settings);
-    REQUIRE(report.skipped_floor_decor >= 2); // at least the pad and one debris item
+    REQUIRE(report.bodies_created == outpost.placements.size());
 
-    // A downward ray at the pad centre must hit nothing: the pad is decoration
-    // and the terrain heightfield is the thing the player stands on.
     const OutpostPlacement* pad = find_kind(outpost, PropKind::LandingPad);
     REQUIRE(pad != nullptr);
     Ray ray;
     ray.origin = pad->transform.position + Vec3(0.0f, 20.0f, 0.0f);
     ray.direction = Vec3(0.0f, -1.0f, 0.0f);
     const RaycastHit hit = physics.raycast(ray, 100.0f);
-    REQUIRE_FALSE(hit.hit);
+    REQUIRE(hit.hit);
+    // The top face of the slab, plus the authored vertical lift.
+    REQUIRE(hit.distance ==
+            Approx(20.0f - pad->collision.half_extents.y - settings.vertical_offset)
+                .margin(0.05f));
+    // ... and it is a slab: shallow enough that a wheel rolls on rather than
+    // climbing a kerb.
+    REQUIRE(pad->collision.half_extents.y <= 0.06f);
+}
+
+TEST_CASE("Debris is solid but does not snag the player",
+          "[game][outpost][physics]") {
+    // Debris collides on its own layer, which the pair filter exempts from the
+    // player layer. Rays and vehicles still hit it.
+    const Outpost outpost = build_outpost(small_layout());
+    PhysicsWorld physics(world_settings());
+    OutpostColliderSettings settings;
+    settings.spawn_point = Vec3(500.0f, 0.0f, 500.0f);
+    const OutpostColliderReport report = create_outpost_colliders(physics, outpost, settings);
+
+    REQUIRE(find_kind(outpost, PropKind::Debris) != nullptr);
+    u32 debris_bodies = 0;
+    for (BodyId body : report.bodies) {
+        if (physics.layer(body) == CollisionLayer::Debris) ++debris_bodies;
+    }
+    REQUIRE(debris_bodies > 0);
+    // The layer filter is what makes that safe, so assert the layer landed.
+    for (BodyId body : report.bodies) {
+        if (physics.motion_type(body) != BodyMotion::Static) FAIL("outpost body is not static");
+    }
 }
 
 TEST_CASE("Props overlapping the player spawn are skipped", "[game][outpost][physics]") {

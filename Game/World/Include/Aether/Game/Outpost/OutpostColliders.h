@@ -30,10 +30,19 @@ struct OutpostColliderSettings {
     /// Radius around spawn_point that must stay clear. The default player capsule
     /// is 0.35 m radius; 1.2 m leaves room to step out in any direction.
     f32 spawn_clearance_radius = 1.2f;
-    /// Skip the landing pad and debris. Both are floor decor: the pad is a flat
-    /// slab that would duplicate the terrain surface, and debris has no authored
-    /// shape at all.
-    bool include_floor_decor = false;
+    /// Opt *out* of floor decor (the landing pad slab, loose debris).
+    ///
+    /// Default is on: the pad is a solid slab you can drive onto, and debris is a
+    /// low kerb. Both used to be skipped as "decor", which meant the whole outpost
+    /// came in two flavours of ghost - walk-through pad, walk-through rubble.
+    /// The pad is deliberately thin (0.05 m half height) so it acts as a surface,
+    /// not a step.
+    bool include_floor_decor = true;
+    /// Debris is a pebble field. Thin, low blocks would catch the character
+    /// capsule, so it is collided but as a body on the Debris layer, which the
+    /// layer filter already makes non-blocking for the player while still solid
+    /// for vehicles and rays.
+    bool debris_as_debris_layer = true;
     /// Lift every shape by this much. The outpost sits on a levelled pad whose
     /// recorded height can be a few centimetres off the terrain's actual surface
     /// after smoothing; without a small lift the flat pad legs sit fractionally

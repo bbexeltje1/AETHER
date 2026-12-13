@@ -347,6 +347,11 @@ struct Challenge {
         settings.height = static_cast<u32>(scene_height);
         settings.supersample = 1;
         settings.exposure = 1.05f;
+        // Contact shadows. Without them the outpost and the machine sit on the
+        // sand with no ground contact at all, which is most of why the scene read
+        // as flat. This is a depth-buffer effect: no extra geometry, no shadow
+        // map, no remeshing.
+        settings.shadow_strength = 0.55f;
         std::string error;
         if (!scene.initialize(settings, &error)) {
             std::fprintf(stderr, "3D scene renderer failed: %s\n", error.c_str());
@@ -1289,6 +1294,10 @@ int run_gameplay_check() {
                     static_cast<unsigned>(probe.outpost_colliders.skipped_floor_decor));
         check(probe.outpost_colliders.bodies_created > 10u,
               "the outpost has real collision geometry");
+        // Every drawable placement is solid, floor decor included: a pad you can
+        // see but drive through is the same bug in a different shape.
+        check(probe.outpost_colliders.bodies_created == probe.outpost.placements.size(),
+              "every outpost placement is backed by a collider");
         {
             const OutpostPlacement* hab = nullptr;
             for (const OutpostPlacement& placement : probe.outpost.placements) {

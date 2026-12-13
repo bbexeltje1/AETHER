@@ -273,6 +273,8 @@ Outpost build_outpost(const OutpostLayoutSettings& settings) {
         transform.position = Vec3(pad.x, ground + 0.02f, pad.z);
         // A pad is collidable so the player and rover stand on it, but it must not
         // block movement: its box is flat.
+        // A slab, not a step: 5 cm half height keeps the 2 cm lift inside the
+        // terrain's noise band so a wheel rolls over it instead of climbing it.
         place(PropKind::LandingPad, transform, box_collision(Vec3(9.0f, 0.05f, 9.0f)),
               Vec4(0.55f, 0.55f, 0.58f, 1.0f), kInvalidNode, "landing_pad");
     }
@@ -303,7 +305,8 @@ Outpost build_outpost(const OutpostLayoutSettings& settings) {
     // and the dunes there are metres above or below the levelled pad.
     const auto random_pad_position = [&](f32 radius) {
         const f32 angle = rng.range(0.0f, 6.2831853f);
-        const f32 distance = rng.range(radius * 0.45f, radius);
+        const f32 ring = radius * std::clamp(settings.scatter_ring_scale, 0.1f, 2.0f);
+        const f32 distance = rng.range(ring * 0.45f, ring);
         const f32 x = pad.x + std::cos(angle) * distance;
         const f32 z = pad.z + std::sin(angle) * distance;
         return Vec3(x, settings.scatter_ground_height(x, z), z);
@@ -347,9 +350,14 @@ Outpost build_outpost(const OutpostLayoutSettings& settings) {
         transform.position = Vec3(position.x, position.y + 0.02f, position.z);
         transform.rotation =
             glm::angleAxis(rng.range(0.0f, 6.2831853f), Vec3(0.0f, 1.0f, 0.0f));
+        // Real, if tiny, collision. Debris used to be authored as
+        // CollisionShapeKind::None, which made the whole scatter decorative: the
+        // bucket swept through rubble and a wheel rode over it as if it were a
+        // decal. A flat kerb on the Debris layer is solid for vehicles and rays
+        // and still cannot snag the player capsule.
         PropCollision collision;
-        collision.kind = CollisionShapeKind::None;
-        collision.half_extents = Vec3(0.2f);
+        collision.kind = CollisionShapeKind::Box;
+        collision.half_extents = Vec3(0.20f, 0.06f, 0.20f);
         place(PropKind::Debris, transform, collision, Vec4(0.42f, 0.38f, 0.34f, 1.0f),
               kInvalidNode, "debris_" + std::to_string(i));
     }

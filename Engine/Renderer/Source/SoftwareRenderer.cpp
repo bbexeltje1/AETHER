@@ -271,6 +271,120 @@ void DepthBuffer::clear() {
 }
 
 // ---------------------------------------------------------------------------
+// Screen-space contact shadow
+// ---------------------------------------------------------------------------
+/// Multiplies the framebuffer by a screen-space ambient-occlusion term derived
+/// from the depth buffer.
+///
+/// Why here and not in the shading model: the renderer is flat shaded with
+/// per-vertex colours and has no shadow map, so the only depth cue at a contact
+/// is the silhouette edge itself. Crevices show up as pixels whose neighbours are
+/// markedly nearer than they are; darkening those is a two-pass box difference on
+/// `1/z`, which is linear in screen space and therefore cheap to blur.
+///
+/// `radius` scales with resolution so a 640-wide frame and a 1280-wide frame get
+/// the same world-space crease width, which keeps the image tests stable at any
+/// size. Cost is two separable blurs plus one composite: a few operations per
+/// pixel, no per-triangle work.
+void apply_contact_shadow(const DepthBuffer& depth, Framebuffer& target,
+                          f32 resolution_scale, f32 strength, std::vector<f32>& scratch,
+                          std::vector<f32>& scratch_blurred) {
+    if (strength <= 0.0f || depth.width == 0 || depth.height == 0) return;
+    if (target.width != depth.width || target.height != depth.height) return;
+    const i32 w = static_cast<i32>(depth.width);
+    const i32 h = static_cast<i32>(depth.height);
+    // Half resolution. Ambient occlusion is a low-frequency term, so a quarter of
+    // the samples is invisible in the result and four times cheaper - at full
+    // resolution the four box passes cost more than the whole rasterizer.
+    const i32 step = 2;
+    const i32 aw = (w + step - 1) / step;
+    const i32 ah = (h + step - 1) / step;
+    const i32 radius = std::clamp(static_cast<i32>(static_cast<f32>(aw) * resolution_scale),
+                                  1, 20);
+
+    const usize count = static_cast<usize>(aw) * static_cast<usize>(ah);
+    scratch.resize(count);
+    scratch_blurred.resize(count);
+    // Background stays at 0 and must not pull creases towards itself: a pixel on a
+    // silhouette against the sky is an edge, not a contact.
+    for (i32 y = 0; y < ah; ++y) {
+        const usize src_row = static_cast<usize>(y * step) * static_cast<usize>(w);
+        const usize dst_row = static_cast<usize>(y) * static_cast<usize>(aw);
+        for (i32 x = 0; x < aw; ++x) {
+            const f32 d = depth.depths[src_row + static_cast<usize>(x * step)];
+            scratch[dst_row + static_cast<usize>(x)] =
+                std::isfinite(d) && d > 1e-4f ? 1.0f / d : 0.0f;
+        }
+    }
+
+    // Separable box blur with a running sum: O(1) per sample in the radius.
+    auto box_rows = [&](const std::vector<f32>& in, std::vector<f32>& out) {
+        const f32 norm = 1.0f / static_cast<f32>(2 * radius + 1);
+        for (i32 y = 0; y < ah; ++y) {
+            const usize row = static_cast<usize>(y) * static_cast<usize>(aw);
+            f32 sum = 0.0f;
+            for (i32 k = -radius; k <= radius; ++k)
+                sum += in[row + static_cast<usize>(std::clamp(k, 0, aw - 1))];
+            for (i32 x = 0; x < aw; ++x) {
+                out[row + static_cast<usize>(x)] = sum * norm;
+                const i32 add = std::clamp(x + radius + 1, 0, aw - 1);
+                const i32 sub = std::clamp(x - radius, 0, aw - 1);
+                sum += in[row + static_cast<usize>(add)] - in[row + static_cast<usize>(sub)];
+            }
+        }
+    };
+    auto box_columns = [&](const std::vector<f32>& in, std::vector<f32>& out) {
+        const f32 norm = 1.0f / static_cast<f32>(2 * radius + 1);
+        const usize stride = static_cast<usize>(aw);
+        for (i32 x = 0; x < aw; ++x) {
+            f32 sum = 0.0f;
+            for (i32 k = -radius; k <= radius; ++k)
+                sum += in[static_cast<usize>(std::clamp(k, 0, ah - 1)) * stride +
+                          static_cast<usize>(x)];
+            for (i32 y = 0; y < ah; ++y) {
+                out[static_cast<usize>(y) * stride + static_cast<usize>(x)] = sum * norm;
+                const i32 add = std::clamp(y + radius + 1, 0, ah - 1);
+                const i32 sub = std::clamp(y - radius, 0, ah - 1);
+                sum += in[static_cast<usize>(add) * stride + static_cast<usize>(x)] -
+                       in[static_cast<usize>(sub) * stride + static_cast<usize>(x)];
+            }
+        }
+    };
+    box_rows(scratch, scratch_blurred);
+    box_rows(scratch_blurred, scratch);  // a second row pass widens the kernel
+    box_columns(scratch, scratch_blurred);
+    box_columns(scratch_blurred, scratch);
+
+    // Turn the blurred map into a shade factor once, then composite at full
+    // resolution. Where the neighbourhood is closer than the sample, the sample is
+    // in a crease or under something. The ratio form makes the term independent of
+    // absolute depth, so a crate 3 m away and a hab module 30 m away darken by the
+    // same amount at their bases.
+    u8* pixels = target.pixels.data();
+    for (i32 y = 0; y < h; ++y) {
+        const i32 ay = std::min(y / step, ah - 1);
+        for (i32 x = 0; x < w; ++x) {
+            const i32 ax = std::min(x / step, aw - 1);
+            const usize i = static_cast<usize>(y) * static_cast<usize>(w) +
+                            static_cast<usize>(x);
+            const f32 d = depth.depths[i];
+            if (!std::isfinite(d) || d <= 1e-4f) continue;
+            const usize ao = static_cast<usize>(ay) * static_cast<usize>(aw) +
+                             static_cast<usize>(ax);
+            const f32 self = 1.0f / d;
+            const f32 occluders = scratch[ao] - self;
+            if (occluders <= 0.0f) continue;
+            const f32 occlusion = std::min(1.0f, (occluders / self) * 2.0f);
+            const f32 shade = 1.0f - strength * occlusion;
+            u8* pixel = pixels + i * 4;
+            pixel[0] = static_cast<u8>(static_cast<f32>(pixel[0]) * shade + 0.5f);
+            pixel[1] = static_cast<u8>(static_cast<f32>(pixel[1]) * shade + 0.5f);
+            pixel[2] = static_cast<u8>(static_cast<f32>(pixel[2]) * shade + 0.5f);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SoftwareRenderer
 // ---------------------------------------------------------------------------
 struct SoftwareRenderer::Impl {
@@ -278,6 +392,10 @@ struct SoftwareRenderer::Impl {
     Framebuffer framebuffer;
     Framebuffer resolved;
     DepthBuffer depth;
+    /// Scratch for the contact-shadow blurs, reused across frames so the effect
+    /// allocates nothing while running.
+    std::vector<f32> shadow_scratch;
+    std::vector<f32> shadow_scratch_b;
     RenderStats stats;
     std::vector<DebugLine> debug_lines;
 
@@ -604,6 +722,12 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
         }
     }
     state.debug_lines.clear();
+
+    // Contact shadows last: they read the finished depth buffer and write the
+    // colour buffer, so they cannot interact with the depth test.
+    apply_contact_shadow(impl_->depth, impl_->framebuffer, 1.0f / 90.0f,
+                         impl_->settings.shadow_strength, impl_->shadow_scratch,
+                         impl_->shadow_scratch_b);
 
     state.stats.total_time_ms = static_cast<f32>(total_clock.elapsed_seconds() * 1000.0);
 }

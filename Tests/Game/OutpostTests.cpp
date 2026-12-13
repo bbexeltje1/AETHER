@@ -112,9 +112,13 @@ TEST_CASE("An outpost is built with every requested category", "[game][outpost]"
     REQUIRE(count_kind(outpost, PropKind::Generator) == 2);
     REQUIRE(count_kind(outpost, PropKind::Battery) == 2);
     REQUIRE(count_kind(outpost, PropKind::SolarPanel) == 2);
-    REQUIRE(count_kind(outpost, PropKind::Crate) == 3);
-    REQUIRE(count_kind(outpost, PropKind::Rock) == 4);
-    REQUIRE(count_kind(outpost, PropKind::Debris) == 2);
+    // Counts come from OutpostLayoutSettings: the clutter ring was trimmed from
+    // 6/10/8 to 4/6/3 because 24 loose props on 29 structures read as a tip.
+    REQUIRE(count_kind(outpost, PropKind::Crate) == settings.scattered_crates);
+    REQUIRE(count_kind(outpost, PropKind::Rock) == settings.scattered_rocks);
+    REQUIRE(count_kind(outpost, PropKind::Debris) == settings.scattered_debris);
+    REQUIRE(settings.scattered_crates + settings.scattered_rocks + settings.scattered_debris <=
+            14);
     REQUIRE(count_kind(outpost, PropKind::LandingPad) == 1);
     REQUIRE(count_kind(outpost, PropKind::RoverChassis) == 1);
     REQUIRE(count_kind(outpost, PropKind::RoverWheel) == 4);

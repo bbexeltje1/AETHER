@@ -63,7 +63,13 @@ OutpostColliderReport create_outpost_colliders(PhysicsWorld& physics, const Outp
         body.debug_name = std::string("outpost_") + to_string(placement.kind) + "_" +
                           std::to_string(placement.stable_id);
         body.motion = BodyMotion::Static;
-        body.layer = CollisionLayer::Static;
+        // Debris is collected with the same static pass, but on the Debris layer:
+        // the layer pair filter makes Debris non-blocking against the player, so
+        // pebbles do not snag the capsule, while vehicles, rays and the bucket
+        // still collide with them.
+        body.layer = (settings.debris_as_debris_layer && placement.kind == PropKind::Debris)
+                         ? CollisionLayer::Debris
+                         : CollisionLayer::Static;
         body.transform = placement.transform;
         body.transform.position.y += settings.vertical_offset;
         body.material.friction = friction_for(placement.kind);

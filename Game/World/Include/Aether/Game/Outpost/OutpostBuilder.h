@@ -93,9 +93,19 @@ struct OutpostLayoutSettings {
     u32 solar_rows = 2;
     u32 solar_columns = 3;
     /// Scatter props (crates, rocks, debris) count.
-    u32 scattered_crates = 6;
-    u32 scattered_rocks = 10;
-    u32 scattered_debris = 8;
+    ///
+    /// Trimmed from 6/10/8. The scatter ring is decorative, but 24 loose props on
+    /// top of the 29 structures read as a rubbish tip rather than a settlement,
+    /// and each one is both a draw call and a static collider. The rocks that
+    /// remain are also pushed closer in (see `scatter_ring_scale`) so they read as
+    /// the edge of a cleared yard instead of debris on the horizon.
+    u32 scattered_crates = 4;
+    u32 scattered_rocks = 6;
+    u32 scattered_debris = 3;
+    /// Multiplier on the scatter radii. 1.0 keeps the historical 20-34 m ring;
+    /// 0.62 keeps the clutter inside the smoothed yard around the pad, which is
+    /// both tidier and the only place the ground height is meaningful.
+    f32 scatter_ring_scale = 0.62f;
     /// Rover parked on the pad.
     bool spawn_rover = true;
 

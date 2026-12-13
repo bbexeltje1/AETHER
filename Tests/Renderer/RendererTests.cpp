@@ -519,6 +519,103 @@ TEST_CASE("Dust extinction darkens every surface", "[render][fog]") {
     REQUIRE(dust < clear);
 }
 
+TEST_CASE("Contact shadows darken creases without darkening open ground", "[render]") {
+    // The scene is flat shaded with per-vertex colours and has no shadow map, so
+    // without this a crate or a hab module sat on the sand with no contact at all.
+    // The effect reads only the depth buffer, so the property to pin is the shape
+    // of the difference it makes: creases darken, open ground does not, and it is
+    // a bounded effect rather than a global exposure change.
+    const MeshData box = unit_box_mesh();
+    CameraParams camera;
+    camera.position = Vec3(0.0f, 1.8f, 6.0f);
+    camera.target = Vec3(0.0f, 0.0f, 0.0f);
+
+    // A wide slab, so there is flat ground for a contact shadow to fall on.
+    RenderItem floor_item;
+    floor_item.mesh = &box;
+    floor_item.transform.position = Vec3(0.0f, -1.05f, 0.0f);
+    floor_item.transform.scale = Vec3(6.0f, 0.05f, 6.0f);
+    RenderItem crate_item;
+    crate_item.mesh = &box;
+    crate_item.transform.position = Vec3(0.0f, 0.0f, 0.0f);
+
+    SkyLighting sky;
+    sky.intensity = 0.6f;
+    DirectionalLight light;
+    light.intensity = 0.8f;
+
+    const auto render = [&](f32 strength, Framebuffer& out) {
+        SoftwareRenderer renderer;
+        std::string error;
+        RenderSettings settings = small_settings(200, 200);
+        settings.shadow_strength = strength;
+        REQUIRE(renderer.initialize(settings, &error));
+        renderer.render(camera, {floor_item, crate_item}, light, sky, FogSettings{},
+                        camera.position);
+        out = renderer.framebuffer();
+    };
+    Framebuffer plain;
+    Framebuffer shadowed;
+    render(0.0f, plain);
+    render(0.65f, shadowed);
+
+    u32 darkened = 0;
+    u32 brightened = 0;
+    u32 total = 0;
+    f32 deepest = 0.0f;
+    double sum_darkening = 0.0;
+    for (u32 y = 0; y < plain.height; ++y) {
+        for (u32 x = 0; x < plain.width; ++x) {
+            const Vec4 a = plain.get(x, y);
+            const Vec4 b = shadowed.get(x, y);
+            const f32 delta = a.x - b.x;
+            ++total;
+            if (delta > 0.0f) {
+                ++darkened;
+                deepest = std::max(deepest, delta);
+                sum_darkening += delta;
+            } else if (delta < -1e-4f) {
+                // The effect may only ever darken: a screen-space pass that
+                // brightens is a bug in the comparison, not an artistic choice.
+                ++brightened;
+            }
+        }
+    }
+    const f64 share = static_cast<f64>(darkened) / static_cast<f64>(total);
+    INFO("darkened " << darkened << "/" << total << " (" << share * 100.0 << "%), deepest "
+                     << deepest << ", mean " << (darkened ? sum_darkening / darkened : 0.0));
+    CHECK(brightened == 0);
+    // Something has to darken, and visibly.
+    CHECK(darkened > total / 200);
+    CHECK(deepest > 0.02f);
+    // ... but it is a contact term, not a re-exposure of the whole frame.
+    CHECK(share < 0.5);
+    const f64 mean_darkening = darkened ? sum_darkening / darkened : 0.0;
+    CHECK(mean_darkening < 0.25);
+}
+
+TEST_CASE("Contact shadows are deterministic for the same frame", "[render]") {
+    // Image tests compare exact bytes, so a screen-space effect has to be a pure
+    // function of the frame.
+    SoftwareRenderer renderer;
+    std::string error;
+    RenderSettings settings = small_settings(120, 120);
+    settings.shadow_strength = 0.7f;
+    REQUIRE(renderer.initialize(settings, &error));
+    const MeshData box = unit_box_mesh();
+    CameraParams camera;
+    camera.position = Vec3(0.0f, 0.0f, 4.0f);
+    camera.target = Vec3(0.0f);
+    RenderItem item;
+    item.mesh = &box;
+    renderer.render(camera, {item}, DirectionalLight{}, SkyLighting{}, FogSettings{},
+                    camera.position);
+    const Framebuffer first = renderer.framebuffer();
+    renderer.render(camera, {item}, DirectionalLight{}, SkyLighting{}, FogSettings{},
+                    camera.position);
+    REQUIRE(first.pixels == renderer.framebuffer().pixels);
+}
+
 TEST_CASE("Sky gradient darkens towards the zenith", "[render]") {
     SoftwareRenderer renderer;
     std::string error;
