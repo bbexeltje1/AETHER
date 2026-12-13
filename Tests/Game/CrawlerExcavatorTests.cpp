@@ -139,60 +139,74 @@ TEST_CASE("Crawler excavator bucket cuts terrain and transfers soil into its pay
 
 TEST_CASE("crawler differential steering pivots the chassis on A and D input",
           "[game][excavator][tracked][controls]") {
-    PhysicsWorldSettings world_settings;
-    world_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
-    world_settings.fixed_timestep = 1.0f / 60.0f;
-    PhysicsWorld physics(world_settings);
+    // A held pivot spins continuously, so this measures the *direction* of the
+    // first half second of rotation rather than a heading after a fixed number of
+    // steps. The previous version dotted the final heading against a side vector
+    // after 2.5 s; once the machine had rotated past 90 degrees that dot product
+    // changed sign and the test failed on correct behaviour.
+    const auto pivot_turn = [](f32 steering) {
+        PhysicsWorldSettings world_settings;
+        world_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+        world_settings.fixed_timestep = 1.0f / 60.0f;
+        PhysicsWorld physics(world_settings);
 
-    TerrainSettings terrain_settings;
-    terrain_settings.chunk_resolution = 16;
-    terrain_settings.chunk_count_x = 4;
-    terrain_settings.chunk_count_z = 4;
-    terrain_settings.cell_size = 1.0f;
-    terrain_settings.height_scale = 0.0f;
-    Terrain terrain(terrain_settings);
-    terrain.generate_procedural();
-    TerrainPhysicsSync terrain_sync(terrain, physics);
+        TerrainSettings terrain_settings;
+        terrain_settings.chunk_resolution = 16;
+        terrain_settings.chunk_count_x = 4;
+        terrain_settings.chunk_count_z = 4;
+        terrain_settings.cell_size = 1.0f;
+        terrain_settings.height_scale = 0.0f;
+        Terrain terrain(terrain_settings);
+        terrain.generate_procedural();
+        TerrainPhysicsSync terrain_sync(terrain, physics);
 
-    const f32 x = terrain.settings().world_size_x() * 0.5f;
-    const f32 z = terrain.settings().world_size_z() * 0.5f;
-    const f32 ground = terrain.height_at_world(x, z);
-    CrawlerExcavator machine(physics, terrain, terrain_sync,
-                             Vec3(x, ground + 0.80f, z));
-    REQUIRE(machine.valid());
+        const f32 x = terrain.settings().world_size_x() * 0.5f;
+        const f32 z = terrain.settings().world_size_z() * 0.5f;
+        const f32 ground = terrain.height_at_world(x, z);
+        CrawlerExcavator machine(physics, terrain, terrain_sync,
+                                 Vec3(x, ground + 0.80f, z));
+        REQUIRE(machine.valid());
 
-    constexpr f32 dt = 1.0f / 60.0f;
-    for (u32 step = 0; step < 180; ++step) {
-        machine.before_physics_step(dt);
-        physics.step();
-        machine.after_physics_step(dt);
-    }
+        constexpr f32 dt = 1.0f / 60.0f;
+        const auto step_once = [&]() {
+            machine.before_physics_step(dt);
+            physics.step();
+            machine.after_physics_step(dt);
+        };
+        const auto heading = [&]() {
+            const Vec3 forward = glm::normalize(
+                physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f));
+            return std::atan2(forward.x, forward.z);
+        };
+        const auto settle = [&](u32 steps) {
+            machine.set_drive_controls(TrackedVehicleControls{0.0f, 0.0f, 0.0f});
+            for (u32 i = 0; i < steps; ++i) step_once();
+        };
 
-    const Vec3 forward_before =
-        physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
-    const Vec3 right_before = glm::normalize(
-        glm::cross(forward_before, Vec3(0.0f, 1.0f, 0.0f)));
-    machine.set_drive_controls(TrackedVehicleControls{0.0f, 0.9f, 0.0f});
-    for (u32 step = 0; step < 150; ++step) {
-        machine.before_physics_step(dt);
-        physics.step();
-        machine.after_physics_step(dt);
-    }
-    const Vec3 forward_after =
-        physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
-    CHECK(glm::dot(forward_after, right_before) > 0.03f);
+        settle(180);
+        const Vec3 start_position = physics.get_transform(machine.chassis()).position;
+        const f32 heading_before = heading();
 
-    const Vec3 left_after = -glm::normalize(
-        glm::cross(forward_after, Vec3(0.0f, 1.0f, 0.0f)));
-    machine.set_drive_controls(TrackedVehicleControls{0.0f, -0.9f, 0.0f});
-    for (u32 step = 0; step < 150; ++step) {
-        machine.before_physics_step(dt);
-        physics.step();
-        machine.after_physics_step(dt);
-    }
-    const Vec3 forward_left =
-        physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
-    CHECK(glm::dot(forward_left, left_after) > 0.03f);
+        // Half a second of pure steering with no throttle: a pivot turn.
+        machine.set_drive_controls(TrackedVehicleControls{0.0f, steering, 0.0f});
+        for (u32 i = 0; i < 30; ++i) step_once();
+
+        const f32 turned = heading() - heading_before;
+        const Vec3 travelled = physics.get_transform(machine.chassis()).position - start_position;
+        return std::pair<f32, f32>(turned, glm::length(Vec3(travelled.x, 0.0f, travelled.z)));
+    };
+
+    // Positive steering is driver-right: the heading yaw decreases in this basis.
+    const auto right_turn = pivot_turn(0.9f);
+    REQUIRE(right_turn.first < -0.09f);   // more than ~5 degrees of yaw
+    // Negative steering is the exact mirror.
+    const auto left_turn = pivot_turn(-0.9f);
+    REQUIRE(left_turn.first > 0.09f);
+    // Opposing input really is opposing, not two arbitrary amounts.
+    REQUIRE(left_turn.first == Approx(-right_turn.first).margin(0.05f));
+    // A pivot rotates in place: neither direction should drive the machine away.
+    REQUIRE(right_turn.second < 1.0f);
+    REQUIRE(left_turn.second < 1.0f);
 }
 
 TEST_CASE("a loaded bucket can move upward out of soil and emits visible soil clumps",

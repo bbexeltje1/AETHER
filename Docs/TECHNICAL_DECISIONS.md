@@ -739,3 +739,41 @@ with the first burn larger than the second, the apoapsis speed below the target
 circular speed (which is what forces a second prograde burn), the semi-major axis
 equal to the mean radius, and a coast time near 19 000 s. A second case pins the
 rejections, plus the monotonicity that a 100 km raise costs less than a GSO raise.
+
+---
+
+## ADR-0032 — Tracked steering follows Jolt's own sample, and D turns right
+
+**Decision.** `TrackedVehicle::set_controls` maps driver input to Jolt ratios exactly
+as Jolt's tracked-vehicle sample does (`Samples/Tests/Vehicle/TankTest.cpp`,
+Jolt 5.7): both ratios default to 1.0 and are multipliers, steering at speed scales
+the inside track to 0.6, and a pivot turn uses full forward input with one track at
+-1.0. Positive steering is the driver's right, so it reverses the track on the
+driver's right side, which in this chassis is Jolt's *right* track (the one at -X).
+
+**Why.** Three separate defects were hiding in eleven lines.
+
+The pivot branch set `forward = 0.35`, which starved the engine exactly when a pivot
+needs torque; Jolt's sample uses 1.0. Positive steering was applied to Jolt's *left*
+track, so pressing D turned the machine left — visible in any live session, and the
+reason the steering test had to be read carefully before it could be trusted.
+
+The test itself was also wrong. It dotted the final heading against a side vector
+after 2.5 s, but a held pivot spins continuously (measured: 14 degrees in the first
+0.5 s, 100 degrees by 2.5 s), so the dot product changed sign purely because the
+chassis had rotated past 90 degrees. The old threshold of 0.03 encoded a heading
+that only holds at one particular time. It now measures the direction of the first
+half second of rotation and asserts that the two directions are mirror images and
+that both pivot in place.
+
+**Correcting the record.** This failure was previously reported as pre-existing and
+unexplained, inherited from `e3b0a34` and "tracked separately". It was neither
+unrelated nor unfixable: it was a real input-mapping bug with a real user-visible
+consequence. It is fixed at the source, and the test was rewritten to assert
+behaviour rather than a number that happened to hold once.
+
+**Verification.** A diagnostic linked against the real engine (not the test) prints
+the chassis forward axis before and after 30 steps of pure steering: positive
+steering now yaws toward the driver's right (dot with the driver-right vector
++0.254, previously -0.245). `AetherTests_Game` passes all 165 cases / 6 933
+assertions, every suite is green, and `--selftest` passes.

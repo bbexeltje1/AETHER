@@ -38,7 +38,7 @@ runners as well as locally. See `RENDERING.md`.
 | `AetherTests_Game` | 165 | electrical network rules, weather and time of day, terrain generation/deformation/materials/persistence, outpost layout and validation, outpost wiring, prop mesh generation, mesh sharing, power-state tinting, a real frame render |
 | `AetherTests_Renderer` | 53 | framebuffer and depth buffer, planetary projection depth convention, Vulkan vertex layout, per-body surface sampler contract, PNG round trip and corrupt input, device lifecycle, frustum and back-face culling, depth order, lighting response, fog and extinction, sky gradient, sRGB conversions, debug lines/AABBs, scene rendering, determinism, perf timing, supersample resolve and output size |
 
-Totals: **509 cases, 209 611 assertions**, well under a second on 2 cores. The only current failure is the pre-existing `crawler differential steering pivots the chassis on A and D input` threshold case inherited from base commit `e3b0a34`; it is unrelated to the planetary work and is tracked separately.
+Totals: **509 cases, 209 615 assertions**, well under a second on 2 cores. Every suite passes on this branch, including `AetherTests_Game`. The crawler steering case that failed from base commit `e3b0a34` is fixed: the controller was feeding a reduced throttle for a pivot turn and mapping positive steering onto Jolt's left track, so D turned the machine left. See ADR-0032.
 
 ## What "a real test" means here
 

@@ -1941,15 +1941,47 @@ void TrackedVehicle::set_controls(const TrackedVehicleControls& controls) {
     const f32 brake = std::clamp(
         std::isfinite(controls.brake) ? controls.brake : 0.0f, 0.0f, 1.0f);
 
+    // Mapping taken verbatim from Jolt's own tracked-vehicle sample
+    // (Samples/Tests/Vehicle/TankTest.cpp, Jolt 5.7). The ratios are *extra
+    // multipliers* on each track's rotation rate and default to 1.0, so steering
+    // scales one side down rather than driving one side up. A pivot turn needs
+    // full forward input with one track negated - feeding a reduced throttle here
+    // starves the engine and the machine creeps round instead of pivoting.
+    constexpr f32 kSteeredTrackRatio = 0.6f;
+    // Above this speed the tracked vehicle steers rather than pivot turning.
+    constexpr f32 kMaxPivotTurnSpeed = 1.0f;
+
     f32 forward = throttle;
-    f32 left_ratio = 1.0f + steering;
-    f32 right_ratio = 1.0f - steering;
-    if (std::abs(throttle) < 0.02f && std::abs(steering) > 0.02f) {
-        // Counter-rotating tracks pivot the machine around its centre. Jolt
-        // requires a nonzero drive input for the engine to deliver torque.
-        forward = 0.35f;
-        left_ratio = steering > 0.0f ? 1.0f : -1.0f;
-        right_ratio = -left_ratio;
+    f32 left_ratio = 1.0f;
+    f32 right_ratio = 1.0f;
+    if (std::abs(steering) > 0.02f) {
+        // Chassis speed along its own forward axis, as the sample computes it.
+        const Vec3 velocity_world = impl_->world->get_linear_velocity(impl_->chassis_id);
+        const Vec3 orientation = impl_->world->get_transform(impl_->chassis_id).rotation *
+                                 Vec3(0.0f, 0.0f, 1.0f);
+        const f32 forward_speed = glm::dot(velocity_world, orientation);
+        if (std::abs(forward) < 0.02f && std::abs(forward_speed) < kMaxPivotTurnSpeed) {
+            // Pivot turn: counter-rotating tracks. Jolt asserts ratios are nonzero
+            // and needs drive input for the engine to deliver torque, so the full
+            // input value is used exactly as the sample does.
+            forward = 1.0f;
+            // Positive steering is driver-right, so the driver-right track is the
+            // one that reverses. In this chassis the Jolt *right* track is the one
+            // lying at -X, which is the driver's right when facing +Z (the camera
+            // basis defines right as cross(forward, up), which is -X there). Mapping
+            // positive steering onto Jolt's left ratio, as an earlier revision did,
+            // made D turn the machine left.
+            if (steering > 0.0f) {
+                right_ratio = -1.0f;
+            } else {
+                left_ratio = -1.0f;
+            }
+        } else if (steering > 0.0f) {
+            // Steering while rolling: slow the inside track, keep the outside one.
+            right_ratio = kSteeredTrackRatio;
+        } else {
+            left_ratio = kSteeredTrackRatio;
+        }
     }
     left_ratio = std::clamp(left_ratio, -1.0f, 1.0f);
     right_ratio = std::clamp(right_ratio, -1.0f, 1.0f);
