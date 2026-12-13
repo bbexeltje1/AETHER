@@ -203,7 +203,7 @@ before it is compensated for by hand.
 
 ## ADR-0013 — Planetary sandbox direction and Vulkan renderer path
 
-**Status: Accepted for the new product direction; implementation pending.**
+**Status: Accepted. Spatial/celestial/LOD foundation and the first Vulkan terrain slice are implemented; gameplay gates remain open.**
 
 **Decision.** The product target is a grounded-sci-fi sandbox spanning a first-release star system, with assisted space travel, landing, mining/digging, and construction. Preserve useful tested AETHER systems. Introduce a separate SDL3/Vulkan app path, using volk, VMA, and Dear ImGui where the runtime is available, without removing or breaking the headless software-rendered target during the migration. Use spherical heightfield terrain for the broad planet and bounded editable local volumes for caves and excavation. Start single-player, but keep stable IDs and save boundaries suitable for possible future server authority.
 
@@ -212,3 +212,68 @@ before it is compensated for by hand.
 **Costs / constraints.** The full product is much larger than the current project. Windows/Linux GPU testing is mandatory for the renderer gate; a headless CI build cannot certify swapchain presentation, visual quality, or driver stability. Do not report those checks as passed unless run on suitable hardware. The new direction replaces the previous ADR-0011 planned backend choice (SDL3 + bgfx) for the planetary product; the existing software renderer remains a valid deterministic test/render path.
 
 **References.** [Docs/PLANETARY_SANDBOX.md](PLANETARY_SANDBOX.md) records the product definition, architecture boundaries, gates, verification criteria, and migration notes.
+
+---
+
+## ADR-0014 — Celestial state is analytic and 64-bit; bodies own local patch frames
+
+**Decision.** Star/planet/moon state comes from an analytic circular-orbit tree
+(`CelestialSystem`) evaluated as a pure function of simulation time. Positions and
+orientations are `DVec3`/`DQuat`; terrain patches store body-local double vertices
+and a body id. Render-time world origins are reconstructed as
+`body_position + body_rotation * patch_origin_body` in double, then narrowed only
+after subtracting the camera origin.
+
+**Why.** A pure function eliminates integration drift, makes save/load a clock plus
+definitions, and lets a moon trip reuse one continuous coordinate path instead of a
+scene load. Body-local patches mean rotation and orbit cost one quaternion push
+constant plus a uniform update; they never trigger vertex re-uploads. The rule
+"subtract in double, narrow last" keeps float precision where it matters.
+
+**Cost.** Circular orbits are not a general n-body simulation. Axial precession,
+perturbations, and non-spherical gravity are future work. The camera in the sandbox
+is still world-anchored, so long time scales move the ground under a landed camera;
+tying the camera to a `LocalFrame` is the next integration step.
+
+**Tests.** `CelestialMathTests`, `LocalFrameTests`, and `CelestialSystemTests` pin
+round-trips, 1 AU precision, tidal locking, sun direction, and body-relative
+positions.
+
+---
+
+## ADR-0015 — LOD culling is opt-in and conservative; refinement is hysteretic
+
+**Decision.** `PlanetLodSelector` keeps its original all-six-faces behaviour by
+default. Frustum and horizon culling are explicit flags. A patch is rejected only
+when it is clearly outside the frustum or clearly below the orbital horizon, with a
+configurable angular margin. `PlanetLodState` makes previously selected leaves more
+expensive to refine (`refine_threshold_scale`).
+
+**Why.** Culling in a quadtree selector can create holes if it is wrong, and the
+patch cache treats missing requests as "not resident". Conservative tests plus a
+margin preserve coverage. Hysteresis prevents level flicker from sub-pixel error
+changes and makes selection deterministic frame to frame.
+
+**Cost.** More state per body and slightly coarser LOD at grazing angles. That is
+preferable to visible holes or shimmering.
+
+---
+
+## ADR-0016 — Sky and sun are a direction-locked pass, not fog
+
+**Decision.** A full-screen `Sky` pass reconstructs the view ray from the inverse
+view-projection matrix and shades a deterministic star field plus a sun disk whose
+angular radius is `star_radius / orbit_radius`. The same solved sun direction lights
+terrain. Patch draw order is far-to-near until the render pass gains a depth
+attachment.
+
+**Why.** The sky must not slide when the camera translates, and the sun must be an
+actual resolved body direction rather than a hard-coded vector. Reconstructing from
+the shared projection keeps the sky aligned with terrain under Vulkan's Y-flipped
+framebuffer convention. Painter sorting is a correct, testable stopgap for a convex
+planet and avoids changing the ImGui-owned render pass in the same step as the
+celestial refactor.
+
+**Cost.** Stars are procedural, not catalog data; there is no atmospheric scattering,
+twilight, or planetary shadow on the sky yet. A real depth attachment and
+atmospheric pass are scheduled next.

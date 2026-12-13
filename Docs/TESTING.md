@@ -32,13 +32,13 @@ runners as well as locally. See `RENDERING.md`.
 
 | Suite | Cases | Covers |
 |---|---|---|
-| `AetherTests_Core` | 36 | logging (levels, sinks, ring buffer, filtering), clocks and fixed-step accumulator, JSON config accessors and error paths, math (transform, AABB, ray, frustum, camera) |
-| `AetherTests_Assets` | 66 | `MeshBuilder` invariants, ~40 procedural generators, triangle budgets, collision descriptions, mesh validation, determinism |
-| `AetherTests_Physics` | 38 | gravity with configurable g, resting contact heights, sleep, layers, sensors, raycasts, overlaps, contacts, kinematic doors/elevators, interpolation, perf stats |
-| `AetherTests_Game` | 105 | electrical network rules, weather and time of day, terrain generation/deformation/materials/persistence, outpost layout and validation, outpost wiring, prop mesh generation, mesh sharing, power-state tinting, a real frame render |
-| `AetherTests_Renderer` | 41 | framebuffer and depth buffer, PNG round trip and corrupt input, device lifecycle, frustum and back-face culling, depth order, lighting response, fog and extinction, sky gradient, sRGB conversions, debug lines/AABBs, scene rendering, determinism, perf timing, supersample resolve and output size |
+| `AetherTests_Core` | 109 | logging, clocks/fixed-step, JSON config, math (transform, AABB, ray, frustum, camera), 64-bit celestial math, local frames, celestial body tree, planetary LOD/culling/hysteresis, patch cache and streamer |
+| `AetherTests_Assets` | 67 | `MeshBuilder` invariants, ~40 procedural generators, triangle budgets, collision descriptions, mesh validation, determinism |
+| `AetherTests_Physics` | 62 | gravity with configurable g, resting contact heights, sleep, layers, sensors, raycasts, overlaps, contacts, kinematic doors/elevators, interpolation, perf stats |
+| `AetherTests_Game` | 165 | electrical network rules, weather and time of day, terrain generation/deformation/materials/persistence, outpost layout and validation, outpost wiring, prop mesh generation, mesh sharing, power-state tinting, a real frame render |
+| `AetherTests_Renderer` | 45 | framebuffer and depth buffer, PNG round trip and corrupt input, device lifecycle, frustum and back-face culling, depth order, lighting response, fog and extinction, sky gradient, sRGB conversions, debug lines/AABBs, scene rendering, determinism, perf timing, supersample resolve and output size |
 
-Totals: **286 cases, 68 792 assertions**, ~0.35 s on 2 cores.
+Totals: **448 cases, 77 825 assertions**, well under a second on 2 cores. The only current failure is the pre-existing `crawler differential steering pivots the chassis on A and D input` threshold case inherited from base commit `e3b0a34`; it is unrelated to the planetary work and is tracked separately.
 
 ## What "a real test" means here
 

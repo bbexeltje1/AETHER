@@ -232,6 +232,15 @@ public:
     /// Kinematic target for doors, elevators, robotic arms.
     void set_kinematic_target(BodyId id, const Transform& target, f32 duration_seconds);
 
+    /// Translates every body, character and heightfield by `delta_m` in the
+    /// local simulation frame. This is the physics half of an origin rebase:
+    /// call it with the same shift the `LocalFrame` applied, between steps.
+    ///
+    /// Velocities are unchanged by a pure translation. World-anchored hinge
+    /// constraints are rebuilt at their shifted anchor so they remain valid.
+    /// Returns false for non-finite or float-unrepresentable shifts.
+    bool shift_world(const DVec3& delta_m);
+
     // -- simulation ---------------------------------------------------------
     /// Advances the world by exactly the configured fixed timestep.
     void step();

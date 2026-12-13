@@ -62,3 +62,18 @@ TEST_CASE("Planet streamer cancels queued requests before dispatch", "[world][st
     REQUIRE(completed.front().key == keep);
     REQUIRE(completed.front().success);
 }
+
+TEST_CASE("Planet streamer honours a caller-chosen patch resolution", "[world][streaming][lod]") {
+    PlanetTerrainSettings settings;
+    settings.seed = 777;
+    PlanetStreamer streamer(settings, 1, 4, 32);
+    const ChunkKey key = stream_key(5);
+    REQUIRE(streamer.request(key, 1) == QueueRequestResult::Accepted);
+    REQUIRE(streamer.dispatch_available() == 1);
+    streamer.wait_idle();
+    const auto completed = streamer.take_completed();
+    REQUIRE(completed.size() == 1);
+    REQUIRE(completed.front().success);
+    REQUIRE(completed.front().patch.resolution == 32);
+    REQUIRE(completed.front().patch.vertices.size() == 33 * 33 + 4 * 33);
+}

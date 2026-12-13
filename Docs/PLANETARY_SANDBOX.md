@@ -1,6 +1,6 @@
 # AETHER Planetary Sandbox — Product and Engineering Direction
 
-**Status: approved direction, architecture plan in progress. This is not an implementation-complete claim.**
+**Status: approved direction. The spatial/celestial/LOD foundation and the first GPU terrain slice are implemented and tested; the editable-volume and gameplay gates remain open.**
 
 This document supersedes the outpost-only product goal where it conflicts. It does not discard existing tested code: each module must be assessed and retained only when its behavior, coordinate assumptions, and performance model suit the new game.
 
@@ -46,12 +46,12 @@ The renderer must progress from a verified SDL3/Vulkan window and minimal mesh t
 
 ### Current implementation status
 
-- **Gate 1 — Not started:** no SDL3/Vulkan application or GPU presentation path exists yet.
-- **Gate 2 — Partial foundation:** `WorldPosition`/`FloatingOrigin`, stable seeded value/fractal noise, cube-face quadtree chunk keys, and a general worker pool are implemented with core tests. The general worker pool has an unbounded FIFO queue; a separate bounded, prioritized, deduplicating chunk-request queue is integrated with a planet-patch streamer that caps dispatched work to worker count and returns completed meshes. Queued work can be canceled; in-flight cancellation currently discards results after generation rather than interrupting CPU work. Planet/body registry, terrain cache/unload policy, and local-frame physics integration remain outstanding.
-- **Gate 3 — CPU reference only:** deterministic spherical height sampling and cube-sphere patch mesh generation with outward winding and shared same-face edge samples exist for tests/reference use. No GPU terrain patch rendering, dynamic LOD selection, atmospheric renderer, or performance gate has been implemented.
+- **Gate 1 — Implemented, runtime verification pending:** an optional `AetherPlanetaryGame` target creates an SDL3 window, Vulkan instance/device/swapchain, VMA allocator, volk loader, and Dear ImGui overlay. Shaders compile through a CMake/glslang target. The target is opt-in (`AETHER_BUILD_PLANETARY_APP=ON`) so headless builds keep working. Real GPU/driver evidence still has to be recorded on Windows and Linux.
+- **Gate 2 — Foundation complete:** `WorldPosition`, `FloatingOrigin`, `DVec3`/`DQuat`/`DTransform`, `LocalFrame`, `CelestialSystem`, stable body/chunk ids, deterministic noise, a bounded prioritized chunk queue, and a cancellation-aware planet streamer exist with 109 core test cases. `PhysicsWorld::shift_world` rebases Jolt bodies and hinge anchors without activating sleeping bodies. The general worker queue is still FIFO internally; the streaming queue on top of it is bounded and prioritized.
+- **Gate 3 — First GPU slice implemented:** deterministic cube-sphere patches render with camera-relative transforms, per-body double-precision positions and quaternion rotation, view-dependent LOD with optional frustum/horizon culling and hysteresis, a procedural star/sun sky, dynamic sun direction, and separate planet/moon patch caches. The render pass still has no depth attachment, so terrain is painter-sorted far-to-near; atmosphere, clouds, shadows, and GPU-driven vegetation are not implemented.
 - **Gates 4–8 — Not started:** no hybrid editable volumes, spacecraft loop, new mining/building game systems, or planetary persistence have been implemented.
 
-This status is deliberately separate from the legacy outpost test status. The Gate 2 foundation does not satisfy Gate 2 until the remaining listed systems and acceptance tests are complete.
+This status is deliberately separate from the legacy outpost test status. The GPU slice proves the coordinate/LOD/celestial architecture; it does not by itself satisfy the landable-volume or gameplay gates.
 
 ### Gate 1 — Platform and Vulkan vertical slice
 
@@ -72,6 +72,8 @@ This status is deliberately separate from the legacy outpost test status. The Ga
 
 - Render a seeded spherical body from distant view to local terrain using a measured, bounded quadtree/patch scheme.
 - Establish crack-free patch edges, screen-space LOD policy, frustum/horizon culling, local camera-relative transforms, and basic atmospheric/solar lighting.
+- Current implementation: skirted patches, 64-bit body-local vertices with a quaternion push constant, screen-space error selection, opt-in conservative frustum/horizon culling, deterministic hysteresis, a procedural star field with a sized sun disk, and sun direction from the analytic star.
+- Still open: edge stitching/geomorphing, a depth attachment, atmospheric scattering, and measured frame-time evidence.
 - Measure CPU frame time, GPU frame time, memory, visible patches, and streaming latency; do not declare a performance target without reproducible measurements.
 
 ### Gate 4 — Landable region and hybrid editable terrain
@@ -99,6 +101,53 @@ This status is deliberately separate from the legacy outpost test status. The Ga
 
 - Version saves for player, craft, local terrain edits, and constructed objects; atomic writes, corruption handling, migration strategy, and backup/restore tests.
 - Review stable IDs and ownership boundaries for possible authoritative server simulation. This gate does not itself implement multiplayer; implement co-op only after a separate scope and threat-model decision.
+
+## Implemented planetary path
+
+The current code path, from authoritative state to pixels, is:
+
+1. `CelestialSystem` resolves star, planet, and moon state as a pure function of
+   simulation time (positions, orientations, tidal locking, sun direction).
+2. `PlanetLodSelector` chooses body-local cube-sphere leaves from a camera
+   position rotated into the body frame. Culling and hysteresis are opt-in and
+   conservative; `PlanetLodState` makes refinement sticky per body.
+3. `PlanetPatchCache`/`PlanetStreamer` generate bounded, cancellable patches at a
+   caller-chosen resolution. Root patches are uploaded first so the planet is
+   visible immediately; refined siblings replace them atomically.
+4. `VulkanBootstrap` uploads vertices in body-local `float` relative to a double
+   patch origin. At draw time it computes
+   `body_position + body_rotation * patch_origin_body - camera_world` in double,
+   narrows that small remainder, and passes the body quaternion plus sun direction
+   as push constants. No vertex buffer is rebuilt when the body rotates.
+5. `Sky.vert`/`Sky.frag` draw a direction-locked star field and a sun disk sized
+   from `star_radius / orbit_radius`. `PlanetTerrain.vert` rotates positions,
+   normals, and the local up direction; `PlanetTerrain.frag` shades the result.
+6. `PhysicsWorld::shift_world` and `LocalFrame` are the local-physics bridge. A
+   moon trip reuses the same `relative_position` + rebase path; it does not load a
+   new scene.
+
+**Known limits in this slice:** the sandbox render pass has no depth attachment
+(painter order only), the camera is world-anchored rather than a child of the
+local frame, and terrain generation is CPU-side. Those are explicit next steps,
+not hidden assumptions.
+
+## Build and run the planetary slice
+
+The default configure keeps the headless engine and game buildable without a
+Vulkan SDK. To build the GPU sandbox:
+
+```sh
+cmake -S . -B build -G Ninja \
+  -DAETHER_BUILD_PLANETARY_APP=ON \
+  -DAETHER_BUILD_GAME=OFF
+cmake --build build --target AetherPlanetaryGame
+./build/bin/AetherPlanetaryGame
+```
+
+Requirements: Vulkan development headers/loader, a Vulkan-capable driver, SDL3
+(fetched and pinned by CMake), and `glslangValidator` on `PATH` or supplied by the
+Vulkan SDK. The target compiles `PlanetTerrain.vert`, `PlanetTerrain.frag`,
+`Sky.vert`, and `Sky.frag` to SPIR-V as part of the build.
 
 ## Verification rules
 

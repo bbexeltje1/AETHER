@@ -62,3 +62,50 @@ TEST_CASE("patch cache falls back to six roots when desired detail exceeds its b
     REQUIRE(cache.desired_count() == 6);
     REQUIRE(cache.capacity() == 6);
 }
+
+TEST_CASE("separate caches keep a planet and moon body independent", "[world][streaming][celestial][lod]") {
+    PlanetTerrainSettings planet_settings;
+    planet_settings.radius_m = 6'371'000.0;
+    planet_settings.relief_m = 9'000.0;
+    planet_settings.seed = 11;
+    PlanetTerrainSettings moon_settings;
+    moon_settings.radius_m = 1'737'400.0;
+    moon_settings.relief_m = 9'000.0;
+    moon_settings.seed = 22;
+
+    PlanetStreamer planet_streamer(planet_settings, 1, 32, 32);
+    PlanetStreamer moon_streamer(moon_settings, 1, 32, 24);
+    PlanetPatchCache planet_cache(32);
+    PlanetPatchCache moon_cache(32);
+
+    std::vector<ChunkKey> planet_roots;
+    std::vector<ChunkKey> moon_roots;
+    for (u8 face = 0; face < 6; ++face) {
+        const auto planet = ChunkKey::make(101, static_cast<CubeFace>(face), 0, 0, 0);
+        const auto moon = ChunkKey::make(202, static_cast<CubeFace>(face), 0, 0, 0);
+        REQUIRE(planet);
+        REQUIRE(moon);
+        planet_roots.push_back(*planet);
+        moon_roots.push_back(*moon);
+    }
+
+    for (int pass = 0; pass < 8; ++pass) {
+        planet_cache.update(planet_roots, planet_streamer);
+        moon_cache.update(moon_roots, moon_streamer);
+        planet_cache.dispatch(planet_streamer);
+        moon_cache.dispatch(moon_streamer);
+        planet_streamer.wait_idle();
+        moon_streamer.wait_idle();
+    }
+    planet_cache.update(planet_roots, planet_streamer);
+    moon_cache.update(moon_roots, moon_streamer);
+
+    const auto planet_visible = planet_cache.visible_patches();
+    const auto moon_visible = moon_cache.visible_patches();
+    REQUIRE(planet_visible.size() == 6);
+    REQUIRE(moon_visible.size() == 6);
+    for (const PlanetPatch* patch : planet_visible) REQUIRE(patch->key.body_id == 101);
+    for (const PlanetPatch* patch : moon_visible) REQUIRE(patch->key.body_id == 202);
+    REQUIRE(planet_visible.front()->resolution == 32);
+    REQUIRE(moon_visible.front()->resolution == 24);
+}

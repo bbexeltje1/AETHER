@@ -7,6 +7,7 @@
 #include <Aether/Physics/PhysicsWorld.h>
 #include <Aether/Assets/MeshBuilder.h>
 #include <Aether/Renderer/SceneRenderer.h>
+#include <Aether/World/LocalFrame.h>
 #include <Aether/Core/Config.h>
 #include <Aether/Core/Controls.h>
 #include "RuntimeAudio.h"
@@ -28,6 +29,15 @@
 using namespace aether;
 using namespace aether::game;
 using namespace aether::render;
+
+/// The local simulation is always +Y up, so local gravity is simply -Y. Sourcing
+/// it from LocalFrame keeps the sign convention in one place and makes the
+/// switch to a per-body surface gravity a data change, not a code change.
+Vec3 local_gravity_vector(f32 surface_gravity_m_s2 = 9.81f) {
+    const DVec3 gravity = LocalFrame{}.local_gravity(surface_gravity_m_s2);
+    return Vec3(static_cast<f32>(gravity.x), static_cast<f32>(gravity.y),
+                static_cast<f32>(gravity.z));
+}
 
 namespace {
 constexpr int kWidth = 1120;
@@ -492,7 +502,7 @@ struct Challenge {
 
     static PhysicsWorldSettings make_physics_settings() {
         PhysicsWorldSettings settings;
-        settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+        settings.gravity = local_gravity_vector();
         settings.fixed_timestep = 1.0f / 60.0f;
         return settings;
     }

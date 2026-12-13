@@ -159,13 +159,19 @@ FrameResult SceneRenderer::render_frame(const CameraParams& camera,
     for (const SceneInstance& instance : instances) {
         const MeshData* source = mesh(instance.mesh);
         if (source == nullptr) continue;
-        items.push_back(RenderItem{source, instance.transform, instance.tint, true});
+        RenderItem item{source, instance.transform, instance.tint, true};
+        item.position_world_m = instance.position_world_m;
+        item.use_world_position = instance.use_world_position;
+        items.push_back(item);
         ++result.instances_drawn;
     }
     for (const TerrainDraw& chunk : terrain) {
         const MeshData* source = mesh(chunk.mesh);
         if (source == nullptr) continue;
-        items.push_back(RenderItem{source, chunk.transform, Vec4(1.0f), true});
+        RenderItem item{source, chunk.transform, Vec4(1.0f), true};
+        item.position_world_m = chunk.position_world_m;
+        item.use_world_position = chunk.use_world_position;
+        items.push_back(item);
         ++result.terrain_chunks_drawn;
     }
 

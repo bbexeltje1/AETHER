@@ -62,6 +62,15 @@ struct WorldPosition {
         return true;
     }
 
+    /// Absolute position in metres. This is a convenience for double-precision
+    /// celestial math; it is only exact while the result is representable in a
+    /// double, which is true for any star-system-scale distance.
+    DVec3 to_meters() const {
+        return DVec3(static_cast<f64>(sector.x), static_cast<f64>(sector.y),
+                     static_cast<f64>(sector.z)) * kSectorSizeM +
+               offset_m;
+    }
+
     /// Build a canonical world position from absolute metres. Values too large
     /// to fit sector coordinates are rejected rather than silently wrapped.
     static bool from_meters(const DVec3& meters, WorldPosition& out) {

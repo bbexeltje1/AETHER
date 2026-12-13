@@ -1,127 +1,373 @@
 #include <Aether/Renderer/VulkanBootstrap.h>
+#include <Aether/World/CelestialSystem.h>
 #include <Aether/World/PlanetLodSelector.h>
 #include <Aether/World/PlanetPatchCache.h>
 #include <Aether/World/PlanetPatch.h>
 
 #include "imgui.h"
 
-#include <cstdio>
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
-static aether::render::VulkanTerrainPatch make_gpu_patch(
-    const aether::world::PlanetPatch& patch, double relief_m) {
+namespace {
+
+using aether::DVec3;
+using aether::DQuat;
+using aether::ObjectId;
+using aether::world::CelestialBodyDefinition;
+using aether::world::CelestialBodyKind;
+using aether::world::CelestialSystem;
+using aether::world::ChunkKey;
+using aether::world::CubeFace;
+using aether::world::PlanetLodSelector;
+using aether::world::PlanetLodState;
+using aether::world::PlanetLodView;
+using aether::world::PlanetPatch;
+using aether::world::PlanetPatchBuilder;
+using aether::world::PlanetPatchCache;
+using aether::world::PlanetStreamer;
+using aether::world::PlanetTerrainSettings;
+
+constexpr ObjectId kStarId = 1;
+constexpr ObjectId kPlanetId = 2;
+constexpr ObjectId kMoonId = 3;
+constexpr double kPi = 3.14159265358979323846;
+
+// A 64-bit stable id for a GPU patch. ChunkKey already includes the body id,
+// but mixing it again keeps ids distinct even if a caller reuses a key with a
+// different owner by mistake.
+std::uint64_t patch_id(ObjectId body, const ChunkKey& key) {
+    std::uint64_t x = key.stable_hash() ^ (body * 0x9E3779B97F4A7C15ULL);
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x == 0 ? 1 : x;
+}
+
+aether::render::VulkanCelestialTransform to_render_transform(
+    const aether::world::CelestialBodyState& state) {
+    aether::render::VulkanCelestialTransform transform;
+    transform.id = state.id;
+    transform.position_world_m = {state.position_m.x, state.position_m.y, state.position_m.z};
+    transform.rotation_xyzw = {state.orientation.x, state.orientation.y,
+                               state.orientation.z, state.orientation.w};
+    transform.radius_m = state.radius_m;
+    transform.relief_m = state.relief_m;
+    return transform;
+}
+
+aether::render::VulkanTerrainPatch make_gpu_patch(
+    const PlanetPatch& patch, double relief_m, ObjectId body) {
     aether::render::VulkanTerrainPatch gpu;
-    gpu.id = patch.key.stable_hash();
+    gpu.id = patch_id(body, patch.key);
+    gpu.body_id = body;
     if (patch.vertices.empty()) return gpu;
-    const aether::DVec3 origin = patch.vertices.front().position_m;
-    gpu.origin_world_m = {origin.x, origin.y, origin.z};
+    const DVec3 origin = patch.vertices.front().position_m;
+    gpu.origin_body_m = {origin.x, origin.y, origin.z};
     gpu.vertices.reserve(patch.vertices.size());
+    const double safe_relief = std::max(relief_m, 1.0);
     for (const auto& vertex : patch.vertices) {
-        const aether::DVec3 local = vertex.position_m - origin;
+        // Vertices are stored body-local and in double until this narrowing.
+        const DVec3 local = vertex.position_m - origin;
         gpu.vertices.push_back({
-            {static_cast<float>(local.x), static_cast<float>(local.y), static_cast<float>(local.z)},
+            {static_cast<float>(local.x), static_cast<float>(local.y),
+             static_cast<float>(local.z)},
             {static_cast<float>(vertex.normal.x), static_cast<float>(vertex.normal.y),
              static_cast<float>(vertex.normal.z)},
             {static_cast<float>(vertex.direction.x), static_cast<float>(vertex.direction.y),
              static_cast<float>(vertex.direction.z)},
-            static_cast<float>(vertex.height_m / relief_m)});
+            static_cast<float>(vertex.height_m / safe_relief)});
     }
     gpu.indices = patch.indices;
     return gpu;
 }
 
-int main() {
-    aether::world::PlanetTerrainSettings settings;
-    settings.radius_m = 1'737'400.0;
-    settings.relief_m = 9'000.0;
-    settings.seed = 0xA37E2ULL;
+struct BodyRuntime {
+    ObjectId id = aether::kInvalidObjectId;
+    PlanetTerrainSettings terrain;
+    PlanetStreamer streamer;
+    PlanetPatchCache cache;
+    PlanetLodState lod_state;
 
-    const auto root = aether::world::ChunkKey::make(
-        1, aether::world::CubeFace::PositiveZ, 0, 0, 0);
-    aether::world::PlanetPatch patch;
-    if (!root || !aether::world::PlanetPatchBuilder::build(settings, *root, 32, patch)) {
-        std::fprintf(stderr, "Failed to build the deterministic planetary reference patch.\n");
+    BodyRuntime(ObjectId body, PlanetTerrainSettings settings, std::size_t worker_count,
+                std::size_t cache_capacity, std::uint32_t patch_resolution)
+        : id(body), terrain(settings),
+          streamer(settings, worker_count, 512, patch_resolution),
+          cache(cache_capacity) {}
+};
+
+DVec3 camera_forward_world(const aether::render::VulkanCameraState& camera) {
+    const double cp = std::cos(camera.pitch_radians);
+    return DVec3(std::sin(camera.yaw_radians) * cp,
+                 std::sin(camera.pitch_radians),
+                 -std::cos(camera.yaw_radians) * cp);
+}
+
+DVec3 camera_up_world(const DVec3& forward) {
+    DVec3 right = glm::cross(forward, DVec3(0.0, 1.0, 0.0));
+    const double length = glm::length(right);
+    if (!(length > 1e-9)) right = DVec3(1.0, 0.0, 0.0);
+    else right /= length;
+    return glm::normalize(glm::cross(right, forward));
+}
+
+bool build_roots(const PlanetTerrainSettings& settings, ObjectId body,
+                 std::uint32_t resolution,
+                 std::vector<aether::render::VulkanTerrainPatch>& out) {
+    for (unsigned face = 0; face < 6; ++face) {
+        const auto key = ChunkKey::make(body, static_cast<CubeFace>(face), 0, 0, 0);
+        PlanetPatch patch;
+        if (!key || !PlanetPatchBuilder::build(settings, *key, resolution, patch, true)) {
+            std::fprintf(stderr, "Failed to build root patch for body %llu face %u.\n",
+                         static_cast<unsigned long long>(body), face);
+            return false;
+        }
+        out.push_back(make_gpu_patch(patch, settings.relief_m, body));
+    }
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    CelestialSystem celestial;
+
+    CelestialBodyDefinition star;
+    star.id = kStarId;
+    star.kind = CelestialBodyKind::Star;
+    star.name = "Helios";
+    star.radius_m = 696'340'000.0;
+    star.relief_m = 0.0;
+    star.rotation_period_s = 2'000'000.0;
+    star.rotation_axis = DVec3(0.0, 1.0, 0.0);
+
+    CelestialBodyDefinition planet;
+    planet.id = kPlanetId;
+    planet.parent = kStarId;
+    planet.kind = CelestialBodyKind::Planet;
+    planet.name = "Terra";
+    planet.radius_m = 6'371'000.0;
+    planet.relief_m = 9'000.0;
+    planet.seed = 0xA37E2ULL;
+    planet.rotation_period_s = 86'164.0;
+    planet.rotation_axis = DVec3(0.0, 1.0, 0.0);
+    planet.axial_tilt_rad = 0.408;  // 23.4 degrees
+    planet.orbit_radius_m = 1.496e11;
+    // Deliberately slow: the sandbox camera is world-anchored, so a fast
+    // revolution would slide the planet out of the frame. Spin and the moon
+    // still move at realistic rates.
+    planet.orbit_period_s = 3.0e9;
+    planet.orbit_phase_rad = -kPi * 0.5;
+    planet.orbit_inclination_rad = 0.017;
+
+    CelestialBodyDefinition moon;
+    moon.id = kMoonId;
+    moon.parent = kPlanetId;
+    moon.kind = CelestialBodyKind::Moon;
+    moon.name = "Luna";
+    moon.radius_m = 1'737'400.0;
+    moon.relief_m = 9'000.0;
+    moon.seed = 0x51E1ULL;
+    moon.rotation_axis = DVec3(0.0, 1.0, 0.0);
+    moon.tidally_locked = true;
+    moon.orbit_radius_m = 75'000'000.0;
+    moon.orbit_period_s = 200'000.0;
+    moon.orbit_phase_rad = -1.2;
+    moon.orbit_inclination_rad = 0.09;
+
+    for (const auto* definition : {&star, &planet, &moon}) {
+        std::string error;
+        if (!celestial.add_body(*definition, &error)) {
+            std::fprintf(stderr, "Celestial body '%s' rejected: %s\n",
+                         definition->name.c_str(), error.c_str());
+            return 1;
+        }
+    }
+
+    PlanetTerrainSettings planet_settings;
+    planet_settings.radius_m = planet.radius_m;
+    planet_settings.relief_m = planet.relief_m;
+    planet_settings.seed = planet.seed;
+
+    PlanetTerrainSettings moon_settings;
+    moon_settings.radius_m = moon.radius_m;
+    moon_settings.relief_m = moon.relief_m;
+    moon_settings.seed = moon.seed;
+
+    auto planet_runtime = std::make_unique<BodyRuntime>(kPlanetId, planet_settings, 2, 320, 64);
+    auto moon_runtime = std::make_unique<BodyRuntime>(kMoonId, moon_settings, 1, 96, 48);
+
+    const auto planet_state_at_start = celestial.state(kPlanetId, 0.0);
+    const auto moon_state_at_start = celestial.state(kMoonId, 0.0);
+    if (!planet_state_at_start || !moon_state_at_start) {
+        std::fprintf(stderr, "Celestial system failed to resolve its initial state.\n");
         return 1;
     }
 
-    aether::render::VulkanTerrainScene terrain_scene;
-    terrain_scene.planet_radius_m = static_cast<float>(settings.radius_m);
-    terrain_scene.relief_m = static_cast<float>(settings.relief_m);
-    terrain_scene.camera_distance_m = terrain_scene.planet_radius_m + 100'000.0f;
-    const aether::DVec3 camera_start_world(0.0, 0.0, terrain_scene.camera_distance_m);
-    terrain_scene.camera.position_world_m = {camera_start_world.x, camera_start_world.y, camera_start_world.z};
-    for (unsigned face = 0; face < 6; ++face) {
-        const auto key = aether::world::ChunkKey::make(
-            1, static_cast<aether::world::CubeFace>(face), 0, 0, 0);
-        aether::world::PlanetPatch cpu_patch;
-        if (!key || !aether::world::PlanetPatchBuilder::build(settings, *key, 64, cpu_patch, true)) {
-            std::fprintf(stderr, "Failed to build GPU upload patch for cube face %u.\n", face);
-            return 1;
-        }
+    // Four planet radii above the centre: the whole lit hemisphere, the moon
+    // just outside the limb, and enough context to see the planet rotate.
+    const DVec3 camera_start_world =
+        planet_state_at_start->position_m + DVec3(0.0, 0.0, 4.0 * planet.radius_m);
 
-        auto gpu_patch = make_gpu_patch(cpu_patch, settings.relief_m);
-        terrain_scene.patches.push_back(std::move(gpu_patch));
+    aether::render::VulkanTerrainScene terrain_scene;
+    terrain_scene.planet_radius_m = static_cast<float>(planet.radius_m);
+    terrain_scene.relief_m = static_cast<float>(planet.relief_m);
+    terrain_scene.camera_distance_m = static_cast<float>(4.0 * planet.radius_m);
+    terrain_scene.camera.position_world_m = {camera_start_world.x, camera_start_world.y,
+                                             camera_start_world.z};
+    terrain_scene.camera.yaw_radians = 0.0f;
+    terrain_scene.camera.pitch_radians = 0.0f;
+    terrain_scene.sun_color = {1.0f, 0.96f, 0.90f};
+    terrain_scene.sun_intensity = 3.0f;
+    terrain_scene.sun_angular_radius_rad =
+        static_cast<float>(star.radius_m / planet.orbit_radius_m);
+    terrain_scene.bodies = {to_render_transform(*planet_state_at_start),
+                            to_render_transform(*moon_state_at_start)};
+
+    DVec3 sun_direction_at_start(0.0);
+    if (!celestial.sun_direction(kPlanetId, 0.0, sun_direction_at_start)) {
+        std::fprintf(stderr, "Celestial system could not resolve the star direction.\n");
+        return 1;
+    }
+    terrain_scene.sun_direction_world = {sun_direction_at_start.x, sun_direction_at_start.y,
+                                         sun_direction_at_start.z};
+
+    if (!build_roots(planet_settings, kPlanetId, 64, terrain_scene.patches) ||
+        !build_roots(moon_settings, kMoonId, 48, terrain_scene.patches)) {
+        return 1;
     }
 
-    aether::world::PlanetLodView lod_view;
-    lod_view.camera_relative_to_planet_m = camera_start_world;
-    lod_view.max_level = 12;
-    lod_view.max_patches = 128;
-    aether::world::PlanetStreamer streamer(settings, 2, 512);
-    aether::world::PlanetPatchCache patch_cache(256);
+    float time_scale = 120.0f;  // 1 real second = 2 simulated minutes.
+    const auto start_time = std::chrono::steady_clock::now();
 
     return aether::render::run_vulkan_window(
         "AETHER Planetary Sandbox — SDL3 + Vulkan",
         std::move(terrain_scene),
-        [&settings, &patch, &lod_view, &streamer, &patch_cache](
+        [&celestial, &planet_runtime, &moon_runtime, &moon, &time_scale, start_time](
             const aether::render::VulkanFrameStats& stats,
             const aether::render::VulkanCameraState& camera,
             aether::render::VulkanTerrainScene& frame_terrain) {
-            const aether::DVec3 camera_world(camera.position_world_m[0],
-                                              camera.position_world_m[1],
-                                              camera.position_world_m[2]);
-            lod_view.camera_relative_to_planet_m = camera_world;
-            const auto selected_patches = aether::world::PlanetLodSelector::select(1, settings, lod_view);
+            const double real_seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time)
+                    .count();
+            const double simulation_time = real_seconds * static_cast<double>(time_scale);
+            const DVec3 camera_world(camera.position_world_m[0],
+                                     camera.position_world_m[1],
+                                     camera.position_world_m[2]);
+            const DVec3 forward_world = camera_forward_world(camera);
+            const DVec3 up_world = camera_up_world(forward_world);
+
             frame_terrain.camera = camera;
-            patch_cache.update(selected_patches, streamer);
-            for (const auto* resident : patch_cache.visible_patches()) {
-                if (std::find(stats.uploaded_terrain_patch_ids.begin(),
-                              stats.uploaded_terrain_patch_ids.end(), resident->key.stable_hash()) !=
-                    stats.uploaded_terrain_patch_ids.end()) {
-                    patch_cache.mark_uploaded(resident->key);
+            frame_terrain.bodies.clear();
+            frame_terrain.visible_patch_ids.clear();
+
+            const auto planet_state = celestial.state(kPlanetId, simulation_time);
+            const auto moon_state = celestial.state(kMoonId, simulation_time);
+            if (!planet_state || !moon_state) return;
+
+            frame_terrain.bodies.push_back(to_render_transform(*planet_state));
+            frame_terrain.bodies.push_back(to_render_transform(*moon_state));
+
+            DVec3 sun_direction(0.0);
+            if (celestial.sun_direction(kPlanetId, simulation_time, sun_direction)) {
+                frame_terrain.sun_direction_world = {sun_direction.x, sun_direction.y,
+                                                     sun_direction.z};
+            }
+            frame_terrain.planet_radius_m = static_cast<float>(planet_state->radius_m);
+            frame_terrain.relief_m = static_cast<float>(planet_state->relief_m);
+
+            std::size_t selected_total = 0;
+            for (auto* runtime : {planet_runtime.get(), moon_runtime.get()}) {
+                const auto body_state = celestial.state(runtime->id, simulation_time);
+                if (!body_state) continue;
+
+                const DVec3 relative_world = camera_world - body_state->position_m;
+                const DQuat inverse_orientation = glm::conjugate(body_state->orientation);
+
+                PlanetLodView lod_view;
+                lod_view.camera_relative_to_planet_m = inverse_orientation * relative_world;
+                lod_view.vertical_fov_radians = 55.0 * kPi / 180.0;
+                lod_view.viewport_height_px = 1080;
+                lod_view.target_error_px = 2.0;
+                lod_view.max_level = 18;
+                lod_view.max_patches = runtime->id == kPlanetId ? 160 : 64;
+                lod_view.camera_forward = inverse_orientation * forward_world;
+                lod_view.camera_up = inverse_orientation * up_world;
+                lod_view.aspect_ratio = 16.0 / 9.0;
+                lod_view.frustum_culling = true;
+                lod_view.horizon_culling = true;
+                lod_view.horizon_margin_rad = 0.03;
+                lod_view.refine_threshold_scale = 1.15;
+
+                const auto selected =
+                    PlanetLodSelector::select(runtime->id, runtime->terrain, lod_view,
+                                              &runtime->lod_state);
+                selected_total += selected.size();
+                runtime->cache.update(selected, runtime->streamer);
+                runtime->cache.dispatch(runtime->streamer);
+
+                for (const PlanetPatch* pending : runtime->cache.pending_uploads(4)) {
+                    frame_terrain.patches.push_back(
+                        make_gpu_patch(*pending, runtime->terrain.relief_m, runtime->id));
+                    runtime->cache.mark_uploaded(pending->key);
+                }
+
+                for (const PlanetPatch* resident : runtime->cache.visible_patches()) {
+                    frame_terrain.visible_patch_ids.push_back(
+                        patch_id(runtime->id, resident->key));
                 }
             }
-            patch_cache.dispatch(streamer);
-            const auto visible_patches = patch_cache.visible_patches();
-            frame_terrain.visible_patch_ids.reserve(visible_patches.size());
-            for (const auto* resident : visible_patches)
-                frame_terrain.visible_patch_ids.push_back(resident->key.stable_hash());
-            for (const auto* pending : patch_cache.pending_uploads(4))
-                frame_terrain.patches.push_back(make_gpu_patch(*pending, settings.relief_m));
-            ImGui::SetNextWindowSize(ImVec2(460, 350), ImGuiCond_FirstUseEver);
+
+            const double altitude =
+                glm::length(camera_world - planet_state->position_m) - planet_state->radius_m;
+
+            ImGui::SetNextWindowSize(ImVec2(520, 430), ImGuiCond_FirstUseEver);
             ImGui::Begin("AETHER | Planetary Systems");
-            ImGui::Text("SDL3 + Vulkan bootstrap");
+            ImGui::Text("SDL3 + Vulkan | analytic celestial tree");
             ImGui::Separator();
             ImGui::Text("GPU: %s", stats.gpu_name);
             ImGui::Text("Frame: %.2f ms  |  %.1f FPS",
                         stats.frame_time_ms, stats.frames_per_second);
-            ImGui::Text("Reference body radius: %.0f km", settings.radius_m / 1000.0);
-            ImGui::Text("CPU reference patch: %zu vertices, %zu triangles",
-                        patch.vertices.size(), patch.indices.size() / 3);
-            ImGui::Text("Selected quadtree patches: %zu", selected_patches.size());
-            ImGui::Text("Camera radius: %.1f km", glm::length(camera_world) / 1000.0);
-            ImGui::TextWrapped("Controls: hold right mouse and move to look; W/A/S/D move; Q/E descend/ascend; Shift boosts speed.");
-            ImGui::Text("LOD policy: projected geometric error, bounded to %zu patches",
-                        lod_view.max_patches);
-            ImGui::Text("Resident CPU patches: %zu / %zu", patch_cache.resident_count(),
-                        patch_cache.capacity());
-            ImGui::Text("Visible coverage patches: %zu | queued: %zu | active: %zu",
-                        visible_patches.size(), streamer.queued_count(), streamer.in_flight_count());
-            ImGui::Text("Vulkan-resident terrain patches: %zu", visible_patches.size());
-            ImGui::Text("CPU patches awaiting bounded GPU upload: %zu",
-                        patch_cache.pending_uploads(patch_cache.capacity()).size());
-            ImGui::TextWrapped("Vulkan draws a camera-relative cube-sphere patch set. Mesh generation remains deterministic CPU work; shader-based height generation and GPU-driven LOD remain future improvements.");
+            ImGui::Text("Simulation: %.1f s (%.0fx real time)", simulation_time, time_scale);
+            ImGui::SliderFloat("Time scale", &time_scale, 0.0f, 1200.0f, "%.0fx");
+            ImGui::Text("Planet: %s, radius %.0f km, relief %.1f km",
+                        "Terra", planet_state->radius_m / 1000.0,
+                        planet_state->relief_m / 1000.0);
+            ImGui::Text("Moon: %s, orbit %.0f km, tidally locked",
+                        "Luna", moon.orbit_radius_m / 1000.0);
+            ImGui::Text("Altitude above planet datum: %.1f km", altitude / 1000.0);
+            ImGui::Text("Sun direction: (%.3f, %.3f, %.3f)",
+                        frame_terrain.sun_direction_world[0],
+                        frame_terrain.sun_direction_world[1],
+                        frame_terrain.sun_direction_world[2]);
+            ImGui::Text("Selected LOD leaves: %zu | drawn coverage: %llu",
+                        selected_total,
+                        static_cast<unsigned long long>(frame_terrain.visible_patch_ids.size()));
+            ImGui::Text("Planet cache: %zu resident / %zu capacity",
+                        planet_runtime->cache.resident_count(),
+                        planet_runtime->cache.capacity());
+            ImGui::Text("Moon cache: %zu resident / %zu capacity",
+                        moon_runtime->cache.resident_count(),
+                        moon_runtime->cache.capacity());
+            ImGui::Text("Streamer queued: planet %zu | moon %zu",
+                        planet_runtime->streamer.queued_count(),
+                        moon_runtime->streamer.queued_count());
+            ImGui::Separator();
+            ImGui::TextWrapped(
+                "Controls: hold right mouse and move to look; W/A/S/D move; Q/E descend/ascend; "
+                "Shift boosts speed. The planet spins, the moon orbits, and lighting follows the "
+                "solved star direction. Terrain LOD is frustum/horizon culled with hysteresis.");
+            ImGui::TextWrapped(
+                "Precision: all body positions, orientations and patch origins stay in 64-bit; "
+                "only the camera-relative origin is narrowed for the GPU.");
             ImGui::End();
         });
 }

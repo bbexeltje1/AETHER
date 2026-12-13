@@ -26,8 +26,10 @@ struct PlanetChunkResult {
 class PlanetStreamer {
 public:
     PlanetStreamer(PlanetTerrainSettings settings, usize worker_count,
-                   usize request_capacity)
-        : settings_(settings), jobs_(worker_count), requests_(request_capacity) {}
+                   usize request_capacity, u32 patch_resolution = 16)
+        : settings_(settings),
+          patch_resolution_(patch_resolution == 0 ? 16 : patch_resolution),
+          jobs_(worker_count), requests_(request_capacity) {}
 
     PlanetStreamer(const PlanetStreamer&) = delete;
     PlanetStreamer& operator=(const PlanetStreamer&) = delete;
@@ -64,7 +66,7 @@ public:
                 jobs_.submit([this, key = request->key, canceled] {
                     PlanetChunkResult result;
                     result.key = key;
-                    result.success = PlanetPatchBuilder::build(settings_, key, kPatchResolution,
+                    result.success = PlanetPatchBuilder::build(settings_, key, patch_resolution_,
                                                                result.patch, true);
                     std::lock_guard<std::mutex> completion_lock(mutex_);
                     const auto found = in_flight_.find(key);
@@ -104,9 +106,8 @@ public:
     usize worker_count() const { return jobs_.worker_count(); }
 
 private:
-    static constexpr u32 kPatchResolution = 16;
-
     PlanetTerrainSettings settings_;
+    u32 patch_resolution_ = 16;
     JobSystem jobs_;
     ChunkRequestQueue requests_;
     mutable std::mutex mutex_;

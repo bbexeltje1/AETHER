@@ -1050,3 +1050,73 @@ TEST_CASE("A saved frame is the size that was asked for", "[render][resolve][png
     REQUIRE(loaded.height == settings.height);
     std::remove(path.c_str());
 }
+
+// ---------------------------------------------------------------------------
+// Camera-relative / large-world precision
+// ---------------------------------------------------------------------------
+TEST_CASE("Camera-relative rendering is invariant under a 1 AU translation",
+          "[render][precision]") {
+    SoftwareRenderer renderer;
+    std::string error;
+    REQUIRE(renderer.initialize(small_settings(96, 96), &error));
+    const MeshData box = unit_box_mesh();
+
+    DirectionalLight light;
+    SkyLighting sky;
+    FogSettings fog;
+
+    // Local reference frame: eye at (0,0,4), box at the origin.
+    CameraParams local_camera;
+    local_camera.position = Vec3(0.0f, 0.0f, 4.0f);
+    local_camera.target = Vec3(0.0f);
+    RenderItem local_item;
+    local_item.mesh = &box;
+    renderer.render(local_camera, {local_item}, light, sky, fog, local_camera.position);
+    const std::vector<u8> local_pixels = renderer.framebuffer().pixels;
+    const u64 local_triangles = renderer.stats().triangles_rasterized;
+    REQUIRE(local_triangles > 0);
+
+    // The same scene placed at a 1 AU world offset. Absolute coordinates are
+    // double; the renderer must subtract the camera before narrowing to float.
+    constexpr f64 au = 1.495978707e11;
+    const DVec3 box_world(au, -au * 0.5, au * 0.25);
+    CameraParams world_camera;
+    world_camera.use_world_origin = true;
+    world_camera.position_world_m = box_world + DVec3(0.0, 0.0, 4.0);
+    world_camera.target_world_m = box_world;
+
+    RenderItem world_item;
+    world_item.mesh = &box;
+    world_item.use_world_position = true;
+    world_item.position_world_m = box_world;
+
+    renderer.render(world_camera, {world_item}, light, sky, fog, Vec3(0.0f));
+    REQUIRE(renderer.stats().triangles_rasterized == local_triangles);
+    REQUIRE(renderer.framebuffer().pixels == local_pixels);
+}
+
+TEST_CASE("A world-origin camera ignores the float transform translation",
+          "[render][precision]") {
+    SoftwareRenderer renderer;
+    std::string error;
+    REQUIRE(renderer.initialize(small_settings(64, 64), &error));
+    const MeshData box = unit_box_mesh();
+
+    constexpr f64 au = 1.495978707e11;
+    CameraParams camera;
+    camera.use_world_origin = true;
+    camera.position_world_m = DVec3(au, 0.0, 4.0);
+    camera.target_world_m = DVec3(au, 0.0, 0.0);
+
+    RenderItem item;
+    item.mesh = &box;
+    item.use_world_position = true;
+    item.position_world_m = DVec3(au, 0.0, 0.0);
+    // A deliberately wrong float translation must be ignored.
+    item.transform.position = Vec3(1.0e9f, 1.0e9f, 1.0e9f);
+
+    renderer.render(camera, {item}, DirectionalLight{}, SkyLighting{}, FogSettings{},
+                    Vec3(0.0f));
+    REQUIRE(renderer.stats().triangles_rasterized > 0);
+    REQUIRE(renderer.framebuffer().get(32, 32).w == Approx(1.0f));
+}

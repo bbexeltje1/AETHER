@@ -790,3 +790,72 @@ TEST_CASE("Repeating an identical scenario yields identical results", "[physics]
     REQUIRE(first.first == second.first);
     REQUIRE(first.second == second.second);
 }
+
+// ---------------------------------------------------------------------------
+// Origin rebasing (local-frame physics for planetary scale)
+// ---------------------------------------------------------------------------
+TEST_CASE("Shifting the physics world preserves local trajectories", "[physics][rebase]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+
+    const auto build_world = [&settings](PhysicsWorld& world) {
+        REQUIRE(world.create_body(static_ground()) != kInvalidBodyId);
+        BodyDefinition box = dynamic_box(Vec3(0.0f, 2.0f, 0.0f), Vec3(0.5f), "rebase_box");
+        box.material.linear_damping = 0.0f;
+        box.material.angular_damping = 0.0f;
+        const BodyId id = world.create_body(box);
+        REQUIRE(id != kInvalidBodyId);
+        return id;
+    };
+
+    PhysicsWorld reference(settings);
+    PhysicsWorld shifted(settings);
+    const BodyId reference_box = build_world(reference);
+    const BodyId shifted_box = build_world(shifted);
+
+    simulate(reference, 0.5f);
+    simulate(shifted, 0.5f);
+
+    const Transform before = shifted.get_transform(shifted_box);
+    REQUIRE(shifted.shift_world(DVec3(1'000.0, 0.0, 0.0)));
+    const Transform after = shifted.get_transform(shifted_box);
+    CHECK(after.position.x == Approx(before.position.x + 1'000.0f).margin(0.01f));
+    CHECK(after.position.y == Approx(before.position.y).margin(1e-4f));
+
+    simulate(reference, 0.5f);
+    simulate(shifted, 0.5f);
+    const Transform reference_state = reference.get_transform(reference_box);
+    const Transform shifted_state = shifted.get_transform(shifted_box);
+    CHECK(shifted_state.position.x - 1'000.0f == Approx(reference_state.position.x).margin(0.01f));
+    CHECK(shifted_state.position.y == Approx(reference_state.position.y).margin(0.01f));
+    CHECK(shifted_state.position.z == Approx(reference_state.position.z).margin(0.01f));
+
+    REQUIRE_FALSE(shifted.shift_world(DVec3(std::numeric_limits<f64>::quiet_NaN(), 0.0, 0.0)));
+}
+
+TEST_CASE("Shifting moves characters and heightfields with the frame",
+          "[physics][rebase][terrain]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+
+    const std::vector<f32> flat(9 * 9, 0.0f);
+    REQUIRE(world.create_heightfield("rebase_heightfield", flat, 9, 1.0f,
+                                     Vec3(-4.0f, 0.0f, -4.0f)) != kInvalidBodyId);
+
+    CharacterDefinition definition;
+    definition.position = Vec3(0.0f, 2.0f, 0.0f);
+    const CharacterId character = world.create_character(definition);
+    REQUIRE(character != kInvalidCharacterId);
+
+    REQUIRE(world.shift_world(DVec3(2'000.0, 500.0, -750.0)));
+    const CharacterState character_state = world.get_character_state(character);
+    CHECK(character_state.position.x == Approx(2'000.0f).margin(0.01f));
+    CHECK(character_state.position.y == Approx(502.0f).margin(0.01f));
+    CHECK(character_state.position.z == Approx(-750.0f).margin(0.01f));
+
+    const RaycastHit hit = world.raycast(
+        Ray{Vec3(2'000.0f, 506.0f, -750.0f), Vec3(0.0f, -1.0f, 0.0f)}, 20.0f);
+    REQUIRE(hit.hit);
+    CHECK(hit.position.y == Approx(500.0f).margin(0.5f));
+}

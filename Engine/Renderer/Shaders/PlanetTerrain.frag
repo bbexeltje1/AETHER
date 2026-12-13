@@ -9,6 +9,7 @@ layout(push_constant) uniform TerrainFrame {
     mat4 view_projection;
     vec4 patch_origin_relative_m;
     vec4 light_direction_and_height_scale;
+    vec4 body_rotation_xyzw;
 } frame;
 
 void main() {

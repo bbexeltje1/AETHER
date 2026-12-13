@@ -21,11 +21,27 @@ struct VulkanTerrainVertex {
     float normalized_height = 0.0f;
 };
 
+/// Resolved double-precision transform of one celestial body for this frame.
+/// Patches reference a body by id, so a planet can rotate and a moon can orbit
+/// without re-uploading vertex buffers.
+struct VulkanCelestialTransform {
+    std::uint64_t id = 0;
+    std::array<double, 3> position_world_m{};
+    /// Rotation as (x, y, z, w); identity is (0, 0, 0, 1).
+    std::array<double, 4> rotation_xyzw{0.0, 0.0, 0.0, 1.0};
+    double radius_m = 0.0;
+    double relief_m = 0.0;
+};
+
 struct VulkanTerrainPatch {
     std::uint64_t id = 0;
     std::vector<VulkanTerrainVertex> vertices;
     std::vector<std::uint32_t> indices;
-    std::array<double, 3> origin_world_m{};
+    /// Patch centre in body-local space. The body transform is applied at draw
+    /// time, so rotation costs one quaternion push constant, not a vertex
+    /// re-upload.
+    std::array<double, 3> origin_body_m{};
+    std::uint64_t body_id = 0;
 };
 
 struct VulkanCameraState {
@@ -37,6 +53,13 @@ struct VulkanCameraState {
 struct VulkanTerrainScene {
     std::vector<VulkanTerrainPatch> patches; // newly generated patches to upload
     std::vector<std::uint64_t> visible_patch_ids;
+    /// Current transforms of every body that owns a patch this frame.
+    std::vector<VulkanCelestialTransform> bodies;
+    /// Unit direction from the active body toward the star, in world space.
+    std::array<double, 3> sun_direction_world{0.0, 0.0, -1.0};
+    float sun_angular_radius_rad = 0.00465f;  ///< ~0.266 degrees (the Sun).
+    std::array<float, 3> sun_color{1.0f, 0.96f, 0.90f};
+    float sun_intensity = 3.0f;
     VulkanCameraState camera;
     float camera_distance_m = 0.0f;
     float planet_radius_m = 0.0f;

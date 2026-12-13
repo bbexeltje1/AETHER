@@ -18,6 +18,8 @@ endfunction()
 aether_add_test_suite(AetherTests_Core
     Unit/Core/LogTests.cpp Unit/Core/TimeTests.cpp Unit/Core/ConfigTests.cpp
     Unit/Core/MathTests.cpp Unit/Core/ControlsTests.cpp Unit/Core/WorldPositionTests.cpp
+    Unit/Core/CelestialMathTests.cpp Unit/Core/LocalFrameTests.cpp
+    Unit/Core/CelestialSystemTests.cpp
     Unit/Core/NoiseTests.cpp Unit/Core/JobSystemTests.cpp Unit/Core/PlanetTerrainTests.cpp
     Unit/Core/PlanetTerrainBiomeTests.cpp Unit/Core/ChunkKeyTests.cpp
     Unit/Core/ChunkRequestQueueTests.cpp Unit/Core/PlanetPatchTests.cpp

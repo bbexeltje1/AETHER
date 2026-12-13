@@ -18,6 +18,8 @@
 #include <Aether/Core/Time.h>
 #include <Aether/Renderer/Renderer.h>
 
+#include <Aether/Core/CelestialMath.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -28,6 +30,16 @@ namespace aether::render {
 namespace {
 
 constexpr f32 kInv255 = 1.0f / 255.0f;
+
+/// Resolves an item's render-space transform. In camera-relative mode the
+/// absolute positions are subtracted in double and only the small remainder is
+/// narrowed to float, which is the entire precision fix.
+Transform resolved_transform(const RenderItem& item, const CameraParams& camera) {
+    if (!item.use_world_position || !camera.use_world_origin) return item.transform;
+    Transform local = item.transform;
+    local.position = relative_to_float(item.position_world_m, camera.position_world_m);
+    return local;
+}
 
 /// ACES filmic approximation (Narkowicz). Keeps highlights from clipping while
 /// staying cheap enough for a CPU rasterizer.
@@ -619,7 +631,8 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
     state.view_projection = matrices.view_projection;
     state.viewport_width = static_cast<f32>(target.width);
     state.viewport_height = static_cast<f32>(target.height);
-    state.camera_position = camera.position;
+    // In world-origin mode the camera is the local origin by construction.
+    state.camera_position = camera.use_world_origin ? Vec3(0.0f) : camera.position;
 
     // Sun elevation drives the sky gradient; derive it from the light direction.
     clear_to_sky(sky, -light.direction.y);
@@ -636,7 +649,7 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
     ctx.fog_reference_height = fog.reference_height;
     ctx.exposure = impl_->settings.exposure;
     ctx.gamma = impl_->settings.gamma_correct;
-    ctx.camera_position = camera.position;
+    ctx.camera_position = state.camera_position;
     build_shading_lookup(ctx);
 
     Frustum frustum;
@@ -652,8 +665,9 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
         if (item.mesh == nullptr || !item.visible) continue;
         if (item.mesh->indices.empty()) continue;
         state.stats.triangles_submitted += item.mesh->indices.size() / 3;
+        const Transform local_transform = resolved_transform(item, camera);
         const Aabb world_bounds =
-            item.mesh->bounds.is_valid() ? item.mesh->bounds.bounds.transformed(item.transform)
+            item.mesh->bounds.is_valid() ? item.mesh->bounds.bounds.transformed(local_transform)
                                          : Aabb{};
         // An invalid bounds means "unknown": draw it rather than cull it.
         if (world_bounds.is_valid() && !frustum.intersects(world_bounds)) {
@@ -668,7 +682,7 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
     Clock raster_clock;
     for (const RenderItem* item : visible) {
         const MeshData& mesh = *item->mesh;
-        const Mat4 model = item->transform.matrix();
+        const Mat4 model = resolved_transform(*item, camera).matrix();
         const Mat4 mvp = matrices.view_projection * model;
         // Normals need the inverse-transpose of the model's rotation/scale.
         const Mat3 normal_matrix =

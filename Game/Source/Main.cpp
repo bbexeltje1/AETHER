@@ -20,6 +20,7 @@
 #include <Aether/Game/Vehicle/RoverTerrainInteractor.h>
 #include <Aether/Physics/Vehicle.h>
 #include <Aether/Renderer/SceneRenderer.h>
+#include <Aether/World/LocalFrame.h>
 
 #include <cmath>
 #include <cstring>
@@ -31,6 +32,15 @@ namespace {
 
 using namespace aether;
 using namespace aether::game;
+
+/// The local simulation is always +Y up, so local gravity is simply -Y. Sourcing
+/// it from LocalFrame keeps the sign convention in one place and makes the
+/// switch to a per-body surface gravity a data change, not a code change.
+Vec3 local_gravity_vector(f32 surface_gravity_m_s2 = 9.81f) {
+    const DVec3 gravity = LocalFrame{}.local_gravity(surface_gravity_m_s2);
+    return Vec3(static_cast<f32>(gravity.x), static_cast<f32>(gravity.y),
+                static_cast<f32>(gravity.z));
+}
 
 struct Options {
     f32 simulate_seconds = 30.0f;
@@ -327,6 +337,7 @@ struct WorldBundle {
 /// Runs the simulation for `seconds` and renders one frame, then writes a PNG.
 int render_frame(const Options& options, const WorldConfig& config) {
     using namespace aether::render;
+
     const bool terrain_demo = options.rover_tracks || options.dig_loop;
     WorldBundle world(config, terrain_demo);
     world.generate();
@@ -354,7 +365,7 @@ int render_frame(const Options& options, const WorldConfig& config) {
     }
     if (options.rover_tracks && !options.rover_tracks_before) {
         PhysicsWorldSettings physics_settings;
-        physics_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+        physics_settings.gravity = local_gravity_vector();
         physics_settings.fixed_timestep = config.fixed_timestep > 0.0f
                                               ? config.fixed_timestep : 1.0f / 60.0f;
         PhysicsWorld physics(physics_settings);
@@ -418,7 +429,7 @@ int render_frame(const Options& options, const WorldConfig& config) {
                                       rover_lane_center.z - 12.0f);
         if (!options.dig_loop_before) {
             PhysicsWorldSettings physics_settings;
-            physics_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+            physics_settings.gravity = local_gravity_vector();
             physics_settings.fixed_timestep = config.fixed_timestep > 0.0f
                                                   ? config.fixed_timestep : 1.0f / 60.0f;
             PhysicsWorld physics(physics_settings);
@@ -447,7 +458,8 @@ int render_frame(const Options& options, const WorldConfig& config) {
             digging_bucket_rotation = bucket_transform.rotation;
             const f32 dump_mass_kg = digging_volume * 1500.0f;
             const f32 dump_drop_height = std::max(0.0f, bucket_transform.position.y - rover_lane_height);
-            const f32 drop_time = std::sqrt(2.0f * dump_drop_height / 9.81f);
+            const f32 drop_time = std::sqrt(2.0f * dump_drop_height /
+                                           std::abs(local_gravity_vector().y));
             if (tool.payload().current_fill_volume > 1e-6f) {
                 const f32 dump_duration = 2.0f * drop_time + 4.0f;
                 const u32 extra_steps = static_cast<u32>(dump_duration / physics.fixed_timestep());

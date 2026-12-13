@@ -111,11 +111,19 @@ struct RenderSettings {
 /// reference an uploaded buffer.
 struct RenderItem {
     const MeshData* mesh = nullptr;
+    /// Local transform. In camera-relative mode its translation is ignored when
+    /// `use_world_position` is set.
     Transform transform;
     /// Per-item tint multiplied into vertex colour. White for no tint.
     Vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
     /// Optional: skip drawing when false (e.g. culled upstream).
     bool visible = true;
+    /// Absolute 64-bit world position. When `use_world_position` is true and
+    /// the camera is in world-origin mode, the renderer computes
+    /// `position_world_m - camera.position_world_m` in double and uses that
+    /// small offset as the model translation.
+    DVec3 position_world_m{0.0};
+    bool use_world_position = false;
 };
 
 struct RenderStats {

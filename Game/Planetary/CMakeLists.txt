@@ -99,7 +99,19 @@ add_custom_command(OUTPUT "${AETHER_TERRAIN_FRAG_SPV}"
     COMMAND "${AETHER_GLSLANG_VALIDATOR}" -V "${PROJECT_SOURCE_DIR}/Engine/Renderer/Shaders/PlanetTerrain.frag" -o "${AETHER_TERRAIN_FRAG_SPV}"
     DEPENDS "${PROJECT_SOURCE_DIR}/Engine/Renderer/Shaders/PlanetTerrain.frag"
     VERBATIM)
-add_custom_target(AetherTerrainShaders DEPENDS "${AETHER_TERRAIN_VERT_SPV}" "${AETHER_TERRAIN_FRAG_SPV}")
+set(AETHER_SKY_VERT_SPV "${AETHER_TERRAIN_SHADER_DIR}/Sky.vert.spv")
+set(AETHER_SKY_FRAG_SPV "${AETHER_TERRAIN_SHADER_DIR}/Sky.frag.spv")
+add_custom_command(OUTPUT "${AETHER_SKY_VERT_SPV}"
+    COMMAND "${AETHER_GLSLANG_VALIDATOR}" -V "${PROJECT_SOURCE_DIR}/Engine/Renderer/Shaders/Sky.vert" -o "${AETHER_SKY_VERT_SPV}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/Engine/Renderer/Shaders/Sky.vert"
+    VERBATIM)
+add_custom_command(OUTPUT "${AETHER_SKY_FRAG_SPV}"
+    COMMAND "${AETHER_GLSLANG_VALIDATOR}" -V "${PROJECT_SOURCE_DIR}/Engine/Renderer/Shaders/Sky.frag" -o "${AETHER_SKY_FRAG_SPV}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/Engine/Renderer/Shaders/Sky.frag"
+    VERBATIM)
+add_custom_target(AetherTerrainShaders DEPENDS
+    "${AETHER_TERRAIN_VERT_SPV}" "${AETHER_TERRAIN_FRAG_SPV}"
+    "${AETHER_SKY_VERT_SPV}" "${AETHER_SKY_FRAG_SPV}")
 
 add_library(AetherVulkanBootstrap STATIC
     ${PROJECT_SOURCE_DIR}/Engine/Renderer/Source/Vulkan/VulkanBootstrap.cpp
@@ -109,6 +121,8 @@ target_compile_definitions(AetherVulkanBootstrap PUBLIC IMGUI_IMPL_VULKAN_USE_VO
 target_compile_definitions(AetherVulkanBootstrap PRIVATE
     AETHER_TERRAIN_VERT_SPV="${AETHER_TERRAIN_VERT_SPV}"
     AETHER_TERRAIN_FRAG_SPV="${AETHER_TERRAIN_FRAG_SPV}"
+    AETHER_SKY_VERT_SPV="${AETHER_SKY_VERT_SPV}"
+    AETHER_SKY_FRAG_SPV="${AETHER_SKY_FRAG_SPV}"
 )
 add_dependencies(AetherVulkanBootstrap AetherTerrainShaders)
 target_link_libraries(AetherVulkanBootstrap PUBLIC AetherEngine SDL3::SDL3 volk::volk Vulkan::Vulkan Vulkan::Headers AetherImGui AetherVma)

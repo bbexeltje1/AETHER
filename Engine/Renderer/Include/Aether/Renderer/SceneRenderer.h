@@ -21,10 +21,17 @@ using MeshHandle = u32;
 inline constexpr MeshHandle kInvalidMesh = 0;
 
 /// One drawable placed in the world.
+///
+/// `transform` is always the local/render-space transform. For planetary-scale
+/// content, set `position_world_m` + `use_world_position` and leave the
+/// transform translation at zero; the renderer performs the camera-relative
+/// subtraction in double.
 struct SceneInstance {
     MeshHandle mesh = kInvalidMesh;
     Transform transform;
     Vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
+    DVec3 position_world_m{0.0};
+    bool use_world_position = false;
 };
 
 /// A terrain chunk ready to draw: chunk-local mesh plus its world origin.
@@ -32,6 +39,8 @@ struct TerrainDraw {
     MeshHandle mesh = kInvalidMesh;
     Transform transform;  ///< translation to the chunk's world origin
     Aabb world_bounds;
+    DVec3 position_world_m{0.0};
+    bool use_world_position = false;
 };
 
 struct AtmosphereSettings {

@@ -223,6 +223,17 @@ struct CameraMatrices {
 };
 
 /// Right-handed, Y-up perspective camera parameters.
+///
+/// Two coordinate modes are supported:
+///
+///   * Local mode (default): `position`/`target` are float positions in the
+///     bounded local frame. This is what the outpost game and most tests use.
+///   * Camera-relative mode (`use_world_origin = true`): `position_world_m` and
+///     `target_world_m` are the authoritative 64-bit world positions. The view
+///     matrix is built at the origin from their difference, and every drawable
+///     must supply a `position_world_m` so the renderer can subtract the camera
+///     in double before narrowing to float. This is the mode that survives
+///     planetary and orbital scale without jitter.
 struct CameraParams {
     Vec3 position{0.0f, 1.7f, 5.0f};
     Vec3 target{0.0f, 1.2f, 0.0f};
@@ -231,14 +242,32 @@ struct CameraParams {
     f32 near_plane = 0.05f;
     f32 far_plane = 2000.0f;
     f32 aspect_ratio = 16.0f / 9.0f;
+
+    /// Double-precision world eye/target used when `use_world_origin` is true.
+    DVec3 position_world_m{0.0};
+    DVec3 target_world_m{0.0};
+    bool use_world_origin = false;
 };
 
 /// Builds view/projection. Kept free of any graphics API so editor overlays and
 /// tests can use it (frustum extraction, projection validation).
 inline CameraMatrices build_camera_matrices(const CameraParams& params) {
     CameraMatrices out;
-    const Vec3 direction = params.target - params.position;
-    const Vec3 eye = params.position;
+    Vec3 direction;
+    Vec3 eye;
+    if (params.use_world_origin) {
+        // Subtract the two absolute positions in double, then narrow the small
+        // result. Building the view at the origin is what removes the jitter:
+        // the view matrix never contains a large translation.
+        const DVec3 direction_d = params.target_world_m - params.position_world_m;
+        direction = glm::length2(direction_d) > 1e-18
+                        ? Vec3(glm::normalize(direction_d))
+                        : Vec3(0.0f, 0.0f, -1.0f);
+        eye = Vec3(0.0f);
+    } else {
+        direction = params.target - params.position;
+        eye = params.position;
+    }
     out.view = glm::lookAt(eye, eye + direction, params.up);
     out.projection = glm::perspective(radians(params.vertical_fov_degrees),
                                       params.aspect_ratio > 0.0f ? params.aspect_ratio : 1.0f,

@@ -4,6 +4,7 @@
 #include <Aether/Physics/TrackedVehicle.h>
 
 #include <Aether/Core/Assert.h>
+#include <Aether/Core/CelestialMath.h>
 #include <Aether/Core/Log.h>
 
 #include "PhysicsConversions.h"
@@ -358,6 +359,12 @@ struct PhysicsWorld::Impl {
         JPH::Ref<JPH::HingeConstraint> constraint;
         BodyId body = kInvalidBodyId;
         BodyId anchor_body = kInvalidBodyId;
+        // Stored so a world-space constraint can be rebuilt after a rebase.
+        Vec3 world_anchor{0.0f};
+        Vec3 world_axis{0.0f, 1.0f, 0.0f};
+        f32 min_angle_radians = 0.0f;
+        f32 max_angle_radians = 0.0f;
+        f32 max_torque_nm = 1.0f;
     };
     std::unordered_map<ConstraintId, HingedTool> hinged_tools;
     ConstraintId next_constraint_id = 1;
@@ -1001,8 +1008,16 @@ ConstraintId PhysicsWorld::create_hinged_tool(BodyId id, const Vec3& world_ancho
     }
     impl_->system.AddConstraint(hinge);
     const ConstraintId constraint_id = impl_->next_constraint_id++;
-    impl_->hinged_tools.emplace(constraint_id,
-        Impl::HingedTool{hinge, id, anchor_body_id});
+    Impl::HingedTool binding;
+    binding.constraint = hinge;
+    binding.body = id;
+    binding.anchor_body = anchor_body_id;
+    binding.world_anchor = world_anchor;
+    binding.world_axis = axis;
+    binding.min_angle_radians = min_angle_radians;
+    binding.max_angle_radians = max_angle_radians;
+    binding.max_torque_nm = max_torque_nm;
+    impl_->hinged_tools.emplace(constraint_id, binding);
     return constraint_id;
 }
 
@@ -1328,6 +1343,81 @@ void PhysicsWorld::set_contact_listener(
 void PhysicsWorld::set_gravity(const Vec3& gravity) {
     settings_.gravity = gravity;
     impl_->system.SetGravity(to_jolt(gravity));
+}
+
+bool PhysicsWorld::shift_world(const DVec3& delta_m) {
+    if (!impl_ || !aether::is_finite(delta_m)) return false;
+    constexpr f64 kFloatLimit = static_cast<f64>(std::numeric_limits<f32>::max());
+    if (std::abs(delta_m.x) > kFloatLimit || std::abs(delta_m.y) > kFloatLimit ||
+        std::abs(delta_m.z) > kFloatLimit) {
+        return false;
+    }
+
+    const Vec3 delta_float(static_cast<f32>(delta_m.x), static_cast<f32>(delta_m.y),
+                           static_cast<f32>(delta_m.z));
+    const JPH::RVec3 jolt_delta(delta_m.x, delta_m.y, delta_m.z);
+    auto& body_interface = impl_->system.GetBodyInterface();
+
+    // Every body moves by the same world delta; the local dynamics between
+    // them are unchanged. DontActivate keeps sleeping islands asleep.
+    for (usize index = 0; index < impl_->slots.size(); ++index) {
+        BodySlot& slot = impl_->slots[index];
+        if (!slot.alive || slot.jolt.IsInvalid()) continue;
+        JPH::RVec3 position;
+        JPH::Quat rotation;
+        body_interface.GetPositionAndRotation(slot.jolt, position, rotation);
+        body_interface.SetPositionAndRotation(slot.jolt, position + jolt_delta, rotation,
+                                               JPH::EActivation::DontActivate);
+        if (index < impl_->previous_positions.size()) {
+            impl_->previous_positions[index] += delta_float;
+        }
+    }
+
+    for (auto& [character_id, virtual_character] : impl_->characters) {
+        (void)character_id;
+        if (!virtual_character.character) continue;
+        virtual_character.character->SetPosition(virtual_character.character->GetPosition() +
+                                                 jolt_delta);
+    }
+
+    // World-anchored hinges are the one constraint whose reference point is not
+    // a body, so they must be rebuilt at the shifted anchor. Two-body hinges
+    // moved with their bodies and stay valid.
+    struct Rebuild {
+        ConstraintId id;
+        BodyId body;
+        Vec3 anchor;
+        Vec3 axis;
+        f32 min_angle;
+        f32 max_angle;
+        f32 max_torque;
+    };
+    std::vector<Rebuild> rebuild;
+    for (auto it = impl_->hinged_tools.begin(); it != impl_->hinged_tools.end();) {
+        Impl::HingedTool& tool = it->second;
+        if (tool.anchor_body != kInvalidBodyId) {
+            ++it;
+            continue;
+        }
+        impl_->system.RemoveConstraint(tool.constraint);
+        rebuild.push_back(Rebuild{it->first, tool.body, tool.world_anchor + delta_float,
+                                  tool.world_axis, tool.min_angle_radians,
+                                  tool.max_angle_radians, tool.max_torque_nm});
+        it = impl_->hinged_tools.erase(it);
+    }
+    for (const Rebuild& entry : rebuild) {
+        const ConstraintId replacement =
+            create_hinged_tool(entry.body, entry.anchor, entry.axis, entry.min_angle,
+                               entry.max_angle, entry.max_torque, kInvalidBodyId);
+        if (replacement == kInvalidConstraintId) continue;
+        auto node = impl_->hinged_tools.extract(replacement);
+        if (node.empty()) continue;
+        node.key() = entry.id;
+        impl_->hinged_tools.insert(std::move(node));
+    }
+
+    impl_->sync_stats(impl_->stats.active_bodies);
+    return true;
 }
 
 PhysicsStats PhysicsWorld::stats() const { return impl_->stats; }

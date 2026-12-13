@@ -19,6 +19,7 @@
 #ifdef IMGUI_IMPL_VULKAN_USE_VOLK
 #include <volk.h>
 #endif
+#include <Aether/Core/CelestialMath.h>
 #include <Aether/Renderer/VulkanBootstrap.h>
 #include <vk_mem_alloc.h>
 #include <vector>
@@ -35,6 +36,8 @@
 #include <cstddef>
 #include <unordered_map>
 #include <unordered_set>
+#include <limits>
+#include <utility>
 #include <glm/glm.hpp>
 
 // This example doesn't compile with Emscripten yet! Awaiting SDL3 support.
@@ -71,18 +74,31 @@ struct TerrainGpuPatch {
     uint32_t index_count = 0;
     uint64_t id = 0;
     uint64_t last_used_frame = 0;
-    std::array<double, 3> origin_world_m{};
+    std::array<double, 3> origin_body_m{};
+    uint64_t body_id = 0;
 };
 
 struct TerrainPushConstants {
     glm::mat4 view_projection{1.0f};
     glm::vec4 patch_origin_relative_m{0.0f};
     glm::vec4 light_direction_and_height_scale{0.0f};
+    /// Body rotation as (x, y, z, w). A quaternion keeps the push-constant
+    /// block under Vulkan's 128-byte guaranteed minimum.
+    glm::vec4 body_rotation_xyzw{0.0f, 0.0f, 0.0f, 1.0f};
+};
+
+struct SkyPushConstants {
+    glm::mat4 inverse_view_projection{1.0f};
+    glm::vec4 sun_direction_angular_radius{0.0f, 0.0f, -1.0f, 0.00465f};
+    glm::vec4 sun_color_intensity{1.0f, 0.96f, 0.9f, 3.0f};
 };
 
 static VkPipeline g_TerrainPipeline = VK_NULL_HANDLE;
 static VkPipelineLayout g_TerrainPipelineLayout = VK_NULL_HANDLE;
 static std::unordered_map<uint64_t, TerrainGpuPatch> g_TerrainGpuPatches;
+static std::unordered_map<uint64_t, aether::render::VulkanCelestialTransform> g_TerrainBodies;
+static aether::render::VulkanCelestialTransform g_TerrainPrimaryBody;
+static aether::DVec3 g_TerrainSunDirection{0.0, 0.0, -1.0};
 static std::vector<uint64_t> g_TerrainDrawPatchIds;
 static std::vector<uint64_t> g_TerrainUploadCompletions;
 static bool g_CameraMouseLook = false;
@@ -90,6 +106,11 @@ static uint64_t g_TerrainFrameSerial = 0;
 static float g_TerrainCameraDistanceM = 0.0f;
 static float g_TerrainPlanetRadiusM = 0.0f;
 static float g_TerrainReliefM = 1.0f;
+static float g_TerrainSunAngularRadiusRad = 0.00465f;
+static glm::vec3 g_TerrainSunColor{1.0f, 0.96f, 0.9f};
+static float g_TerrainSunIntensity = 3.0f;
+static VkPipeline g_SkyPipeline = VK_NULL_HANDLE;
+static VkPipelineLayout g_SkyPipelineLayout = VK_NULL_HANDLE;
 static aether::render::VulkanCameraState g_CameraState;
 
 #ifdef APP_USE_VULKAN_DEBUG_REPORT
@@ -520,12 +541,21 @@ static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& sce
     g_CameraState = scene.camera;
     g_TerrainPlanetRadiusM = scene.planet_radius_m;
     g_TerrainReliefM = std::max(scene.relief_m, 1.0f);
+    // Publish the initial body transforms before the first input update; the
+    // per-frame sync refreshes them, but the camera clamp needs them on frame 0.
+    g_TerrainBodies.clear();
+    for (const auto& body : scene.bodies) g_TerrainBodies[body.id] = body;
+    if (!scene.bodies.empty()) g_TerrainPrimaryBody = scene.bodies.front();
+    g_TerrainSunDirection = aether::DVec3(scene.sun_direction_world[0],
+                                          scene.sun_direction_world[1],
+                                          scene.sun_direction_world[2]);
     for (const auto& patch : scene.patches) {
         TerrainGpuPatch gpu{};
         gpu.index_count = static_cast<uint32_t>(patch.indices.size());
         gpu.id = patch.id;
         gpu.last_used_frame = g_TerrainFrameSerial;
-        gpu.origin_world_m = patch.origin_world_m;
+        gpu.origin_body_m = patch.origin_body_m;
+        gpu.body_id = patch.body_id;
         if (!CreateTerrainGpuBuffer(patch.vertices.data(),
                                     patch.vertices.size() * sizeof(aether::render::VulkanTerrainVertex),
                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
@@ -548,6 +578,17 @@ static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& sce
 
 static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
 {
+    g_TerrainBodies.clear();
+    for (const auto& body : scene.bodies) g_TerrainBodies[body.id] = body;
+    if (!scene.bodies.empty()) g_TerrainPrimaryBody = scene.bodies.front();
+    g_TerrainSunDirection = aether::DVec3(scene.sun_direction_world[0],
+                                          scene.sun_direction_world[1],
+                                          scene.sun_direction_world[2]);
+    if (glm::length2(g_TerrainSunDirection) < 1e-12)
+        g_TerrainSunDirection = aether::DVec3(0.0, 0.0, -1.0);
+    g_TerrainSunAngularRadiusRad = scene.sun_angular_radius_rad;
+    g_TerrainSunColor = glm::vec3(scene.sun_color[0], scene.sun_color[1], scene.sun_color[2]);
+    g_TerrainSunIntensity = scene.sun_intensity;
     ++g_TerrainFrameSerial;
     constexpr size_t kMaxResidentGpuPatches = 512;
     std::unordered_set<uint64_t> visible(scene.visible_patch_ids.begin(), scene.visible_patch_ids.end());
@@ -590,7 +631,8 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
         gpu.id = patch.id;
         gpu.last_used_frame = g_TerrainFrameSerial;
         gpu.index_count = static_cast<uint32_t>(patch.indices.size());
-        gpu.origin_world_m = patch.origin_world_m;
+        gpu.origin_body_m = patch.origin_body_m;
+        gpu.body_id = patch.body_id;
         if (!CreateTerrainGpuBuffer(patch.vertices.data(),
                 patch.vertices.size() * sizeof(aether::render::VulkanTerrainVertex),
                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &gpu.vertex_buffer, &gpu.vertex_allocation) ||
@@ -629,25 +671,61 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
     }
 }
 
-static void RenderTerrain(VkCommandBuffer command_buffer, uint32_t width, uint32_t height)
+static const aether::render::VulkanCelestialTransform& ActiveTerrainBody(
+    const aether::DVec3& camera_world)
 {
-    if (g_TerrainPipeline == VK_NULL_HANDLE || width == 0 || height == 0) return;
-    const double camera_radius = std::sqrt(
-        g_CameraState.position_world_m[0] * g_CameraState.position_world_m[0] +
-        g_CameraState.position_world_m[1] * g_CameraState.position_world_m[1] +
-        g_CameraState.position_world_m[2] * g_CameraState.position_world_m[2]);
-    const float camera_distance = static_cast<float>(camera_radius);
-    const float altitude = std::max(0.1f, camera_distance - g_TerrainPlanetRadiusM - g_TerrainReliefM);
-    const float near_plane = std::max(0.1f, std::min(100.0f, altitude * 0.01f));
-    const float far_plane = camera_distance + g_TerrainPlanetRadiusM + g_TerrainReliefM * 2.0f;
+    const aether::render::VulkanCelestialTransform* nearest = &g_TerrainPrimaryBody;
+    double nearest_altitude = std::numeric_limits<double>::infinity();
+    for (const auto& [id, body] : g_TerrainBodies) {
+        (void)id;
+        const aether::DVec3 position(body.position_world_m[0], body.position_world_m[1],
+                                     body.position_world_m[2]);
+        const double altitude = glm::length(camera_world - position) - body.radius_m;
+        if (altitude < nearest_altitude) {
+            nearest_altitude = altitude;
+            nearest = &body;
+        }
+    }
+    return *nearest;
+}
+
+static glm::mat4 BuildPlanetaryViewProjection(uint32_t width, uint32_t height)
+{
+    const aether::DVec3 camera_world(g_CameraState.position_world_m[0],
+                                     g_CameraState.position_world_m[1],
+                                     g_CameraState.position_world_m[2]);
+    // Near-plane precision follows the body the camera is actually above, not
+    // the first body in the list; otherwise landing on the moon would use the
+    // planet's altitude and lose depth precision.
+    const auto& active_body = ActiveTerrainBody(camera_world);
+    const aether::DVec3 primary_position(active_body.position_world_m[0],
+                                         active_body.position_world_m[1],
+                                         active_body.position_world_m[2]);
+    const double primary_distance = glm::length(camera_world - primary_position);
+    const float altitude = std::max(0.1f, static_cast<float>(
+        primary_distance - active_body.radius_m - active_body.relief_m));
+    const float near_m = std::max(0.1f, std::min(100.0f, altitude * 0.01f));
+    double far_extent = primary_distance + active_body.radius_m +
+                        active_body.relief_m * 2.0;
+    for (const auto& [id, body] : g_TerrainBodies) {
+        (void)id;
+        const aether::DVec3 body_position(body.position_world_m[0],
+                                          body.position_world_m[1],
+                                          body.position_world_m[2]);
+        far_extent = std::max(far_extent,
+                              glm::length(camera_world - body_position) + body.radius_m +
+                                  body.relief_m * 2.0);
+    }
+    const float far_m = static_cast<float>(far_extent);
+
     const float f = 1.0f / std::tan(55.0f * 3.14159265358979323846f / 360.0f);
-    const float aspect = static_cast<float>(width) / static_cast<float>(height);
+    const float aspect = static_cast<float>(width) / static_cast<float>(std::max(1u, height));
     glm::mat4 projection(0.0f);
     projection[0][0] = f / aspect;
     projection[1][1] = -f; // Vulkan framebuffer Y axis.
-    projection[2][2] = far_plane / (near_plane - far_plane);
+    projection[2][2] = far_m / (near_m - far_m);
     projection[2][3] = -1.0f;
-    projection[3][2] = (far_plane * near_plane) / (near_plane - far_plane);
+    projection[3][2] = (far_m * near_m) / (near_m - far_m);
 
     const float cp = std::cos(g_CameraState.pitch_radians);
     const glm::vec3 forward(std::sin(g_CameraState.yaw_radians) * cp,
@@ -656,30 +734,97 @@ static void RenderTerrain(VkCommandBuffer command_buffer, uint32_t width, uint32
     const glm::vec3 up = glm::normalize(glm::cross(right, forward));
     glm::mat4 view_rotation(1.0f);
     view_rotation[0][0] = right.x; view_rotation[1][0] = right.y; view_rotation[2][0] = right.z;
-    view_rotation[0][1] = up.x; view_rotation[1][1] = up.y; view_rotation[2][1] = up.z;
-    view_rotation[0][2] = -forward.x; view_rotation[1][2] = -forward.y; view_rotation[2][2] = -forward.z;
-    const glm::mat4 view_projection = projection * view_rotation;
+    view_rotation[0][1] = up.x;    view_rotation[1][1] = up.y;    view_rotation[2][1] = up.z;
+    view_rotation[0][2] = -forward.x; view_rotation[1][2] = -forward.y;
+    view_rotation[2][2] = -forward.z;
+    return projection * view_rotation;
+}
+
+static void RenderTerrain(VkCommandBuffer command_buffer, uint32_t width, uint32_t height)
+{
+    if (g_TerrainPipeline == VK_NULL_HANDLE || width == 0 || height == 0) return;
+    const aether::DVec3 camera_world(g_CameraState.position_world_m[0],
+                                     g_CameraState.position_world_m[1],
+                                     g_CameraState.position_world_m[2]);
+    const glm::mat4 view_projection = BuildPlanetaryViewProjection(width, height);
     const VkViewport vk_viewport{0.0f, 0.0f, static_cast<float>(width),
                                  static_cast<float>(height), 0.0f, 1.0f};
     const VkRect2D scissor{{0, 0}, {width, height}};
     vkCmdSetViewport(command_buffer, 0, 1, &vk_viewport);
     vkCmdSetScissor(command_buffer, 0, 1, &scissor);
     vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, g_TerrainPipeline);
+    // The sandbox render pass has no depth attachment yet, so draw far patches
+    // before near ones. For a convex planet this gives correct occlusion; it is
+    // also exactly the ordering a depth pass would preserve. Replace this with a
+    // real depth attachment when the render pass gains one.
+    std::vector<std::pair<double, uint64_t>> draw_order;
+    draw_order.reserve(g_TerrainDrawPatchIds.size());
     for (const uint64_t id : g_TerrainDrawPatchIds) {
+        const auto found = g_TerrainGpuPatches.find(id);
+        if (found == g_TerrainGpuPatches.end()) continue;
+        const TerrainGpuPatch& patch = found->second;
+        aether::DVec3 body_position(0.0);
+        aether::DQuat body_rotation(1.0, 0.0, 0.0, 0.0);
+        const auto body_found = g_TerrainBodies.find(patch.body_id);
+        if (body_found != g_TerrainBodies.end()) {
+            body_position = aether::DVec3(body_found->second.position_world_m[0],
+                                          body_found->second.position_world_m[1],
+                                          body_found->second.position_world_m[2]);
+            const auto& q = body_found->second.rotation_xyzw;
+            body_rotation = aether::DQuat(q[3], q[0], q[1], q[2]);
+        }
+        const aether::DVec3 patch_origin(patch.origin_body_m[0], patch.origin_body_m[1],
+                                         patch.origin_body_m[2]);
+        const aether::DVec3 origin_world = body_position + body_rotation * patch_origin;
+        const aether::DVec3 delta = origin_world - camera_world;
+        draw_order.emplace_back(glm::length2(delta), id);
+    }
+    std::sort(draw_order.begin(), draw_order.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.first != b.first) return a.first > b.first;
+                  return a.second > b.second;
+              });
+    for (const auto& [distance2, id] : draw_order) {
+        (void)distance2;
         const auto found = g_TerrainGpuPatches.find(id);
         if (found == g_TerrainGpuPatches.end()) continue;
         const TerrainGpuPatch& patch = found->second;
         const VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(command_buffer, 0, 1, &patch.vertex_buffer, &offset);
         vkCmdBindIndexBuffer(command_buffer, patch.index_buffer, 0, VK_INDEX_TYPE_UINT32);
+        aether::DVec3 body_position(0.0);
+        aether::DQuat body_rotation(1.0, 0.0, 0.0, 0.0);
+        const auto body_found = g_TerrainBodies.find(patch.body_id);
+        if (body_found != g_TerrainBodies.end()) {
+            body_position = aether::DVec3(body_found->second.position_world_m[0],
+                                          body_found->second.position_world_m[1],
+                                          body_found->second.position_world_m[2]);
+            const auto& q = body_found->second.rotation_xyzw;
+            body_rotation = aether::DQuat(q[3], q[0], q[1], q[2]);
+        }
+        const aether::DVec3 patch_origin_body(patch.origin_body_m[0],
+                                              patch.origin_body_m[1],
+                                              patch.origin_body_m[2]);
+        const aether::DVec3 origin_world = body_position + body_rotation * patch_origin_body;
+        const aether::DVec3 relative = origin_world - camera_world;
         TerrainPushConstants constants{};
         constants.view_projection = view_projection;
-        constants.patch_origin_relative_m = glm::vec4(
-            static_cast<float>(patch.origin_world_m[0] - g_CameraState.position_world_m[0]),
-            static_cast<float>(patch.origin_world_m[1] - g_CameraState.position_world_m[1]),
-            static_cast<float>(patch.origin_world_m[2] - g_CameraState.position_world_m[2]), 0.0f);
-        constants.light_direction_and_height_scale = glm::vec4(-0.4f, 0.7f, 0.5f,
-            1.0f / g_TerrainReliefM);
+        constants.patch_origin_relative_m = glm::vec4(static_cast<float>(relative.x),
+                                                      static_cast<float>(relative.y),
+                                                      static_cast<float>(relative.z), 0.0f);
+        // Height is normalized per owning body, so a moon with a different
+        // relief budget still uses the full shader palette.
+        const float relief_m = body_found != g_TerrainBodies.end()
+                                   ? static_cast<float>(std::max(body_found->second.relief_m, 1.0))
+                                   : g_TerrainReliefM;
+        constants.light_direction_and_height_scale = glm::vec4(
+            static_cast<float>(g_TerrainSunDirection.x),
+            static_cast<float>(g_TerrainSunDirection.y),
+            static_cast<float>(g_TerrainSunDirection.z), 1.0f / relief_m);
+        constants.body_rotation_xyzw = glm::vec4(static_cast<float>(body_rotation.x),
+                                                  static_cast<float>(body_rotation.y),
+                                                  static_cast<float>(body_rotation.z),
+                                                  static_cast<float>(body_rotation.w));
         vkCmdPushConstants(command_buffer, g_TerrainPipelineLayout,
             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
             sizeof(constants), &constants);
@@ -704,6 +849,135 @@ static void DestroyTerrainResources()
         vkDestroyPipelineLayout(g_Device, g_TerrainPipelineLayout, g_Allocator);
     g_TerrainPipeline = VK_NULL_HANDLE;
     g_TerrainPipelineLayout = VK_NULL_HANDLE;
+}
+
+
+static bool CreateSkyResources(VkRenderPass render_pass)
+{
+    const auto vert_bytes = ReadShaderFile(AETHER_SKY_VERT_SPV);
+    const auto frag_bytes = ReadShaderFile(AETHER_SKY_FRAG_SPV);
+    VkShaderModule vert = CreateShaderModule(vert_bytes);
+    VkShaderModule frag = CreateShaderModule(frag_bytes);
+    if (vert == VK_NULL_HANDLE || frag == VK_NULL_HANDLE) {
+        fprintf(stderr, "AETHER: failed to load compiled sky SPIR-V shaders.\n");
+        if (vert != VK_NULL_HANDLE) vkDestroyShaderModule(g_Device, vert, g_Allocator);
+        if (frag != VK_NULL_HANDLE) vkDestroyShaderModule(g_Device, frag, g_Allocator);
+        return false;
+    }
+
+    VkPushConstantRange push_range{};
+    push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    push_range.offset = 0;
+    push_range.size = sizeof(SkyPushConstants);
+    VkPipelineLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout_info.pushConstantRangeCount = 1;
+    layout_info.pPushConstantRanges = &push_range;
+    VkResult result = vkCreatePipelineLayout(g_Device, &layout_info, g_Allocator,
+                                             &g_SkyPipelineLayout);
+    if (result != VK_SUCCESS) {
+        vkDestroyShaderModule(g_Device, vert, g_Allocator);
+        vkDestroyShaderModule(g_Device, frag, g_Allocator);
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vert;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = frag;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vertex_input{};
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo assembly{};
+    assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{};
+    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport.viewportCount = 1;
+    viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample{};
+    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depth_stencil{};
+    depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth_stencil.depthTestEnable = VK_FALSE;
+    depth_stencil.depthWriteEnable = VK_FALSE;
+    VkPipelineColorBlendAttachmentState blend_attachment{};
+    blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &blend_attachment;
+    VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{};
+    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = dynamic_states;
+    VkGraphicsPipelineCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pipeline_info.stageCount = 2;
+    pipeline_info.pStages = stages;
+    pipeline_info.pVertexInputState = &vertex_input;
+    pipeline_info.pInputAssemblyState = &assembly;
+    pipeline_info.pViewportState = &viewport;
+    pipeline_info.pRasterizationState = &raster;
+    pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pDepthStencilState = &depth_stencil;
+    pipeline_info.pColorBlendState = &blend;
+    pipeline_info.pDynamicState = &dynamic;
+    pipeline_info.layout = g_SkyPipelineLayout;
+    pipeline_info.renderPass = render_pass;
+    pipeline_info.subpass = 0;
+    result = vkCreateGraphicsPipelines(g_Device, g_PipelineCache, 1, &pipeline_info,
+                                       g_Allocator, &g_SkyPipeline);
+    vkDestroyShaderModule(g_Device, vert, g_Allocator);
+    vkDestroyShaderModule(g_Device, frag, g_Allocator);
+    return result == VK_SUCCESS;
+}
+
+static void DestroySkyResources()
+{
+    if (g_SkyPipeline != VK_NULL_HANDLE) vkDestroyPipeline(g_Device, g_SkyPipeline, g_Allocator);
+    if (g_SkyPipelineLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(g_Device, g_SkyPipelineLayout, g_Allocator);
+    g_SkyPipeline = VK_NULL_HANDLE;
+    g_SkyPipelineLayout = VK_NULL_HANDLE;
+}
+
+static void RenderSky(VkCommandBuffer command_buffer, uint32_t width, uint32_t height)
+{
+    if (g_SkyPipeline == VK_NULL_HANDLE || width == 0 || height == 0) return;
+    const VkViewport vk_viewport{0.0f, 0.0f, static_cast<float>(width),
+                                 static_cast<float>(height), 0.0f, 1.0f};
+    const VkRect2D scissor{{0, 0}, {width, height}};
+    vkCmdSetViewport(command_buffer, 0, 1, &vk_viewport);
+    vkCmdSetScissor(command_buffer, 0, 1, &scissor);
+    vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, g_SkyPipeline);
+    SkyPushConstants constants{};
+    constants.inverse_view_projection =
+        glm::inverse(BuildPlanetaryViewProjection(width, height));
+    constants.sun_direction_angular_radius = glm::vec4(
+        static_cast<float>(g_TerrainSunDirection.x),
+        static_cast<float>(g_TerrainSunDirection.y),
+        static_cast<float>(g_TerrainSunDirection.z), g_TerrainSunAngularRadiusRad);
+    constants.sun_color_intensity =
+        glm::vec4(g_TerrainSunColor, g_TerrainSunIntensity);
+    vkCmdPushConstants(command_buffer, g_SkyPipelineLayout,
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+        sizeof(constants), &constants);
+    vkCmdDraw(command_buffer, 3, 1, 0, 0);
 }
 
 static void FrameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* draw_data)
@@ -747,7 +1021,8 @@ static void FrameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* draw_data)
         vkCmdBeginRenderPass(fd->CommandBuffer, &info, VK_SUBPASS_CONTENTS_INLINE);
     }
 
-    // Opaque planetary terrain is recorded before the UI overlay.
+    // Space background (stars + sun disk) first, then opaque planet geometry.
+    RenderSky(fd->CommandBuffer, wd->Width, wd->Height);
     RenderTerrain(fd->CommandBuffer, wd->Width, wd->Height);
 
     // Record dear imgui primitives into command buffer
@@ -813,22 +1088,31 @@ static void UpdatePlanetCamera(double delta_seconds) {
     if (keys[SDL_SCANCODE_Q]) move -= up;
     if (glm::dot(move, move) < 1e-8f) return;
     move = glm::normalize(move);
-    const double x = g_CameraState.position_world_m[0], y = g_CameraState.position_world_m[1];
-    const double z = g_CameraState.position_world_m[2];
-    const double altitude = std::max(1.0, std::sqrt(x*x + y*y + z*z) - g_TerrainPlanetRadiusM);
+    const aether::DVec3 camera_before(g_CameraState.position_world_m[0],
+                                      g_CameraState.position_world_m[1],
+                                      g_CameraState.position_world_m[2]);
+    const auto& active_body = ActiveTerrainBody(camera_before);
+    const aether::DVec3 body_position(active_body.position_world_m[0],
+                                      active_body.position_world_m[1],
+                                      active_body.position_world_m[2]);
+    const aether::DVec3 relative = camera_before - body_position;
+    const double altitude = std::max(1.0, glm::length(relative) -
+                                              active_body.radius_m -
+                                              active_body.relief_m);
     double speed = std::max(10.0, altitude * 0.015);
     if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) speed *= 4.0;
     const double travel = speed * std::min(delta_seconds, 0.05);
-    g_CameraState.position_world_m[0] += static_cast<double>(move.x) * travel;
-    g_CameraState.position_world_m[1] += static_cast<double>(move.y) * travel;
-    g_CameraState.position_world_m[2] += static_cast<double>(move.z) * travel;
-    const double nx = g_CameraState.position_world_m[0], ny = g_CameraState.position_world_m[1];
-    const double nz = g_CameraState.position_world_m[2];
-    const double radius = std::sqrt(nx*nx + ny*ny + nz*nz);
-    const double minimum = static_cast<double>(g_TerrainPlanetRadiusM + g_TerrainReliefM + 2.0f);
+    for (int axis = 0; axis < 3; ++axis)
+        g_CameraState.position_world_m[axis] += static_cast<double>(move[axis]) * travel;
+    const aether::DVec3 camera_world(g_CameraState.position_world_m[0],
+                                     g_CameraState.position_world_m[1],
+                                     g_CameraState.position_world_m[2]);
+    const aether::DVec3 after = camera_world - body_position;
+    const double radius = glm::length(after);
+    const double minimum = active_body.radius_m + active_body.relief_m + 2.0;
     if (radius < minimum && radius > 1e-6) {
-        const double scale = minimum / radius;
-        for (double& c : g_CameraState.position_world_m) c *= scale;
+        const aether::DVec3 clamped = body_position + after * (minimum / radius);
+        g_CameraState.position_world_m = {clamped.x, clamped.y, clamped.z};
     }
 }
 
@@ -922,6 +1206,8 @@ int aether::render::run_vulkan_window(
     init_info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     init_info.CheckVkResultFn = check_vk_result;
     ImGui_ImplVulkan_Init(&init_info);
+    if (!CreateSkyResources(wd->RenderPass))
+        fprintf(stderr, "AETHER: sky pipeline unavailable; continuing without it.\n");
     if (!CreateTerrainResources(terrain_scene, wd->RenderPass))
         fprintf(stderr, "AETHER: planetary terrain pipeline or mesh upload failed; continuing with diagnostics UI.\n");
 
@@ -1037,6 +1323,7 @@ int aether::render::run_vulkan_window(
     err = vkDeviceWaitIdle(g_Device);
     check_vk_result(err);
     DestroyTerrainResources();
+    DestroySkyResources();
     ImGui_ImplVulkan_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
