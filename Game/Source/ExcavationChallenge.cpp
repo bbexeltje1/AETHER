@@ -86,12 +86,6 @@ struct PlayerSettings {
     SDL_Scancode dump = SDL_SCANCODE_Q;
     SDL_Scancode pause = SDL_SCANCODE_ESCAPE;
     SDL_Scancode camera = SDL_SCANCODE_C;
-    /// Blade. Held, not toggled: the hydraulics are slow on purpose.
-    SDL_Scancode blade_up = SDL_SCANCODE_RIGHTBRACKET;
-    SDL_Scancode blade_down = SDL_SCANCODE_LEFTBRACKET;
-    /// Grade float - the blade servo's to follow the ground instead of holding a
-    /// height, which is how a dozer is actually used to level.
-    SDL_Scancode blade_float = SDL_SCANCODE_G;
 };
 
 PlayerSettings load_player_settings(const std::filesystem::path& path) {
@@ -119,12 +113,6 @@ PlayerSettings load_player_settings(const std::filesystem::path& path) {
     settings.right = static_cast<SDL_Scancode>(config.get_i32("controls.right", settings.right));
     settings.interact = static_cast<SDL_Scancode>(config.get_i32("controls.interact", settings.interact));
     settings.scoop = static_cast<SDL_Scancode>(config.get_i32("controls.scoop", settings.scoop));
-    settings.blade_up =
-        static_cast<SDL_Scancode>(config.get_i32("controls.blade_up", settings.blade_up));
-    settings.blade_down =
-        static_cast<SDL_Scancode>(config.get_i32("controls.blade_down", settings.blade_down));
-    settings.blade_float =
-        static_cast<SDL_Scancode>(config.get_i32("controls.blade_float", settings.blade_float));
     settings.dump = static_cast<SDL_Scancode>(config.get_i32("controls.dump", settings.dump));
     settings.pause = static_cast<SDL_Scancode>(config.get_i32("controls.pause", settings.pause));
     settings.camera = static_cast<SDL_Scancode>(config.get_i32("controls.camera", settings.camera));
@@ -151,9 +139,6 @@ void save_player_settings(const std::filesystem::path& path, const PlayerSetting
     config.set_f64("controls.right", settings.right);
     config.set_f64("controls.interact", settings.interact);
     config.set_f64("controls.scoop", settings.scoop);
-    config.set_f64("controls.blade_up", settings.blade_up);
-    config.set_f64("controls.blade_down", settings.blade_down);
-    config.set_f64("controls.blade_float", settings.blade_float);
     config.set_f64("controls.dump", settings.dump);
     config.set_f64("controls.pause", settings.pause);
     config.set_f64("controls.camera", settings.camera);
@@ -1175,6 +1160,8 @@ bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& o
                 binding_row("Dump", settings.dump, RebindAction::Dump, pending_rebind, save_settings, audio);
                 binding_row("Pause", settings.pause, RebindAction::Pause, pending_rebind, save_settings, audio);
                 binding_row("Camera toggle", settings.camera, RebindAction::Camera, pending_rebind, save_settings, audio);
+                ImGui::Spacing();
+                ImGui::TextDisabled("Hydraulics (held): I/K boom, J/L stick, U/O bucket, Z/X slew.");
                 if (menu_button("RESET DEFAULT BINDINGS", audio)) {
                     settings.forward = SDL_SCANCODE_W; settings.backward = SDL_SCANCODE_S;
                     settings.left = SDL_SCANCODE_A; settings.right = SDL_SCANCODE_D;
