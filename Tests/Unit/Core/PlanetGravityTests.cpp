@@ -179,3 +179,34 @@ TEST_CASE("Hohmann transfers reject bad geometry instead of returning NaN",
     REQUIRE(large.valid);
     REQUIRE(small.total_delta_v_m_s < large.total_delta_v_m_s);
 }
+
+TEST_CASE("A circular orbit altitude is reported only when one exists",
+          "[world][gravity][orbit]") {
+    const double radius = 6'371'000.0;
+    const double mu = aether::world::gravity_parameter(9.81, radius);
+
+    // The raw radius form is pure algebra. A speed at or above escape speed demands
+    // a radius at or below the surface, which is not an orbit - and the raw form
+    // happily returns it, which is exactly why the altitude form exists.
+    const double escape = aether::world::escape_speed(radius, mu);
+    REQUIRE(aether::world::circular_orbit_radius_for_speed(escape, mu) < radius);
+
+    // The surface-aware form refuses any speed whose orbit would be underground.
+    double altitude = -12345.0;
+    REQUIRE_FALSE(
+        aether::world::circular_orbit_altitude_for_speed(escape, radius, mu, altitude));
+    REQUIRE(altitude == -12345.0);  // untouched on failure
+
+    // Exactly the surface circular speed is not an orbit either: zero altitude is
+    // grazing terrain, so it must be rejected rather than reported as 0 m.
+    const double surface_speed = aether::world::circular_orbit_speed(radius, mu);
+    REQUIRE_FALSE(
+        aether::world::circular_orbit_altitude_for_speed(surface_speed, radius, mu, altitude));
+
+    // A real orbit round-trips against the radius-based speed formula.
+    const double target_altitude = 400'000.0;
+    const double speed =
+        aether::world::circular_orbit_speed(radius + target_altitude, mu);
+    REQUIRE(aether::world::circular_orbit_altitude_for_speed(speed, radius, mu, altitude));
+    REQUIRE(altitude == Approx(target_altitude).epsilon(1e-9));
+}

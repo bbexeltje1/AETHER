@@ -91,10 +91,13 @@ inline f64 radial_climb_delta_v(f64 from_radius_m, f64 to_radius_m, f64 mu_m3_s2
     return std::sqrt(value);
 }
 
-/// Altitude at which the circular-orbit speed equals a given horizontal speed, i.e.
-/// the radius where a craft flying at `speed_m_s` would be in a circular orbit.
-/// Returns 0 when the speed is below the surface circular speed (impossible) and
-/// the surface radius when it matches exactly.
+/// Radius at which the circular-orbit speed equals `speed_m_s`, i.e. `mu / v^2`.
+///
+/// This is pure field algebra and knows nothing about the body's surface: for a
+/// slow speed it returns a radius *below* the surface, which is not an orbit. Use
+/// `circular_orbit_altitude_for_speed` when the body radius is known. (An earlier
+/// draft of this comment claimed it returned 0 for such speeds; it cannot, and a
+/// caller relying on that would have been handed an impossible orbit.)
 inline f64 circular_orbit_radius_for_speed(f64 speed_m_s, f64 mu_m3_s2) {
     if (!std::isfinite(speed_m_s) || !std::isfinite(mu_m3_s2) || !(speed_m_s > 0.0) ||
         !(mu_m3_s2 > 0.0)) {
@@ -104,6 +107,19 @@ inline f64 circular_orbit_radius_for_speed(f64 speed_m_s, f64 mu_m3_s2) {
     return std::isfinite(r) && r > 0.0 ? r : 0.0;
 }
 
+/// Altitude above a body of `surface_radius_m` at which a craft moving horizontally
+/// at `speed_m_s` would be in a circular orbit. Returns false - leaving `altitude_m`
+/// untouched - when the speed is at or below the surface circular speed, because no
+/// such orbit exists. The caller must supply the surface radius; without it "below
+/// the surface" is not expressible.
+inline bool circular_orbit_altitude_for_speed(f64 speed_m_s, f64 surface_radius_m,
+                                              f64 mu_m3_s2, f64& altitude_m) {
+    if (!std::isfinite(surface_radius_m) || !(surface_radius_m > 0.0)) return false;
+    const f64 radius = circular_orbit_radius_for_speed(speed_m_s, mu_m3_s2);
+    if (!(radius > surface_radius_m)) return false;
+    altitude_m = radius - surface_radius_m;
+    return true;
+}
 
 /// A two-impulse Hohmann transfer between coplanar circular orbits.
 ///

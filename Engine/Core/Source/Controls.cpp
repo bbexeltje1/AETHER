@@ -133,7 +133,6 @@ SteeringHint drive_towards(const Vec3& desired_world_direction,
     // How far the request is off the nose, measured the way the player reads it:
     // positive is "towards my right".
     const f32 alignment = glm::dot(direction, heading);
-    const f32 sideways = glm::dot(direction, right);
 
     // Steering is the angular error, signed the way the player reads it: positive
     // means "the request is to my right, turn right".

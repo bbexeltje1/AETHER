@@ -777,3 +777,26 @@ the chassis forward axis before and after 30 steps of pure steering: positive
 steering now yaws toward the driver's right (dot with the driver-right vector
 +0.254, previously -0.245). `AetherTests_Game` passes all 165 cases / 6 933
 assertions, every suite is green, and `--selftest` passes.
+
+---
+
+## ADR-0033 — Orbit helpers refuse impossible orbits instead of returning numbers
+
+**Decision.** `circular_orbit_radius_for_speed` stays pure algebra (`mu / v^2`) and
+its comment now says so. A new `circular_orbit_altitude_for_speed(speed, surface,
+mu, out_altitude)` returns false and leaves the output untouched unless the derived
+radius is strictly above the surface. The sandbox HUD uses the new form and states
+plainly when the lander's current speed admits no circular orbit.
+
+**Why.** The original comment claimed the radius helper "returns 0 when the speed is
+below the surface circular speed". It cannot: it has no surface argument, and for a
+speed at or above escape it returns a radius *inside* the body. A caller trusting
+that comment would have displayed an impossible orbit as fact. Splitting the pure
+algebra from the surface-aware question keeps both honest — and the HUD now shows
+`surface_orbit_speed` in the rejection message, so two previously test-only helpers
+now run in the live app.
+
+**Tests.** `[orbit]`: escape speed yields a sub-surface radius from the raw form and
+a refusal from the altitude form, with the output left at its sentinel value; the
+exact surface speed is rejected (zero altitude is grazing terrain); a 400 km orbit
+round-trips within 1e-9 relative.

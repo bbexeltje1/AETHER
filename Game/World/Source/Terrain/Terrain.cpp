@@ -1006,7 +1006,6 @@ TerrainEditResult Terrain::vehicle_track(const Vec3& from, const Vec3& to, f32 w
     TerrainEditResult total;
     const f32 target = -std::abs(depth);
     if (!(width > 0.0f) || target == 0.0f) return total;
-    const f32 distance = glm::distance(Vec2(from.x, from.z), Vec2(to.x, to.z));
     const usize columns = static_cast<usize>(settings_.chunk_count_x);
     const usize rows = static_cast<usize>(settings_.chunk_count_z);
     // One pass over every vertex in the rut's bounding box: a per-sample brush caps

@@ -637,6 +637,21 @@ int main() {
                             to_leo.total_delta_v_m_s, to_leo.transfer_time_s,
                             to_leo.first_burn_m_s, to_leo.second_burn_m_s);
             }
+            // Where the lander's *horizontal* speed would put it in a circular orbit.
+            // Only meaningful above the surface circular speed, and the helper says
+            // so rather than reporting an underground orbit.
+            const double lander_speed = glm::length(lander.velocity_m_s);
+            double lander_orbit_altitude = 0.0;
+            if (aether::world::circular_orbit_altitude_for_speed(
+                    lander_speed, planet_state->radius_m, planet_mu, lander_orbit_altitude)) {
+                ImGui::Text("At %.0f m/s a circular orbit would sit at %.0f km",
+                            lander_speed, lander_orbit_altitude / 1000.0);
+            } else {
+                ImGui::Text("At %.0f m/s no circular orbit exists (below surface speed "
+                            "%.0f m/s)",
+                            lander_speed,
+                            aether::world::surface_orbit_speed(9.81, planet_state->radius_m));
+            }
             ImGui::Text("Altitude above planet datum: %.1f km", altitude / 1000.0);
             ImGui::Text("Sun direction: (%.3f, %.3f, %.3f)",
                         frame_terrain.sun_direction_world[0],
