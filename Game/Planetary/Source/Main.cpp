@@ -5,6 +5,7 @@
 #include <Aether/World/PlanetPatchCache.h>
 #include <Aether/World/PlanetPatch.h>
 #include <Aether/World/PlanetAtmosphere.h>
+#include <Aether/World/PlanetLander.h>
 #include <Aether/World/PlanetSurfaceContact.h>
 
 #include "imgui.h"
@@ -527,20 +528,19 @@ int main() {
                             static_cast<int>(biome_name.size()), biome_name.data(),
                             camera_biome.temperature_c, camera_biome.moisture);
             }
-            // A small lander proves the surface-contact path is live: it falls under
-            // the planet's own gravity, rests on the sampled surface, and slides on
-            // slopes steeper than it can stand on. Position is body-local.
-            static aether::DVec3 lander_body_m =
-                glm::normalize(aether::DVec3(0.35, 0.20, 1.0)) *
-                (planet_state->radius_m + 220.0);
-            static aether::DVec3 lander_velocity(0.0);
+            // A small lander proves the descent path is live. It is advanced by the
+            // fixed-step lander model, so the trajectory is independent of the
+            // frame rate: the raw frame delta would give a different fall every time
+            // the display refresh changed.
+            static aether::world::PlanetLanderState lander;
             static bool lander_initialized = false;
             static aether::f64 lander_rest_time = 0.0;
-            static aether::f64 lander_dynamic_pressure = 0.0;
+            static aether::f64 lander_accumulator = 0.0;
+            constexpr aether::f64 kLanderFixedStep = 1.0 / 120.0;
             if (!lander_initialized) {
-                lander_body_m = glm::normalize(aether::DVec3(0.35, 0.20, 1.0)) *
-                                (planet_state->radius_m + 220.0);
-                lander_velocity = aether::DVec3(0.0);
+                lander = aether::world::PlanetLanderState{};
+                lander.position_m = glm::normalize(aether::DVec3(0.35, 0.20, 1.0)) *
+                                    (planet_state->radius_m + 220.0);
                 lander_initialized = true;
             }
             const auto& planet_collision_recipe = planet_biome_system;
@@ -549,54 +549,42 @@ int main() {
                 if (!planet_collision_recipe) return false;
                 return planet_collision_recipe->sample_height(direction, height);
             };
-            aether::world::PlanetSurfaceSample lander_surface;
-            bool lander_sampled = aether::world::sample_planet_surface(
-                lander_body_m, planet_state->radius_m, 25.0, collision_sampler,
-                lander_surface);
-            const double lander_dt = std::clamp(
-                static_cast<double>(stats.frame_time_ms) / 1000.0, 0.0, 0.05);
-            if (lander_dt > 0.0) {
-                // Planet gravity at the surface: G*M/R^2 with the body's own mass.
-                const double gravity = 9.81 * (planet_state->radius_m / 6'371'000.0);
-                const DVec3 radial = glm::normalize(lander_body_m);
-                lander_velocity -= radial * gravity * lander_dt;
-                // Aerodynamic drag from the same atmosphere model the flight
-                // systems will use. On this body it produces a terminal speed; on
-                // an airless moon the term is exactly zero.
-                const double lander_radius_altitude = glm::length(lander_body_m) -
-                                                      planet_state->radius_m -
-                                                      lander_surface.height_m;
-                const double density = aether::world::atmosphere_density(
-                    lander_radius_altitude, planet_atmosphere);
-                if (density > 0.0) {
-                    const DVec3 drag = aether::world::aerodynamic_drag_force(
-                        lander_velocity, density, 1.1, 6.0);
-                    lander_velocity += (drag / kLanderMassKg) * lander_dt;
+            aether::world::PlanetLanderSettings lander_settings;
+            lander_settings.mass_kg = kLanderMassKg;
+            lander_settings.surface_gravity_m_s2 = 9.81;
+            lander_settings.snap_distance_m = 1.0;
+            lander_settings.normal_epsilon_m = 25.0;
+            lander_settings.max_slope_radians = 0.9;
+            // Accumulate real time and spend it in whole fixed steps; the remainder
+            // carries into the next frame instead of becoming a variable tail step.
+            const double lander_frame_dt = std::clamp(
+                static_cast<double>(stats.frame_time_ms) / 1000.0, 0.0, 0.1);
+            lander_accumulator += lander_frame_dt;
+            // Cap the backlog so a long hitch cannot turn into a hundred steps.
+            lander_accumulator = std::min(lander_accumulator, 0.5);
+            while (lander_accumulator >= kLanderFixedStep) {
+                if (!aether::world::step_planet_lander(
+                        lander, lander_settings, planet_state->radius_m, planet_atmosphere,
+                        kLanderFixedStep, collision_sampler)) {
+                    lander_accumulator = 0.0;
+                    break;
                 }
-                lander_dynamic_pressure =
-                    0.5 * density * glm::length2(lander_velocity);
-                lander_body_m += lander_velocity * lander_dt;
-                aether::world::PlanetGroundContact contact;
-                if (aether::world::resolve_planet_ground_contact(
-                        lander_body_m, lander_velocity, planet_state->radius_m, 1.0, 25.0,
-                        0.9, collision_sampler, contact)) {
-                    if (contact.touched) lander_body_m = contact.position;
-                    if (contact.stood) {
-                        lander_velocity = contact.velocity * 0.92;
-                        if (glm::length2(lander_velocity) < 1e-4) lander_velocity = DVec3(0.0);
-                        lander_rest_time += lander_dt;
-                    } else if (contact.slid) {
-                        lander_rest_time = 0.0;
-                        // Keep sliding: gravity accelerates it down the slope.
-                        lander_velocity = contact.velocity;
-                    }
+                if (lander.resting) {
+                    lander_rest_time += kLanderFixedStep;
+                } else {
+                    lander_rest_time = 0.0;
                 }
+                lander_accumulator -= kLanderFixedStep;
             }
-            lander_sampled = aether::world::sample_planet_surface(
-                lander_body_m, planet_state->radius_m, 25.0, collision_sampler, lander_surface);
+            aether::world::PlanetSurfaceSample lander_surface;
+            const bool lander_sampled = aether::world::sample_planet_surface(
+                lander.position_m, planet_state->radius_m, 25.0, collision_sampler,
+                lander_surface);
             const char* lander_status = !lander_sampled
                 ? "no surface"
-                : (lander_rest_time > 0.5 ? "resting" : "descending");
+                : (lander.resting && lander_rest_time > 0.5
+                       ? "resting"
+                       : (lander.sliding ? "sliding" : "descending"));
             ImGui::Text("Lander: %s | altitude %.1f m | slope %.1f deg | rest %.1f s",
                         lander_status,
                         lander_sampled ? lander_surface.altitude_m : 0.0,
@@ -607,8 +595,8 @@ int main() {
             const double lander_terminal = aether::world::terminal_velocity(
                 kLanderMassKg, 9.81, lander_density, 1.1, 6.0);
             ImGui::Text("Air: %.4f kg/m3 | q %.1f Pa | terminal %.1f m/s | speed %.1f m/s",
-                        lander_density, lander_dynamic_pressure, lander_terminal,
-                        glm::length(lander_velocity));
+                        lander_density, lander.dynamic_pressure_pa, lander_terminal,
+                        glm::length(lander.velocity_m_s));
             ImGui::Text("Altitude above planet datum: %.1f km", altitude / 1000.0);
             ImGui::Text("Sun direction: (%.3f, %.3f, %.3f)",
                         frame_terrain.sun_direction_world[0],

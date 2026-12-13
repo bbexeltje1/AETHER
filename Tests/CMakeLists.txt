@@ -26,7 +26,8 @@ aether_add_test_suite(AetherTests_Core
     Unit/Core/PlanetStreamerTests.cpp Unit/Core/PlanetLodSelectorTests.cpp
     Unit/Core/PlanetPatchCacheTests.cpp
     Unit/Core/PlanetSurfaceContactTests.cpp
-    Unit/Core/PlanetAtmosphereTests.cpp)
+    Unit/Core/PlanetAtmosphereTests.cpp
+    Unit/Core/PlanetLanderTests.cpp)
 aether_add_test_suite(AetherTests_Assets
     Assets/MeshBuilderTests.cpp Assets/ProceduralGeometryTests.cpp
     Assets/CollisionShapeTests.cpp Assets/ValidationTests.cpp)

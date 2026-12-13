@@ -589,3 +589,36 @@ direction and the exact 0.5 rho Cd A v^2 magnitude, linearity in density and the
 quadratic law in speed, analytic terminal velocity and ballistic coefficient,
 convergence to terminal velocity under constant density, slower descent in air than
 in vacuum, and rejection of zero/negative/NaN settings.
+
+---
+
+## ADR-0027 — Descent is a fixed-step model, not a per-frame integration
+
+**Decision.** `Engine/World/Include/Aether/World/PlanetLander.h` composes the three
+planetary subsystems into `step_planet_lander` (exactly `dt` seconds, semi-implicit
+Euler, inverse-square gravity, atmosphere drag, ground contact) and
+`advance_planet_lander` (whole `fixed_dt` steps only, remainder left un-simulated).
+The app keeps a `PlanetLanderState` and a time accumulator, spends whole 1/120 s
+steps, caps the backlog at 0.5 s, and reports the model's own dynamic pressure and
+contacts in the HUD.
+
+**Why.** The previous version integrated with the raw frame delta. That makes the
+trajectory frame-rate dependent: the same descent from 220 m lands at different
+speeds at 30, 60 and 240 FPS, and a hitch multiplies the step. Everything else in
+the engine already uses a fixed-step accumulator (`FixedStepAccumulator`,
+`Docs/ARCHITECTURE.md`), so the lander was the odd one out. A whole-step-only
+advance is deliberate: taking a variable tail step would reintroduce exactly the
+dependence this removes.
+
+**Cost.** Zero allocation, a handful of height samples per step, and at 1/120 s a
+typical frame spends one or two steps. A 0.5 s backlog cap means an extreme hitch
+drops simulated time rather than stalling the frame; that trade-off is visible in
+`state.steps` if it ever matters.
+
+**Tests.** Core asserts bit-identical state between one 600-step stream and 120
+batches of five steps, rest on the surface with zero residual speed, identical
+contact reporting, air slower than vacuum with matching density/dynamic-pressure
+fields, sliding preserved on a 60-degree ramp without sinking, exact step counts
+with no partial step, refusal of zero/NaN dt and of a zero body radius and a
+failing sampler, and inverse-square gravity (a quarter acceleration at one radius
+up, surface value at the ground).
