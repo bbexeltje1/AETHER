@@ -39,6 +39,7 @@ target_include_directories(AetherEngine
 target_link_libraries(AetherEngine
     PUBLIC
         glm::glm
+        FastNoiseLite::FastNoiseLite
         EnTT::EnTT
         nlohmann_json::nlohmann_json
         Jolt
