@@ -35,8 +35,18 @@ bool CharacterRig::initialize(render::SceneRenderer& scene) {
 
 void CharacterRig::update(const PhysicsWorld& physics, const CharacterState& state,
                           f32 look_yaw, f32 look_pitch, f32 delta_seconds) {
-    const Vec3 horizontal(state.velocity.x, 0.0f, state.velocity.z);
-    const f32 speed = glm::length(horizontal);
+    if (!is_finite(state.position)) return;  // retain the last valid pose
+    const Vec3 velocity = is_finite(state.velocity) ? state.velocity : Vec3(0.0f);
+    look_yaw = std::isfinite(look_yaw) ? look_yaw : look_yaw_;
+    look_pitch = std::isfinite(look_pitch) ? look_pitch : look_pitch_;
+    delta_seconds = std::isfinite(delta_seconds)
+        ? std::clamp(delta_seconds, 0.0f, 0.25f) : 0.0f;
+    Vec3 horizontal(velocity.x, 0.0f, velocity.z);
+    f32 speed = glm::length(horizontal);
+    if (!std::isfinite(speed)) {
+        horizontal = Vec3(0.0f);
+        speed = 0.0f;
+    }
     if (speed > 0.12f) {
         const f32 target_yaw = std::atan2(horizontal.x, horizontal.z);
         f32 difference = std::remainder(target_yaw - body_yaw_, 2.0f * kPi);
@@ -63,7 +73,7 @@ void CharacterRig::update(const PhysicsWorld& physics, const CharacterState& sta
     const f32 torso_turn = std::clamp(std::remainder(look_yaw_ - body_yaw_, 2.0f * kPi),
                                       -0.48f, 0.48f);
     const Quat torso_rotation = glm::angleAxis(torso_turn * 0.55f, Vec3(0.0f, 1.0f, 0.0f)) *
-        glm::angleAxis(std::clamp(-state.velocity.y * 0.025f, -0.20f, 0.20f),
+        glm::angleAxis(std::clamp(-velocity.y * 0.025f, -0.20f, 0.20f),
                        Vec3(1.0f, 0.0f, 0.0f));
     const Vec4 suit(0.68f, 0.57f, 0.39f, 1.0f);
     const Vec4 dark(0.17f, 0.19f, 0.21f, 1.0f);
@@ -124,7 +134,7 @@ void CharacterRig::update(const PhysicsWorld& physics, const CharacterState& sta
                 foot_target.y = feet.y;
             }
         } else {
-            foot_target.y = feet.y + 0.08f + std::max(0.0f, state.velocity.y * 0.025f);
+            foot_target.y = feet.y + 0.08f + std::max(0.0f, velocity.y * 0.025f);
         }
 
         const Vec3 hip = basis_point(feet, right, forward, side * 0.13f,

@@ -166,6 +166,43 @@ TEST_CASE("Character rig places boots on sloped ground and raises them in air", 
     scene.shutdown();
 }
 
+TEST_CASE("Character rig sanitizes non-finite animation inputs",
+          "[game][character][animation]") {
+    PhysicsWorld physics;
+    SceneRenderer scene;
+    RenderSettings settings;
+    settings.width = 32;
+    settings.height = 32;
+    std::string error;
+    REQUIRE(scene.initialize(settings, &error));
+    CharacterRig rig;
+    REQUIRE(rig.initialize(scene));
+    CharacterState state;
+    state.position = Vec3(1.0f, 0.9f, -2.0f);
+    state.velocity = Vec3(std::numeric_limits<f32>::quiet_NaN(), 0.0f, 0.0f);
+    state.grounded = true;
+    rig.update(physics, state, std::numeric_limits<f32>::quiet_NaN(),
+               std::numeric_limits<f32>::infinity(),
+               std::numeric_limits<f32>::quiet_NaN());
+    std::vector<SceneInstance> instances;
+    rig.append_instances(instances, false);
+    REQUIRE(instances.size() == CharacterRig::kPartCount);
+    CHECK(std::all_of(instances.begin(), instances.end(), [](const SceneInstance& instance) {
+        return instance.transform.is_finite_transform();
+    }));
+
+    state.position = Vec3(std::numeric_limits<f32>::infinity(), 0.9f, -2.0f);
+    state.velocity = Vec3(0.0f);
+    rig.update(physics, state, 0.0f, 0.0f, 1.0f / 60.0f);
+    std::vector<SceneInstance> after_invalid_position;
+    rig.append_instances(after_invalid_position, false);
+    REQUIRE(after_invalid_position.size() == instances.size());
+    for (usize i = 0; i < instances.size(); ++i)
+        CHECK(glm::length(after_invalid_position[i].transform.position -
+                          instances[i].transform.position) == Catch::Approx(0.0f));
+    scene.shutdown();
+}
+
 TEST_CASE("Character camera sanitizes non-finite inputs", "[game][character][camera]") {
     PhysicsWorld physics;
     CharacterCamera camera;
