@@ -65,6 +65,12 @@ MeshHandle SceneRenderer::add_mesh(const MeshData& mesh) {
     return static_cast<MeshHandle>(impl_->meshes.size());  // 1-based
 }
 
+bool SceneRenderer::update_mesh(MeshHandle handle, const MeshData& mesh) {
+    if (handle == kInvalidMesh || handle > impl_->meshes.size()) return false;
+    impl_->meshes[handle - 1] = mesh;
+    return true;
+}
+
 const MeshData* SceneRenderer::mesh(MeshHandle handle) const {
     if (handle == kInvalidMesh || handle > impl_->meshes.size()) return nullptr;
     return &impl_->meshes[handle - 1];

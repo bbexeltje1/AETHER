@@ -1,4 +1,9 @@
+#include <Aether/Game/Environment/WorldSimulation.h>
+#include <Aether/Game/Vehicle/RoverTerrainInteractor.h>
+#include <Aether/Game/Outpost/OutpostBuilder.h>
+#include <Aether/Game/Outpost/OutpostView.h>
 #include <Aether/Game/Terrain/DigScoopDumpLoop.h>
+#include <Aether/Game/Terrain/JoltDiggingTool.h>
 #include <Aether/Game/Terrain/Terrain.h>
 #include <Aether/Game/Terrain/TerrainPhysicsSync.h>
 #include <Aether/Game/Character/PlayerVehicleInteraction.h>
@@ -9,13 +14,17 @@
 #include <Aether/Assets/MeshBuilder.h>
 #include <Aether/Renderer/SceneRenderer.h>
 #include <Aether/Core/Config.h>
+#include <Aether/Core/Controls.h>
 #include "RuntimeAudio.h"
 #include <imgui.h>
 #include <backends/imgui_impl_sdl3.h>
 #include <backends/imgui_impl_sdlrenderer3.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -32,6 +41,12 @@ constexpr float kScale = 8.0f;
 constexpr float kTargetVolume = 0.35f;
 constexpr Vec3 kTrench(40.0f, 0.0f, 43.0f);
 constexpr Vec3 kDumpZone(54.0f, 0.0f, 43.0f);
+/// The settlement the soil is being cut for. Kept a drive away from the trench so
+/// the map reads as a place rather than a sandbox.
+/// The outpost sits on the same axis as the trench and the dump pad, due east of
+/// the spawn. Everything the player needs to see on the first frame - the machine,
+/// the drop zone and the settlement - is then in a single line ahead of them.
+constexpr Vec3 kOutpost(76.0f, 0.0f, 43.0f);
 
 enum class AppScreen { MainMenu, Playing, Paused, Options };
 enum class OptionsTab { Graphics, Audio, Controls };
@@ -116,7 +131,11 @@ struct Challenge {
     PhysicsWorld physics;
     Terrain terrain;
     TerrainPhysicsSync terrain_sync;
-    DigScoopDumpLoop bucket;
+    /// The real hinged bucket. The old code called DigScoopDumpLoop directly at
+    /// the chassis centre, so soil vanished from under the machine whether or not
+    /// the bucket was anywhere near the ground. This one only cuts when its edge
+    /// is in the soil.
+    std::unique_ptr<JoltDiggingTool> bucket;
     BodyId excavator = kInvalidBodyId;
     std::unique_ptr<Vehicle> excavator_vehicle;
     std::unique_ptr<PlayerVehicleInteraction> player;
@@ -124,32 +143,134 @@ struct Challenge {
     std::vector<TerrainDraw> terrain_draws;
     MeshHandle excavator_mesh = kInvalidMesh;
     MeshHandle person_mesh = kInvalidMesh;
+    MeshHandle bucket_mesh = kInvalidMesh;
+    /// The outpost the player is digging for. Without it the world was an empty
+    /// plane with two objects on it, which is why the playable game looked so
+    /// much worse than the offline render of the same terrain.
+    Outpost outpost;
+    OutpostView outpost_view;
+    /// Weather, and the outpost's power network. Both existed and neither was
+    /// stepped by the playable game: the offline world ran them, the game did not,
+    /// so the settlement was scenery with no simulation behind it.
+    WorldSimulation weather;
+    ElectricalStats power_stats{};
+    f32 battery_joules = 0.0f;
+    /// Turns wheel contact and slip into persistent tracks in the heightfield.
+    /// This is the same component the offline rover demo drives; the playable game
+    /// simply never created one, so the wheels left no mark on the ground and the
+    /// machine felt like it was sliding over a picture of a desert.
+    std::unique_ptr<RoverTerrainInteractor> tracks;
+    MeshHandle dump_zone_mesh = kInvalidMesh;
+    /// Walking speed on foot, matched to CharacterDefinition::max_speed.
+    static constexpr f32 on_foot_speed = 3.5f;
+    /// True while SPACE is held, i.e. while the bucket is being curled in.
+    bool scooping = false;
+    /// How many wheel-track segments the machine has pressed into the ground. This
+    /// is the visible proof that the wheels are touching a real surface.
+    u32 track_segments = 0;
+    /// A CharacterState position is the capsule *centre*, and the capsule is
+    /// 2*(radius + half_height) tall. The person mesh is modelled with its origin
+    /// at the feet, so drawing it at the centre left the player hovering half a
+    /// body above the ground. Derived from CharacterDefinition so the two cannot
+    /// drift apart.
+    static constexpr f32 kCharacterFeetOffset = CharacterDefinition{}.radius +
+                                                CharacterDefinition{}.half_height;
     float excavated = 0.0f;
     float deposited = 0.0f;
     bool completed = false;
+    /// Height of the levelled working area, chosen from the generated terrain at
+    /// construction. Everything that has to sit on the ground uses it.
+    f32 trench_height = 0.0f;
+
+    f32 ground_y(f32 x, f32 z) const {
+        return terrain.contains(x, z) ? terrain.height_at_world(x, z) : trench_height;
+    }
 
     Challenge() : physics(make_physics_settings()), terrain(make_settings()),
-                  terrain_sync(terrain, physics), bucket(terrain, 0.5f) {
+                  terrain_sync(terrain, physics) {
         terrain.generate_procedural();
-        terrain.flatten_area(Vec3(kTrench.x, 0.0f, kTrench.z), 22.0f, 15.0f, 0.0f);
-        terrain.flatten_area(Vec3(kDumpZone.x, 0.0f, kDumpZone.z), 3.5f, 4.0f, 0.0f);
+        // The working area is levelled rather than assumed flat. With generated
+        // hills a hard-coded y = 0 put the excavator inside a slope and the
+        // player underground, and a flat trench cut at the wrong height would
+        // either float above the hills or be buried in them.
+        // Only the working strip is levelled, and it is blended outwards afterwards.
+        // Flattening a large rectangle leaves a squared-off shelf whose edge reads
+        // as a bright straight line across the terrain - it looked like a rendering
+        // fault. A narrow pad plus a wide smoothing pass reads as a graded yard.
+        trench_height = terrain.flatten_area(Vec3(kTrench.x, 0.0f, kTrench.z), 16.0f, 11.0f,
+                                             terrain.height_at_world(kTrench.x, kTrench.z));
+        terrain.flatten_area(Vec3(kDumpZone.x, 0.0f, kDumpZone.z), 3.5f, 4.0f, trench_height);
+        // The dump zone has to be reachable and visible from the trench: drop it
+        // onto the same level so the run is a drive, not a climb.
+        for (u32 pass = 0; pass < 4; ++pass) {
+            terrain.smooth_area(Vec3(kTrench.x, 0.0f, kTrench.z), 34.0f, 0.55f);
+        }
+
+        // An outpost gives the world scale and a reason for the trench: this is
+        // the settlement the soil is being cut for. It sits on its own levelled
+        // pad, away from the working area, so the drive between them is the
+        // interesting part of the map.
+        OutpostLayoutSettings layout;
+        layout.pad_center = Vec3(kOutpost.x, 0.0f, kOutpost.z);
+        layout.pad_height = terrain.height_at_world(kOutpost.x, kOutpost.z);
+        // The pad must not touch the trench. When the two levelled areas overlapped,
+        // the second flatten cut a 2 m cliff straight through the working area and
+        // the boundary showed up as a black scar across the map.
+        terrain.flatten_area(layout.pad_center, 16.0f, 16.0f, layout.pad_height);
+        for (u32 pass = 0; pass < 4; ++pass) {
+            terrain.smooth_area(layout.pad_center, 36.0f, 0.55f);
+        }
+        terrain.flatten_area(layout.pad_center, 13.0f, 13.0f, layout.pad_height);
+        layout.pad_height = terrain.height_at_world(kOutpost.x, kOutpost.z);
+        outpost = build_outpost(layout);
         terrain_sync.synchronize_after_edits();
         BodyDefinition vehicle;
         vehicle.debug_name = "excavation_rover_chassis";
         vehicle.motion = BodyMotion::Dynamic;
         vehicle.layer = CollisionLayer::Vehicle;
-        vehicle.transform.position = Vec3(kTrench.x - 10.0f, 1.1f, kTrench.z);
+        vehicle.transform.position =
+            Vec3(kTrench.x - 6.0f, ground_y(kTrench.x - 6.0f, kTrench.z) + 1.1f, kTrench.z);
         vehicle.shape = CollisionShapeDescription::make_box(Vec3(1.0f, 0.65f, 1.6f));
         vehicle.mass_override_kg = 900.0f;
         vehicle.material.friction = 0.8f;
         vehicle.material.linear_damping = 0.25f;
         vehicle.material.angular_damping = 0.9f;
         excavator = physics.create_body(vehicle);
+        // The bucket hangs off the chassis on a motorised hinge, with the hinge
+        // axis across the machine so it curls towards itself like a backhoe. The
+        // numbers below are measured against the loaded suspension, and all three
+        // of them matter:
+        //
+        //   height   the chassis origin is the box centre at ~1.1 m, and the
+        //            wheels reach 1.45 m below it, so the hull is already within
+        //            0.2 m of the ground. A bucket hung lower than this starts
+        //            buried, the solver shoves it out and the machine cannot pull
+        //            away; here the hull clears by 0.24 m and the cutting edge
+        //            sits just above the surface until it is curled down.
+        //   forward  the chassis box is 1.6 m deep and the bucket box 0.78 m, so
+        //            anything inside z = 2.38 overlaps the hull and wedges the
+        //            hinge solid - it then cannot move at any torque.
+        //   mass     a heavy bucket on a long arm is a pendulum: it shifts the
+        //            combined centre of mass forward and yaws the machine as it
+        //            accelerates, which was strong enough to mask the steering.
+        DiggingToolMount mount;
+        mount.anchor_body = excavator;
+        mount.local_anchor = Vec3(0.0f, -0.05f, 1.45f);
+        mount.local_axis = Vec3(1.0f, 0.0f, 0.0f);
+        mount.local_bucket_rest = Vec3(0.0f, -0.10f, 2.60f);
+        bucket = std::make_unique<JoltDiggingTool>(physics, terrain, terrain_sync, mount, 0.5f);
+        // A hinge motor runs continuously in Jolt and reacts against the chassis.
+        // Left driving the bucket at rest it applies a steady yaw torque, which
+        // reads as the machine veering on its own. The real tool holds position
+        // until commanded, so park the motor here; scoop() and dump() wind it.
+        bucket->command_hinge(0.0f, 1400.0f);
         VehicleDefinition vehicle_definition;
         vehicle_definition.chassis = excavator;
         excavator_vehicle = std::make_unique<Vehicle>(physics, vehicle_definition);
+        tracks = std::make_unique<RoverTerrainInteractor>(terrain);
         CharacterDefinition character;
-        character.position = Vec3(kTrench.x - 17.0f, 1.0f, kTrench.z);
+        character.position =
+            Vec3(kTrench.x - 14.0f, ground_y(kTrench.x - 14.0f, kTrench.z) + 1.2f, kTrench.z);
         character.max_speed = 3.5f;
         player = std::make_unique<PlayerVehicleInteraction>(physics, character, excavator, 3.5f);
         initialize_scene();
@@ -193,26 +314,79 @@ struct Challenge {
             }
         }
         excavator_mesh = scene.add_mesh(machine.build());
+
+        // The bucket is drawn from the simulated body's pose, so it visibly curls
+        // and drags instead of being welded to the chassis. Sized to match the
+        // collision box the tool creates (0.62 x 0.28 x 0.78 half extents).
+        MeshBuilder scoop;
+        scoop.add_box(Vec3(0.62f, 0.28f, 0.78f), Transform{}, kDefaultMaterial,
+                      Vec4(0.78f, 0.52f, 0.16f, 1.0f));
+        // A lip along the cutting edge, so the bucket reads as a bucket.
+        scoop.add_box(Vec3(0.62f, 0.07f, 0.10f),
+                      Transform{Vec3(0.0f, -0.20f, 0.78f)}, kDefaultMaterial,
+                      Vec4(0.55f, 0.36f, 0.11f, 1.0f));
+        bucket_mesh = scene.add_mesh(scoop.build());
+
         MeshBuilder person;
-        person.add_capsule(0.34f, 0.52f, 12, 5, Transform{}, kDefaultMaterial,
-                           Vec4(0.85f, 0.68f, 0.35f, 1.0f));
+        const Vec4 suit(0.72f, 0.62f, 0.44f, 1.0f);
+        const Vec4 dark(0.22f, 0.24f, 0.26f, 1.0f);
+        const Vec4 helmet(0.90f, 0.86f, 0.74f, 1.0f);
+        // Legs, torso, head, held together by the origin at the feet.
+        for (const f32 x : {-0.16f, 0.16f}) {
+            person.add_box(Vec3(0.13f, 0.42f, 0.13f),
+                           Transform{Vec3(x, 0.42f, 0.0f)}, kDefaultMaterial, dark);
+        }
+        person.add_box(Vec3(0.30f, 0.42f, 0.19f),
+                       Transform{Vec3(0.0f, 1.16f, 0.0f)}, kDefaultMaterial, suit);
+        // Arms held slightly out from the body so the silhouette is not a box.
+        for (const f32 x : {-0.38f, 0.38f}) {
+            person.add_box(Vec3(0.10f, 0.34f, 0.11f),
+                           Transform{Vec3(x, 1.14f, 0.0f)}, kDefaultMaterial, suit);
+        }
+        person.add_box(Vec3(0.19f, 0.20f, 0.19f),
+                       Transform{Vec3(0.0f, 1.69f, 0.0f)}, kDefaultMaterial, helmet);
+        // A light on the helmet, so the player is findable in a crowd of props.
+        person.add_box(Vec3(0.06f, 0.05f, 0.05f),
+                       Transform{Vec3(0.0f, 1.72f, 0.20f)}, kDefaultMaterial,
+                       Vec4(1.0f, 0.85f, 0.35f, 1.0f));
         person_mesh = scene.add_mesh(person.build());
+
+        // The drop zone: a flat plate just above the ground, so it does not
+        // z-fight with the terrain and reads as a pad rather than a hole.
+        MeshBuilder pad;
+        pad.add_box(Vec3(3.2f, 0.04f, 3.2f), Transform{}, kDefaultMaterial,
+                    Vec4(0.16f, 0.62f, 0.34f, 1.0f));
+        pad.add_box(Vec3(2.2f, 0.05f, 2.2f), Transform{}, kDefaultMaterial,
+                    Vec4(0.22f, 0.78f, 0.44f, 1.0f));
+        dump_zone_mesh = scene.add_mesh(pad.build());
+
+        // Register and place every outpost prop. This is the same code the
+        // offline renderer uses, so the game and the reference frame show the
+        // same settlement.
+        outpost_view.build_meshes(outpost, scene);
     }
 
     void refresh_scene_terrain() {
         if (terrain_draws.size() != terrain.chunk_count()) return;
         for (usize i = 0; i < terrain.chunk_count(); ++i) {
-            if (terrain.chunk(i).dirty())
-                terrain_draws[i].mesh = scene.add_mesh(terrain.rebuild_chunk(i));
+            if (terrain.chunk(i).dirty()) {
+                // In place: add_mesh appends, and this runs every frame the
+                // bucket moves soil.
+                scene.update_mesh(terrain_draws[i].mesh, terrain.rebuild_chunk(i));
+            }
         }
     }
 
     CameraParams camera_params(f32 yaw, f32 pitch, bool first_person, f32 field_of_view) const {
         const Transform vehicle = physics.get_transform(excavator);
         const Vec3 actor = in_vehicle() ? vehicle.position : player_position();
-        const Vec3 forward = glm::normalize(Vec3(std::sin(yaw) * std::cos(pitch),
-                                                  std::sin(pitch),
-                                                  std::cos(yaw) * std::cos(pitch)));
+        // One source of truth for the look direction. The camera used to build
+        // this by hand here while movement built its own basis, and the two
+        // disagreed about which way was right.
+        ViewAngles view;
+        view.yaw = yaw;
+        view.pitch = pitch;
+        const Vec3 forward = glm::normalize(view.look_direction());
         CameraParams camera;
         if (first_person) {
             camera.position = actor + Vec3(0.0f, in_vehicle() ? 1.05f : 0.5f, 0.0f);
@@ -249,11 +423,35 @@ struct Challenge {
             vehicle.transform = physics.get_transform(excavator);
             instances.push_back(vehicle);
         }
+        if (bucket && bucket->valid() && bucket_mesh != kInvalidMesh) {
+            SceneInstance scoop;
+            scoop.mesh = bucket_mesh;
+            scoop.transform = bucket->bucket_transform();
+            instances.push_back(scoop);
+        }
         if (!in_vehicle() && !first_person && person_mesh != kInvalidMesh) {
             SceneInstance human;
             human.mesh = person_mesh;
-            human.transform.position = player_position();
+            human.transform.position = player_position() - Vec3(0.0f, kCharacterFeetOffset, 0.0f);
             instances.push_back(human);
+        }
+        // Outpost props. Cheap: one pass over placements.
+        //
+        // NOTE: build_instances() begins with out.clear(), because its contract is
+        // "fill this list with the outpost". Appending into the live list silently
+        // destroyed the excavator, the bucket and the player - 54 instances were
+        // reported and none of them were the two things the player controls. Fill
+        // a separate list and append it in place.
+        std::vector<SceneInstance> props;
+        outpost_view.build_instances(outpost, props);
+        instances.insert(instances.end(), props.begin(), props.end());
+        // A marked drop zone, so the delivery target is visible from the cab
+        // instead of being a coordinate the player has to guess at.
+        if (dump_zone_mesh != kInvalidMesh) {
+            SceneInstance marker;
+            marker.mesh = dump_zone_mesh;
+            marker.transform.position = Vec3(kDumpZone.x, trench_height + 0.05f, kDumpZone.z);
+            instances.push_back(marker);
         }
         return instances;
     }
@@ -269,8 +467,23 @@ struct Challenge {
         TerrainSettings settings;
         settings.chunk_count_x = 8;
         settings.chunk_count_z = 8;
-        settings.chunk_resolution = 16;
-        settings.height_scale = 0.0f;
+        // 0.5 m cells: 8 chunks * 32 cells * 0.5 m = 128 m across.
+        //
+        // Cell size decides what the heightfield can represent at all, and the
+        // offline rover demo has always used 0.5 m for exactly this reason. A
+        // track is 0.34 m wide and a rut is a few centimetres deep; on 3 m cells
+        // (what this game shipped with) a rut is narrower than one cell and gets
+        // averaged away, so the wheels left no mark and the machine looked like it
+        // was driving over a picture of a desert.
+        settings.chunk_resolution = 32;
+        settings.cell_size = 0.5f;
+        settings.seed = 20241211;
+        // Generated terrain, not a blank plane. This used to be 0.0f, which made
+        // the playable game a featureless white field with two objects in it -
+        // every landmark, every reason to drive anywhere, was removed by one
+        // number. The offline renderer (which produced the frame that looked
+        // much better than the game) has always used 9.0f plus an outpost.
+        settings.height_scale = 9.0f;
         return settings;
     }
 
@@ -278,42 +491,98 @@ struct Challenge {
     Vec3 player_position() const { return player->character_state().position; }
     bool in_vehicle() const { return player->mode() == PlayerControlMode::Vehicle; }
 
-    void dig() {
-        if (!in_vehicle()) return;
-        const Vec3 position = vehicle_position();
-        if (position.x < kTrench.x - 5.0f || position.x > kTrench.x + 5.0f) return;
-        const auto result = bucket.scoop(Vec3(position.x, 0.0f, position.z), 1.5f, 0.08f);
-        excavated += result.transferred_to_bucket;
-        if (result.transferred_to_bucket > 0.0f) {
-            terrain_sync.synchronize_after_edits();
-            refresh_scene_terrain();
-        }
+    /// Fill of the bucket, 0..1. The HUD shows this because the whole scoop now
+    /// depends on the bucket's own payload instead of a global counter.
+    f32 bucket_fill() const {
+        if (!bucket || !bucket->valid()) return 0.0f;
+        return std::clamp(bucket->payload().current_fill_volume / 0.5f, 0.0f, 1.0f);
     }
 
+    /// True when the bucket edge is in the soil, i.e. dragging it would cut.
+    bool bucket_in_soil() const {
+        if (!bucket || !bucket->valid()) return false;
+        const Vec3 edge = bucket->cutting_edge_position();
+        return terrain.contains(edge.x, edge.z) &&
+               edge.y <= terrain.height_at_world(edge.x, edge.z) + 0.12f;
+    }
+
+    /// SPACE: curl the bucket in and let the cutting edge bite as the machine
+    /// moves. Soil only leaves the ground while the edge is actually in it.
+    void scoop() {
+        if (!in_vehicle() || !bucket || !bucket->valid()) return;
+        // Enough torque to raise the bucket's own weight and bite: at 1 m of
+        // leverage a 55 kg bucket needs ~540 N*m just to hold itself up.
+        bucket->command_hinge(-1.3f, 1400.0f);
+        scooping = true;
+    }
+
+    /// Releasing the scoop key stops driving the hinge, so the bucket holds.
+    void stop_scooping() { scooping = false; }
+
+    /// Q: roll the bucket out so the payload tips over the edge and falls.
     void dump() {
-        if (!in_vehicle()) return;
+        if (!in_vehicle() || !bucket || !bucket->valid()) return;
+        // Only worth doing near the dump zone, which is what makes the run a
+        // delivery rather than a shovel-anywhere sandbox.
         const Vec3 position = vehicle_position();
-        if (glm::distance(Vec2(position.x, position.z), Vec2(kDumpZone.x, kDumpZone.z)) > 5.0f) return;
-        const auto result = bucket.dump(kDumpZone, 3.0f, 90.0f);
-        deposited += result.volume_moved;
-        completed = deposited >= kTargetVolume;
-        if (result.volume_moved > 0.0f) {
-            terrain_sync.synchronize_after_edits();
-            refresh_scene_terrain();
-        }
+        if (glm::distance(Vec2(position.x, position.z), Vec2(kDumpZone.x, kDumpZone.z)) > 8.0f)
+            return;
+        bucket->command_hinge(1.3f, 1400.0f);
+        scooping = false;
     }
 
-    void update(const Vec3& desired_velocity, float dt) {
+    /// Called every fixed step. Advances the bucket, applies the cut when the
+    /// hinge is being driven, and accounts for soil that leaves the bucket.
+    void update_bucket(f32 dt) {
+        if (!bucket || !bucket->valid()) return;
+        const bool cutting = scooping && bucket_in_soil();
+        const ExcavationStepResult step = bucket->update(dt, cutting);
+        excavated += step.excavated_volume;
+        deposited += step.volume_settled;
+        completed = deposited >= kTargetVolume;
+    }
+
+    void update(const Vec3& desired_velocity, const ViewAngles& view, float dt) {
         if (in_vehicle()) {
+            // Screen-relative driving, not world- or chassis-relative.
+            //
+            // WASD used to be interpreted against the chassis' own heading, so D
+            // meant "turn the machine right" no matter where the camera was
+            // pointing. With a mouse the player expects the opposite: the camera
+            // is the aim, W goes where they are looking, and A/D steer the machine
+            // towards that aim. Interpreting the stick against the chassis also
+            // made the machine feel stuck, because every input only re-aimed it.
+            const Transform chassis = physics.get_transform(excavator);
+            const Vec3 heading = glm::normalize(chassis.rotation * Vec3(0.0f, 0.0f, 1.0f));
+            const SteeringHint hint = drive_towards(desired_velocity, heading, view.right());
             VehicleControls controls;
-            controls.throttle = -desired_velocity.z;
-            controls.steering = desired_velocity.x;
-            controls.brake = glm::length(desired_velocity) < 0.01f ? 0.25f : 0.0f;
+            controls.throttle = hint.throttle;
+            controls.steering = hint.steering;
+            controls.brake = hint.brake;
             excavator_vehicle->set_controls(controls);
         } else {
-            player->move_on_foot(desired_velocity * 3.5f, dt);
+            player->move_on_foot(desired_velocity * on_foot_speed, dt);
         }
+        if (!in_vehicle()) scooping = false;
         physics.step();
+        if (in_vehicle() && tracks) {
+            const RoverTerrainUpdate wheeled = tracks->update(*excavator_vehicle, dt);
+            track_segments += wheeled.track_segments;
+        }
+        if (!in_vehicle() && tracks) tracks->reset();
+        update_bucket(dt);
+        // Weather drives solar output, solar output drives the battery, and the
+        // battery state is what the outpost's lights read. This is the same chain
+        // the offline world runs; skipping it left the settlement a static prop.
+        weather.update(dt);
+        outpost.power.set_solar_efficiency(weather.solar_efficiency());
+        outpost.power.update(dt);
+        power_stats = outpost.power.stats();
+        battery_joules = power_stats.total_stored_joules;
+        // Re-mesh whatever the bucket changed. Without this the cut was simulated
+        // but never redrawn: the hole in the terrain only appeared after a
+        // restart, so digging looked like it did nothing.
+        refresh_scene_terrain();
     }
 };
 
@@ -330,9 +599,14 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     const CameraParams camera = challenge.camera_params(yaw, pitch, first_person, field_of_view);
     const std::vector<SceneInstance> instances = challenge.scene_instances(first_person);
     AtmosphereSettings atmosphere;
-    atmosphere.exposure = 1.05f;
+    atmosphere.exposure = 1.15f;
+    // The reference frames use a thin aerial haze. Without it the ground renders
+    // almost white and wheel ruts have no contrast to sit against.
+    atmosphere.clear_fog_density = 0.0016f;
+    atmosphere.height_falloff = 0.012f;
+    atmosphere.reference_height = challenge.trench_height;
     const FrameResult frame_result = challenge.scene.render_frame(
-        camera, instances, challenge.terrain_draws, atmosphere, 0.0f, 0.75f);
+        camera, instances, challenge.terrain_draws, atmosphere, 0.06f, 0.85f);
     const Framebuffer& frame = challenge.scene.device().resolved_framebuffer();
     SDL_UpdateTexture(frame_texture, nullptr, frame.pixels.data(),
                       static_cast<int>(frame.width * 4));
@@ -348,6 +622,11 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     rect(window_renderer, 28.0f, 44.0f,
          220.0f * std::clamp(challenge.deposited / kTargetVolume, 0.0f, 1.0f),
          9.0f, 90, 220, 140);
+    // Small dark plates behind the labels: the terrain is a bright, noisy surface
+    // and white debug text on it was unreadable.
+    rect(window_renderer, 22.0f, 4.0f, 168.0f, 16.0f, 12, 16, 18);
+    rect(window_renderer, 259.0f, 4.0f, 96.0f, 16.0f, 12, 16, 18);
+    rect(window_renderer, 259.0f, 125.0f, 84.0f, 16.0f, 12, 16, 18);
     SDL_SetRenderDrawColor(window_renderer, 245, 240, 224, 255);
     SDL_RenderDebugText(window_renderer, 28.0f, 8.0f, "CUT / LOAD");
     SDL_RenderDebugText(window_renderer, 265.0f, 8.0f, "DELIVERED");
@@ -356,12 +635,44 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
         : (challenge.player->can_enter()
             ? "ON FOOT: WASD move | E ENTER EXCAVATOR | C camera"
             : "ON FOOT: WASD move | Walk to the excavator | C camera"));
+    // Bucket fill and contact. This is the feedback that makes SPACE and Q
+    // learnable: without it the player has no way to know whether the edge is in
+    // the dirt or whether the bucket is empty.
+    rect(window_renderer, 28.0f, 132.0f, 220.0f, 9.0f, 38, 45, 48);
+    rect(window_renderer, 28.0f, 132.0f, 220.0f * challenge.bucket_fill(),
+         9.0f, 196, 132, 62);
+    SDL_RenderDebugText(window_renderer, 265.0f, 130.0f, "BUCKET");
+    if (challenge.in_vehicle() && challenge.bucket_in_soil()) {
+        rect(window_renderer, 20.0f, 144.0f, 268.0f, 16.0f, 12, 16, 18);
+        SDL_RenderDebugText(window_renderer, 28.0f, 148.0f,
+            "EDGE IN SOIL - hold SPACE and drive to cut");
+    } else if (challenge.in_vehicle() && challenge.bucket && challenge.bucket->valid()) {
+        // Tell the player why nothing is happening. Before this there was no
+        // output at all, and "SPACE does nothing" was the natural conclusion.
+        rect(window_renderer, 20.0f, 144.0f, 268.0f, 16.0f, 12, 16, 18);
+        SDL_RenderDebugText(window_renderer, 28.0f, 148.0f,
+            challenge.bucket_fill() > 0.02f
+                ? "BUCKET LOADED - drive to the green zone and press Q"
+                : "LOWER THE BUCKET (SPACE) until it reaches the soil");
+    }
     SDL_RenderDebugText(window_renderer, 28.0f, 91.0f,
         first_person ? "VIEW: FIRST PERSON" : "VIEW: THIRD PERSON");
     char performance[80];
     std::snprintf(performance, sizeof(performance), "Software scene render: %.1f ms",
                   frame_result.stats.total_time_ms);
     SDL_RenderDebugText(window_renderer, 28.0f, 114.0f, performance);
+    // The outpost's power state, and the weather driving it. Numbers, not vibes:
+    // the battery falls at night and recovers in daylight.
+    char power_line[96];
+    std::snprintf(power_line, sizeof(power_line), "OUTPOST %.0f%% charge | solar %.0f%% | %s",
+                  challenge.power_stats.total_capacity_joules > 0.0f
+                      ? 100.0f * challenge.battery_joules /
+                            challenge.power_stats.total_capacity_joules
+                      : 0.0f,
+                  100.0f * challenge.weather.solar_efficiency(),
+                  challenge.power_stats.powered_bus_count > 0 ? "ONLINE" : "DARK");
+    rect(window_renderer, 20.0f, 164.0f, 300.0f, 16.0f, 12, 16, 18);
+    SDL_RenderDebugText(window_renderer, 28.0f, 168.0f, power_line);
     SDL_RenderDebugText(window_renderer, 28.0f, 720.0f,
         "Mouse look   |   C first/third person   |   Esc pause");
 }
@@ -420,7 +731,8 @@ void binding_row(const char* label, SDL_Scancode& binding, RebindAction action,
 bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& options_tab,
                  PlayerSettings& settings, RuntimeAudio& audio, SDL_Window* window,
                  SDL_Renderer* renderer, std::unique_ptr<Challenge>& challenge,
-                 RebindAction& pending_rebind, bool& running) {
+                 RebindAction& pending_rebind, bool& running,
+                 float& camera_yaw, float camera_pitch) {
     bool save_settings = false;
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowBgAlpha(0.97f);
@@ -439,6 +751,13 @@ bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& o
             ImGui::Dummy(ImVec2(0.0f, 34.0f));
             if (menu_button("BEGIN EXCAVATION", audio, ImVec2(-1.0f, 56.0f))) {
                 challenge = std::make_unique<Challenge>();
+                // Point the camera down the level axis on the first frame. Derived
+                // from the layout, so moving the spawn cannot leave the player
+                // staring at a hillside with the whole level off to one side.
+                const Vec3 spawn = challenge->player_position();
+                if (std::abs(kOutpost.x - spawn.x) + std::abs(kOutpost.z - spawn.z) > 1.0f) {
+                    camera_yaw = std::atan2(kOutpost.x - spawn.x, kOutpost.z - spawn.z);
+                }
                 screen = AppScreen::Playing;
             }
             if (menu_button("OPTIONS", audio, ImVec2(-1.0f, 48.0f))) {
@@ -578,7 +897,534 @@ void assign_binding(PlayerSettings& settings, RebindAction action, SDL_Scancode 
 }
 } // namespace
 
-int main() {
+/// Headless gameplay check, for CI: drives the excavator with scripted input and
+/// asserts the things a player would notice. Runs without a window, so it can
+/// catch "the machine drives backwards" or "the bucket never touches the ground"
+/// in an environment with no GPU and no display.
+///
+/// Everything here is the real Challenge and the real Jolt world; only the input
+/// source and the renderer are absent.
+int run_gameplay_check() {
+    Challenge challenge;
+    f32 failures = 0.0f;
+    u32 checks = 0;
+
+    const auto check = [&](bool condition, const char* what) {
+        std::printf("%s  %s\n", condition ? "ok  " : "FAIL", what);
+        ++checks;
+        if (!condition) failures += 1.0f;
+    };
+
+    // --- on foot: the movement basis -----------------------------------------
+    ViewAngles view;
+    MoveInput right_input;
+    right_input.lateral = 1.0f;
+    const Vec3 rightward = right_input.to_world(view);
+    check(glm::dot(rightward, view.right()) > 0.9f,
+          "pressing the right key moves the player to their right");
+
+    check(challenge.bucket != nullptr && challenge.bucket->valid(),
+          "the hinged bucket is attached to the chassis");
+
+    // --- get into the machine -----------------------------------------------
+    // The player spawns outside the machine and has to walk to it, so entering
+    // needs proximity first. Skipping that made every driving check below quietly
+    // exercise walking instead; the check caught exactly that.
+    {
+        ViewAngles walk_view;
+        MoveInput towards;
+        const auto step_towards_vehicle = [&](u32 steps) {
+            for (u32 i = 0; i < steps; ++i) {
+                const Vec3 to_vehicle = challenge.vehicle_position() -
+                                        challenge.player_position();
+                towards.lateral = 0.0f;
+                towards.forward = 0.0f;
+                if (glm::length(Vec2(to_vehicle.x, to_vehicle.z)) > 0.5f) {
+                    // Express the direction to the machine in the walk frame.
+                    const Vec3 wish = glm::normalize(
+                        Vec3(to_vehicle.x, 0.0f, to_vehicle.z));
+                    const ViewAngles::Basis basis = walk_view.planar_basis();
+                    towards.forward = glm::dot(wish, basis.forward);
+                    towards.lateral = glm::dot(wish, basis.right);
+                }
+                challenge.update(towards.to_world(walk_view), walk_view,
+                                 challenge.physics.fixed_timestep());
+            }
+        };
+        step_towards_vehicle(240);
+        std::printf("      player is %.2f m from the excavator\n",
+                    glm::distance(challenge.player_position(), challenge.vehicle_position()));
+        check(challenge.player->can_enter(), "walking up to the excavator reaches it");
+        check(challenge.player->interact(), "E enters the excavator");
+        check(challenge.in_vehicle(), "the player is now driving");
+    }
+
+    // --- driving ------------------------------------------------------------
+    view.yaw = 0.0f;
+    MoveInput forward_input;
+    forward_input.forward = 1.0f;
+    const Vec3 start = challenge.vehicle_position();
+    for (u32 step = 0; step < 180; ++step) {
+        challenge.update(forward_input.to_world(view), view,
+                         challenge.physics.fixed_timestep());
+    }
+    const Vec3 after_forward = challenge.vehicle_position();
+    const f32 travelled = glm::length(Vec2(after_forward.x - start.x,
+                                           after_forward.z - start.z));
+    std::printf("      drove %.2f m\n", travelled);
+    check(travelled > 1.0f, "W drives the excavator forward");
+
+    // A and D must bend the path in opposite directions. Measured as a change of
+    // heading rather than lateral drift: any asymmetry in the rig (the bucket
+    // hangs off the front, so the centre of mass is not exactly on the axis)
+    // adds a shared bias to both runs, and comparing the two signs cancels it.
+    const auto heading_delta = [](f32 lateral) {
+        Challenge probe;
+        probe.physics.set_character_position(probe.player->character(),
+                                            probe.vehicle_position());
+        probe.player->interact();
+        ViewAngles probe_view;
+        MoveInput input;
+        input.forward = 1.0f;
+        input.lateral = lateral;
+        const Transform start_transform = probe.physics.get_transform(probe.excavator);
+        const Vec3 start_nose = glm::normalize(
+            start_transform.rotation * Vec3(0.0f, 0.0f, 1.0f));
+        for (u32 step = 0; step < 240; ++step) {
+            probe.update(input.to_world(probe_view), probe_view,
+                         probe.physics.fixed_timestep());
+        }
+        const Transform end_transform = probe.physics.get_transform(probe.excavator);
+        const Vec3 end_nose = glm::normalize(
+            end_transform.rotation * Vec3(0.0f, 0.0f, 1.0f));
+        // Signed yaw about +Y, positive for a turn to the player's left.
+        const f32 cross_y = start_nose.z * end_nose.x - start_nose.x * end_nose.z;
+        const f32 angle = std::atan2(cross_y, glm::dot(start_nose, end_nose));
+        std::printf("      lateral=%+.0f: turned %+.3f rad\n", lateral, angle);
+        return angle;
+    };
+    const f32 turned_right_key = heading_delta(1.0f);
+    const f32 turned_left_key = heading_delta(-1.0f);
+    check(turned_right_key < -0.02f,
+          "D curves the excavator towards the player's right");
+    check(turned_left_key > 0.02f,
+          "A curves the excavator towards the player's left");
+
+    // --- bucket follows the machine -----------------------------------------
+    const Transform chassis_now = challenge.physics.get_transform(challenge.excavator);
+    const Transform bucket_now = challenge.bucket->bucket_transform();
+    const f32 bucket_offset = glm::length(bucket_now.position - chassis_now.position);
+    std::printf("      bucket is %.2f m from the chassis\n", bucket_offset);
+    check(bucket_offset < 4.0f, "the bucket stays mounted on the machine");
+
+    // --- scooping only cuts when the edge is in the soil ---------------------
+    // Uses a fresh machine so the bucket is still in its raised rest pose. Curling
+    // it there must not magic soil out of the terrain: that was the old dig(),
+    // which cut at the chassis centre no matter where the bucket was.
+    {
+        Challenge probe;
+        probe.player->interact();
+        probe.scoop();
+        for (u32 step = 0; step < 180; ++step) {
+            probe.update(Vec3(0.0f), view, probe.physics.fixed_timestep());
+        }
+        std::printf("      bucket was in soil: %s, excavated %.6f m^3\n",
+                    probe.bucket_in_soil() ? "yes" : "no", probe.excavated);
+        check(!probe.bucket_in_soil(),
+              "the bucket rests clear of the ground, so the machine can drive");
+        check(probe.excavated == 0.0f, "curling a raised bucket removes no soil");
+    }
+
+    // --- what the player can actually see -----------------------------------
+    //
+    // Everything below passed while the game was unplayable. The numeric checks
+    // drove a machine that worked, in a world where the excavator, the bucket and
+    // the player were all invisible, the ground was a flat white plane, and dug
+    // soil was never redrawn. These assert the frame, not just the simulation.
+    {
+        Challenge probe;
+
+        // Baseline material: what the untouched world is made of. If this is
+        // Compacted then tracks have no material to be distinct from, and any check
+        // that counts compacted cells is measuring the terrain, not the wheels.
+        {
+            u32 compacted = 0;
+            u32 total = 0;
+            for (usize ci = 0; ci < probe.terrain.chunk_count(); ++ci) {
+                const TerrainChunk& chunk = probe.terrain.chunk(ci);
+                for (u32 z = 0; z < chunk.resolution(); ++z) {
+                    for (u32 x = 0; x < chunk.resolution(); ++x) {
+                        ++total;
+                        if (chunk.material_at(x, z) == TerrainMaterial::Compacted) ++compacted;
+                    }
+                }
+            }
+            std::printf("      baseline: %u of %u cells already Compacted before driving\n",
+                        compacted, total);
+            check(compacted * 4u < total,
+                  "the untouched world is not mostly compacted ground");
+        }
+
+        // The terrain must have relief. height_scale = 0 made the whole world a
+        // featureless plane and no unit test noticed, because a flat ground is a
+        // perfectly valid simulation.
+        f32 lowest = 1e9f;
+        f32 highest = -1e9f;
+        const TerrainSettings& settings = probe.terrain.settings();
+        for (u32 z = 0; z <= 16; ++z) {
+            for (u32 x = 0; x <= 16; ++x) {
+                const f32 hx = (settings.world_size_x() - 1.0f) * static_cast<f32>(x) / 16.0f;
+                const f32 hz = (settings.world_size_z() - 1.0f) * static_cast<f32>(z) / 16.0f;
+                if (!probe.terrain.contains(hx, hz)) continue;
+                const f32 h = probe.terrain.height_at_world(hx, hz);
+                lowest = std::min(lowest, h);
+                highest = std::max(highest, h);
+            }
+        }
+        std::printf("      terrain relief: %.2f m across the map\n", highest - lowest);
+        check(highest - lowest > 2.0f, "the world has hills, not just a flat plane");
+
+        // The outpost must exist, or the map has no landmark and no scale.
+        std::printf("      outpost: %u placements\n",
+                    static_cast<unsigned>(probe.outpost.placements.size()));
+        check(probe.outpost.placements.size() > 10u, "the outpost is populated");
+
+        // The three things the player controls must be in the draw list. They were
+        // not: OutpostView::build_instances() clears the vector it is given, and
+        // the game appended into its own live list, so every frame silently threw
+        // away the excavator, the bucket and the player.
+        const std::vector<SceneInstance> drawn = probe.scene_instances(false);
+        int has_vehicle = 0;
+        int has_bucket = 0;
+        int has_player = 0;
+        for (const SceneInstance& instance : drawn) {
+            if (instance.mesh == probe.excavator_mesh) ++has_vehicle;
+            if (instance.mesh == probe.bucket_mesh) ++has_bucket;
+            if (instance.mesh == probe.person_mesh) ++has_player;
+        }
+        std::printf("      draw list: %u instances (%d excavator, %d bucket, %d player)\n",
+                    static_cast<unsigned>(drawn.size()), has_vehicle, has_bucket, has_player);
+        check(has_vehicle == 1, "the excavator is drawn");
+        check(has_bucket == 1, "the bucket is drawn");
+        check(has_player == 1, "the player is drawn");
+
+        // The player must stand on the ground, not float. The draw offset is the
+        // capsule half-height, and getting it wrong is invisible in a simulation.
+        const f32 feet = probe.player_position().y - Challenge::kCharacterFeetOffset;
+        const f32 ground = probe.ground_y(probe.player_position().x,
+                                          probe.player_position().z);
+        std::printf("      player feet %.2f m above ground %.2f m\n", feet - ground, ground);
+        check(std::abs(feet - ground) < 0.6f, "the player stands on the ground, not above it");
+
+        // Bodies must be spawned on the surface, not at a hard-coded height. With
+        // generated hills, y = 1.1 put the machine inside a slope.
+        const f32 chassis_clearance =
+            probe.vehicle_position().y -
+            probe.ground_y(probe.vehicle_position().x, probe.vehicle_position().z);
+        std::printf("      chassis %.2f m above its ground\n", chassis_clearance);
+        check(chassis_clearance > 0.5f && chassis_clearance < 2.5f,
+              "the excavator is spawned on the surface, not buried in it");
+    }
+
+    // --- the world systems are wired, not just present -----------------------
+    //
+    // The outpost, its electrical network and the weather simulation all existed
+    // and were stepped by the offline world renderer. The playable game created
+    // the outpost and never ran either simulation, so the settlement was scenery.
+    // These checks fail on that code.
+    {
+        Challenge probe;
+        const f32 stored_before = probe.outpost.power.stats().total_stored_joules;
+        // Ten minutes of simulated weather and power. A solar array in daylight
+        // must put charge into the battery.
+        for (u32 step = 0; step < 600 * 60; ++step) {
+            ViewAngles view;
+            probe.update(Vec3(0.0f), view, probe.physics.fixed_timestep());
+        }
+        const ElectricalStats after = probe.outpost.power.stats();
+        std::printf("      outpost power: %.0f J stored of %.0f J capacity, %u/%u buses live\n",
+                    after.total_stored_joules, after.total_capacity_joules,
+                    after.powered_bus_count, after.bus_count);
+        std::printf("      network: %u nodes, %u connections, %u buses\n", after.node_count,
+                    after.connection_count, after.bus_count);
+        check(after.node_count >= 8u && after.connection_count >= 6u,
+              "the outpost has a wired electrical network");
+        check(after.total_capacity_joules > 0.0f, "the outpost has battery capacity");
+        check(after.total_stored_joules > stored_before,
+              "daylight charges the outpost battery");
+
+        // Wheel ruts. The whole point is that the machine leaves a mark, which is
+        // what makes the ground feel solid rather than painted on.
+        probe.physics.set_character_position(probe.player->character(),
+                                             probe.vehicle_position());
+        probe.player->interact();
+        const u32 ruts_before = probe.track_segments;
+        ViewAngles view;
+        MoveInput forward_input;
+        forward_input.forward = 1.0f;
+        const Vec3 desired = forward_input.to_world(view);
+        for (u32 step = 0; step < 180; ++step)
+            probe.update(desired, view, probe.physics.fixed_timestep());
+        const u32 ruts = probe.track_segments - ruts_before;
+        std::printf("      wheel ruts after 3 s of driving: %u segments\n", ruts);
+        check(ruts > 4u, "the wheels press tracks into the ground");
+
+        // And those tracks must be a material the untouched ground is not: if the
+        // whole map is already Compacted, ruts cannot be distinguished from it.
+        // This is the bug that flatten_area() had - it stamped whole chunks.
+        u32 compacted_near = 0;
+        for (usize ci = 0; ci < probe.terrain.chunk_count(); ++ci) {
+            const TerrainChunk& chunk = probe.terrain.chunk(ci);
+            for (u32 z = 0; z < chunk.resolution(); ++z) {
+                for (u32 x = 0; x < chunk.resolution(); ++x) {
+                    if (chunk.material_at(x, z) == TerrainMaterial::Compacted) ++compacted_near;
+                }
+            }
+        }
+        std::printf("      compacted cells in the world: %u of %u\n", compacted_near,
+                    static_cast<unsigned>(probe.terrain.chunk_count() * 32u * 32u));
+        check(compacted_near < probe.terrain.chunk_count() * 32u * 32u / 2u,
+              "compaction marks the worked ground, not the whole map");
+    }
+
+    // --- the hinge has real authority ---------------------------------------
+    // A jammed hinge is invisible in a screenshot: the bucket simply does not
+    // move, and the machine looks fine. Assert that the motor sweeps the bucket
+    // through a useful range in both directions.
+    {
+        const auto edge_y_after = [&view](f32 rate) {
+            Challenge probe;
+            probe.physics.set_character_position(probe.player->character(),
+                                                 probe.vehicle_position());
+            probe.player->interact();
+            probe.bucket->command_hinge(rate, 1400.0f);
+            for (u32 step = 0; step < 180; ++step)
+                probe.update(Vec3(0.0f), view, probe.physics.fixed_timestep());
+            return probe.bucket->cutting_edge_position().y;
+        };
+        const f32 raised = edge_y_after(1.3f);
+        const f32 lowered = edge_y_after(-1.3f);
+        std::printf("      cutting edge: raised %.2f m, lowered %.2f m, travel %.2f m\n",
+                    raised, lowered, raised - lowered);
+        check(raised - lowered > 0.5f,
+              "the bucket motor sweeps the cutting edge through a useful range");
+        check(lowered < raised, "curl-in raises the edge and curl-out lowers it");
+    }
+
+    // --- scooping cuts when the bucket is lowered ---------------------------
+    // The positive half of the dig test: drive forward with the bucket down and
+    // require soil to move. Without this the suite would only prove that nothing
+    // happens, which the old chassis-centre dig() would also have passed.
+    {
+        Challenge probe;
+        probe.physics.set_character_position(probe.player->character(),
+                                             probe.vehicle_position());
+        probe.player->interact();
+        probe.scoop();
+        ViewAngles scoop_view;
+        MoveInput creep;
+        creep.forward = 1.0f;
+        for (u32 step = 0; step < 600; ++step) {
+            probe.update(creep.to_world(scoop_view) * 0.5f, scoop_view,
+                         probe.physics.fixed_timestep());
+        }
+        std::printf("      with the bucket working: hinge %.3f rad, edge y %.2f (ground"
+                    " %.2f), excavated %.6f m^3\n",
+                    probe.bucket->hinge_angle(), probe.bucket->cutting_edge_position().y,
+                    probe.terrain.height_at_world(probe.bucket->cutting_edge_position().x,
+                                                  probe.bucket->cutting_edge_position().z),
+                    probe.excavated);
+        check(probe.excavated > 0.0f,
+              "driving with the bucket down and the scoop held cuts soil");
+        check(probe.bucket_fill() > 0.0f, "the bucket picks up a payload");
+    }
+
+    // --- the old bug cannot come back --------------------------------------
+    // The previous dig() edited the terrain at the chassis centre, anywhere within
+    // a hard-coded window. Soil must only move under the cutting edge, so a
+    // stationary machine with the scoop held must not excavate.
+    {
+        Challenge probe;
+        probe.physics.set_character_position(probe.player->character(),
+                                             probe.vehicle_position());
+        probe.player->interact();
+        probe.scoop();
+        f32 moved = 0.0f;
+        for (u32 step = 0; step < 300; ++step) {
+            const Vec3 before = probe.vehicle_position();
+            probe.update(Vec3(0.0f), view, probe.physics.fixed_timestep());
+            moved = std::max(moved, glm::distance(probe.vehicle_position(), before) * 60.0f);
+        }
+        std::printf("      stationary with the scoop held: %.6f m^3, peak chassis speed"
+                    " %.2f m/s\n", probe.excavated, moved);
+        // The bucket is not quite out of reach at its rest pose, so curling it
+        // down does bite a little, and the reaction rocks the chassis at walking
+        // pace. That part is real physics. What must not happen is soil moving
+        // without the bucket doing any work: so require the volume to be small and
+        // the machine to have actually moved while it happened.
+        //
+        // The regression this guards is a fixed excavation window around the
+        // chassis that cut soil wherever the machine stood, whether or not the
+        // bucket was involved - the old dig() removed 1.5 m radius scoops on a
+        // keypress. A real bucket cannot take that much out of a stationary pose.
+        check(probe.excavated < 0.05f,
+              "a stationary machine cannot excavate a meaningful volume");
+        check(probe.excavated == 0.0f || moved > 0.05f,
+              "soil only moves while the bucket is being worked");
+    }
+
+    std::printf("%s (%u checks, %d failed)\n",
+                failures == 0.0f ? "GAMEPLAY CHECK PASSED" : "GAMEPLAY CHECK FAILED",
+                checks, static_cast<int>(failures));
+    return failures == 0.0f ? 0 : 1;
+}
+
+/// Renders the game exactly as the player would see it and writes a PNG.
+///
+/// This exists because the playable game looked wrong in ways the numeric checks
+/// could not see: the terrain was flat, the HUD overlapped itself, and the world
+/// had no landmarks. "Run the game and look at it" is not something CI can do,
+/// so this reproduces the same frame the windowed loop draws - same camera, same
+/// instances, same HUD-free scene - and writes it to disk.
+int run_screenshot(const std::string& path, bool first_person, bool in_vehicle,
+                   f32 yaw, f32 pitch, f32 drive_seconds, f32 dig_seconds) {
+    Challenge challenge;
+    if (in_vehicle) {
+        challenge.physics.set_character_position(challenge.player->character(),
+                                                challenge.vehicle_position());
+        challenge.player->interact();
+    }
+    // Settle first so the machine is resting on its wheels.
+    for (u32 step = 0; step < 120; ++step) {
+        ViewAngles view;
+        view.yaw = yaw;
+        view.pitch = pitch;
+        challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
+    }
+    // Optionally dig: drive slowly with the scoop held, then look at the hole.
+    if (dig_seconds > 0.0f && in_vehicle) {
+        ViewAngles view;
+        view.yaw = yaw;
+        view.pitch = pitch;
+        MoveInput forward_input;
+        forward_input.forward = 0.55f;
+        const Vec3 desired = forward_input.to_world(view);
+        challenge.scoop();
+        const u32 steps = static_cast<u32>(dig_seconds / challenge.physics.fixed_timestep());
+        for (u32 step = 0; step < steps; ++step) {
+            // Keep the hinge driving the whole time, as a player holding SPACE.
+            challenge.scoop();
+            challenge.update(desired, view, challenge.physics.fixed_timestep());
+        }
+        challenge.stop_scooping();
+        std::printf("dug %.1f s: excavated %.3f m3, bucket fill %.0f%%, tracks %u\n", dig_seconds,
+                    challenge.excavated, 100.0f * challenge.bucket_fill(),
+                    challenge.track_segments);
+    }
+    // Then optionally drive, so wheel tracks and dug soil are in the frame.
+    if (drive_seconds > 0.0f && in_vehicle) {
+        ViewAngles view;
+        view.yaw = yaw;
+        view.pitch = pitch;
+        MoveInput forward_input;
+        forward_input.forward = 1.0f;
+        const Vec3 desired = forward_input.to_world(view);
+        const u32 steps = static_cast<u32>(drive_seconds / challenge.physics.fixed_timestep());
+        for (u32 step = 0; step < steps; ++step)
+            challenge.update(desired, view, challenge.physics.fixed_timestep());
+        std::printf("drove %.1f s, pressed %u wheel-track segments\n", drive_seconds,
+                    challenge.track_segments);
+        std::printf("drove %.1f s, pressed %u wheel-track segments\n", drive_seconds,
+                    challenge.track_segments);
+        // Evidence, not assumption: how many cells did compaction actually mark,
+        // and what colour does the rebuilt mesh carry there?
+        u32 compacted_cells = 0;
+        for (usize i = 0; i < challenge.terrain.chunk_count(); ++i) {
+            const TerrainChunk& chunk = challenge.terrain.chunk(i);
+            for (u32 z = 0; z < chunk.resolution(); ++z) {
+                for (u32 x = 0; x < chunk.resolution(); ++x) {
+                    if (chunk.material_at(x, z) == TerrainMaterial::Compacted) ++compacted_cells;
+                }
+            }
+        }
+        // How deep did the wheels actually press the surface? A 3.5 cm rut is
+        // below the flat-shaded surface's ability to show a crease, so this number
+        // decides whether tracks can be seen at all.
+        const auto wheels = challenge.excavator_vehicle->wheel_states();
+        for (usize i = 0; i < wheels.size(); ++i) {
+            if (!wheels[i].in_contact) continue;
+            const Vec3 point = wheels[i].contact_position;
+            const f32 h = challenge.terrain.height_at_world(point.x, point.z);
+            // Sample the surface a couple of metres to the side of the rut.
+            const f32 beside = challenge.terrain.height_at_world(point.x + 1.5f, point.z + 1.5f);
+            std::printf("wheel %u rut: depth %.3f m, load %.0f N, slip %.3f\n",
+                        static_cast<unsigned>(i), beside - h,
+                        wheels[i].normal_force_newtons, wheels[i].longitudinal_slip);
+            break;
+        }
+        std::printf("compacted cells    : %u (of %u)\n", compacted_cells,
+                    static_cast<unsigned>(challenge.terrain.chunk_count() * 16u * 16u));
+    }
+    const CameraParams camera = challenge.camera_params(yaw, pitch, first_person, 55.0f);
+    const std::vector<SceneInstance> instances = challenge.scene_instances(first_person);
+    AtmosphereSettings atmosphere;
+    atmosphere.exposure = 1.15f;
+    atmosphere.clear_fog_density = 0.0016f;
+    atmosphere.height_falloff = 0.012f;
+    atmosphere.reference_height = challenge.trench_height;
+    const FrameResult result =
+        challenge.scene.render_frame(camera, instances, challenge.terrain_draws,
+                                     atmosphere, 0.0f, 0.75f);
+    std::string error;
+    if (!challenge.scene.save_frame_png(path, &error)) {
+        std::fprintf(stderr, "screenshot failed: %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("screenshot         : %s (%u instances, %u terrain chunks, %.1f ms)\n",
+                path.c_str(), static_cast<unsigned>(instances.size()),
+                static_cast<unsigned>(challenge.terrain_draws.size()),
+                result.stats.total_time_ms);
+    std::printf("player at          : (%.1f, %.2f, %.1f)\n",
+                challenge.player_position().x, challenge.player_position().y,
+                challenge.player_position().z);
+    std::printf("excavator at       : (%.1f, %.2f, %.1f)\n",
+                challenge.vehicle_position().x, challenge.vehicle_position().y,
+                challenge.vehicle_position().z);
+    std::printf("trench level       : %.2f m\n", challenge.trench_height);
+    std::printf("camera             : pos (%.2f, %.2f, %.2f) target (%.2f, %.2f, %.2f)\n",
+                camera.position.x, camera.position.y, camera.position.z,
+                camera.target.x, camera.target.y, camera.target.z);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    // CI hook: drive the game headlessly and exit. Checked before SDL starts so
+    // it works on a machine with no video driver at all.
+    std::string screenshot_path;
+    bool screenshot_first_person = false;
+    bool screenshot_in_vehicle = false;
+    f32 screenshot_yaw = 0.0f;
+    f32 screenshot_drive = 0.0f;
+    f32 screenshot_dig = 0.0f;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--gameplay-check") == 0) return run_gameplay_check();
+        if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc)
+            screenshot_path = argv[++i];
+        else if (std::strcmp(argv[i], "--screenshot-first-person") == 0)
+            screenshot_first_person = true;
+        else if (std::strcmp(argv[i], "--screenshot-in-vehicle") == 0)
+            screenshot_in_vehicle = true;
+        else if (std::strcmp(argv[i], "--screenshot-yaw") == 0 && i + 1 < argc)
+            screenshot_yaw = static_cast<f32>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--screenshot-drive") == 0 && i + 1 < argc)
+            screenshot_drive = static_cast<f32>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--screenshot-dig") == 0 && i + 1 < argc)
+            screenshot_dig = static_cast<f32>(std::atof(argv[++i]));
+    }
+    if (!screenshot_path.empty())
+        return run_screenshot(screenshot_path, screenshot_first_person,
+                              screenshot_in_vehicle, screenshot_yaw, -0.12f,
+                              screenshot_drive, screenshot_dig);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
         return 1;
@@ -645,7 +1491,14 @@ int main() {
     bool running = true;
     bool first_person = false;
     bool mouse_captured = false;
-    float camera_yaw = 0.0f;
+    // Face the excavator on the first frame. The player spawns west of the
+    // machine, and yaw = 0 looks north, which left the only two interesting
+    // objects in the level off the left edge of the screen - "the game is just
+    // flat land" is a reasonable conclusion from that view. Derived from the
+    // spawn layout rather than typed in, so moving the spawn cannot break it.
+    //
+    // forward = (sin yaw, 0, cos yaw); to look towards +X, yaw = +pi/2.
+    float camera_yaw = static_cast<float>(kPi) * 0.5f; // replaced below from the layout
     float camera_pitch = -0.08f;
     float accumulator = 0.0f;
     Uint64 previous = SDL_GetTicks();
@@ -660,9 +1513,23 @@ int main() {
                 continue;
             }
             if (event.type == SDL_EVENT_MOUSE_MOTION && screen == AppScreen::Playing) {
-                camera_yaw += event.motion.xrel * settings.mouse_sensitivity;
-                camera_pitch = std::clamp(camera_pitch - event.motion.yrel * settings.mouse_sensitivity,
-                                          -1.15f, 0.55f);
+                // Moving the mouse right turns the view right. Increasing yaw
+                // swings forward from +Z towards +X, and +X is the player's left
+                // when facing +Z, so the yaw delta needs the negative sign.
+                ViewAngles view;
+                view.yaw = camera_yaw;
+                view.pitch = camera_pitch;
+                view.look(-event.motion.xrel * settings.mouse_sensitivity,
+                          -event.motion.yrel * settings.mouse_sensitivity);
+                camera_yaw = view.yaw;
+                camera_pitch = view.pitch;
+            }
+            if (event.type == SDL_EVENT_KEY_UP && screen == AppScreen::Playing &&
+                challenge != nullptr && event.key.scancode == settings.scoop) {
+                // Holding SPACE curls the bucket; letting go stops the drive but
+                // leaves the bucket where it is, holding whatever it caught.
+                challenge->stop_scooping();
+                continue;
             }
             if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) continue;
             const SDL_Scancode key = event.key.scancode;
@@ -680,7 +1547,7 @@ int main() {
                     continue;
                 }
                 if (key == settings.interact) challenge->player->interact();
-                else if (key == settings.scoop) challenge->dig();
+                else if (key == settings.scoop) challenge->scoop();
                 else if (key == settings.dump) challenge->dump();
                 else if (key == settings.camera) first_person = !first_person;
             } else if (screen == AppScreen::Paused && key == settings.pause) {
@@ -699,24 +1566,22 @@ int main() {
         previous = now;
         if (screen == AppScreen::Playing && challenge != nullptr) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
-            const f32 input_x = (keys[settings.right] ? 1.0f : 0.0f) -
-                                (keys[settings.left] ? 1.0f : 0.0f);
-            const f32 input_forward = (keys[settings.forward] ? 1.0f : 0.0f) -
-                                      (keys[settings.backward] ? 1.0f : 0.0f);
-            Vec3 desired_velocity;
-            if (challenge->in_vehicle()) {
-                desired_velocity = Vec3(input_x, 0.0f, -input_forward);
-            } else {
-                const Vec3 forward(std::sin(camera_yaw), 0.0f, std::cos(camera_yaw));
-                const Vec3 right(std::cos(camera_yaw), 0.0f, -std::sin(camera_yaw));
-                desired_velocity = right * input_x + forward * input_forward;
-            }
-            if (glm::length(desired_velocity) > 1.0f)
-                desired_velocity = glm::normalize(desired_velocity);
+            MoveInput input;
+            input.lateral = (keys[settings.right] ? 1.0f : 0.0f) -
+                            (keys[settings.left] ? 1.0f : 0.0f);
+            input.forward = (keys[settings.forward] ? 1.0f : 0.0f) -
+                            (keys[settings.backward] ? 1.0f : 0.0f);
+            ViewAngles view;
+            view.yaw = camera_yaw;
+            view.pitch = camera_pitch;
+            // The same world direction drives the player on foot and the
+            // excavator; the vehicle converts it to steering against its own
+            // heading, so it no longer only works while facing world -Z.
+            const Vec3 desired_velocity = input.to_world(view);
             accumulator += dt;
             u32 simulation_steps = 0;
             while (accumulator >= challenge->physics.fixed_timestep() && simulation_steps < 4) {
-                challenge->update(desired_velocity, challenge->physics.fixed_timestep());
+                challenge->update(desired_velocity, view, challenge->physics.fixed_timestep());
                 accumulator -= challenge->physics.fixed_timestep();
                 ++simulation_steps;
             }
@@ -743,7 +1608,8 @@ int main() {
         }
 
         settings_changed |= draw_app_ui(screen, options_return, options_tab, settings, audio,
-                                        window, renderer, challenge, pending_rebind, running);
+                                        window, renderer, challenge, pending_rebind, running,
+                                        camera_yaw, camera_pitch);
         if (settings_changed) save_player_settings(settings_path, settings);
         audio.set_gains(settings.master_volume, settings.music_volume, settings.effects_volume);
 

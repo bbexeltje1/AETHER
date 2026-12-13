@@ -9,6 +9,7 @@
 #include <Aether/Game/Vehicle/TerrainVehicleGrip.h>
 #include <Aether/Game/Vehicle/RoverTerrainInteractor.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -367,7 +368,7 @@ TEST_CASE("Rover telemetry persistently creates loaded tracks and dirties touche
     RoverTerrainInteractor interactor(terrain);
     std::array<VehicleWheelState, 4> wheels{};
     wheels[0].in_contact = true;
-    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].normal_force_newtons = 2200.0f;
     wheels[0].contact_position = Vec3(6.0f, 0.0f, 6.0f);
     REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
     wheels[0].contact_position.x = 6.6f;
@@ -388,12 +389,12 @@ TEST_CASE("Rover telemetry handles unloaded wheels, invalid samples, and terrain
     interactor.update(wheels, 1.0f / 60.0f);
     wheels[0].contact_position.x = 1.6f;
     REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
-    wheels[0].normal_impulse = std::numeric_limits<f32>::quiet_NaN();
+    wheels[0].normal_force_newtons = std::numeric_limits<f32>::quiet_NaN();
     REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
     wheels[0].contact_position.x = std::numeric_limits<f32>::infinity();
     REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
     wheels[0].contact_position = Vec3(15.5f, 0.0f, 15.5f);
-    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].normal_force_newtons = 2200.0f;
     interactor.update(wheels, 1.0f / 60.0f);
     wheels[0].contact_position.x = 16.0f;
     const RoverTerrainUpdate edge_result = interactor.update(wheels, 1.0f / 60.0f);
@@ -409,7 +410,7 @@ TEST_CASE("Rover track depth responds monotonically to wheel load and slip", "[g
         RoverTerrainInteractor interactor(terrain, settings);
         std::array<VehicleWheelState, 4> wheels{};
         wheels[0].in_contact = true;
-        wheels[0].normal_impulse = load_scale * 2200.0f / 60.0f;
+        wheels[0].normal_force_newtons = load_scale * 2200.0f;
         wheels[0].contact_position = Vec3(4.0f, 0.0f, 4.0f);
         interactor.update(wheels, 1.0f / 60.0f);
         wheels[0].contact_position.x = 4.6f;
@@ -527,6 +528,82 @@ TEST_CASE("Hinged Jolt bucket scoops, resists soil, dumps a clump and settles co
     REQUIRE(final_bucket_volume == Approx(0.0f).margin(1e-4f));
 }
 
+TEST_CASE("A vehicle-mounted bucket travels with the chassis and cuts only when lowered",
+          "[game][terrain][excavation][vehicle][m1]") {
+    // The playable excavator hangs its bucket from the chassis rather than from a
+    // fixed world anchor. Two things follow from that, and both are easy to get
+    // wrong: the hinge point has to move with the machine, and the tool must not
+    // destroy the chassis it is attached to when it goes out of scope.
+    Terrain terrain(small_settings());
+    PhysicsWorldSettings physics_settings;
+    physics_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld physics(physics_settings);
+    TerrainPhysicsSync sync(terrain, physics);
+
+    BodyDefinition chassis_definition;
+    chassis_definition.debug_name = "test_excavator_chassis";
+    chassis_definition.motion = BodyMotion::Dynamic;
+    chassis_definition.layer = CollisionLayer::Vehicle;
+    chassis_definition.transform.position = Vec3(4.0f, 1.2f, 2.0f);
+    chassis_definition.shape = CollisionShapeDescription::make_box(Vec3(1.0f, 0.65f, 1.6f));
+    chassis_definition.mass_override_kg = 900.0f;
+    const BodyId chassis = physics.create_body(chassis_definition);
+    REQUIRE(chassis != kInvalidBodyId);
+
+    DiggingToolMount mount;
+    mount.anchor_body = chassis;
+    mount.local_anchor = Vec3(0.0f, -0.05f, 1.05f);
+    mount.local_axis = Vec3(1.0f, 0.0f, 0.0f);
+    mount.local_bucket_rest = Vec3(0.0f, -0.62f, 2.05f);
+
+    {
+        JoltDiggingTool tool(physics, terrain, sync, mount, 0.5f);
+        REQUIRE(tool.valid());
+        const Vec3 initial_edge = tool.cutting_edge_position();
+
+        // Drive the chassis forward; the bucket must come along.
+        for (u32 i = 0; i < 60; ++i) {
+            physics.apply_force(chassis, Vec3(0.0f, 0.0f, 4000.0f));
+            physics.step();
+            tool.update(physics.fixed_timestep(), false);
+        }
+        const Vec3 moved_edge = tool.cutting_edge_position();
+
+        // The chassis itself has moved, and the cutting edge moved with it by
+        // the same amount. A world-anchored tool would have stayed behind, so the
+        // assertion is on the edge following the chassis, not on a distance the
+        // test happens to produce.
+        const Vec3 chassis_after = physics.get_transform(chassis).position;
+        const f32 chassis_advance = chassis_after.z - 2.0f;
+        INFO("chassis advanced " << chassis_advance << " m, cutting edge at z "
+             << moved_edge.z << ", chassis at z " << chassis_after.z);
+        REQUIRE(chassis_advance > 0.05f);
+        // The edge must stay attached to the machine: its world position should
+        // still be near the chassis, and it must have travelled with it. The edge
+        // itself swings on the hinge under its own weight, so it does not track
+        // the chassis to the centimetre; what matters is that it is carried along
+        // rather than left behind at the old world position.
+        const f32 edge_offset = glm::length(Vec2(moved_edge.x - chassis_after.x,
+                                                 moved_edge.z - chassis_after.z));
+        CHECK(edge_offset < 3.5f);
+        CHECK(moved_edge.z > initial_edge.z - 0.3f + chassis_advance);
+
+        // With cutting disabled the bucket must not remove anything, however far
+        // it travels. This is the difference from the old dig() that edited the
+        // terrain under the chassis centre regardless of the bucket.
+        const f32 before = total_height(terrain) + total_loose(terrain);
+        for (u32 i = 0; i < 30; ++i) {
+            physics.step();
+            tool.update(physics.fixed_timestep(), false);
+        }
+        const f32 after = total_height(terrain) + total_loose(terrain);
+        CHECK(after == Approx(before).margin(1e-3f));
+    }
+
+    // The tool is gone; the chassis must still exist.
+    CHECK(physics.is_valid(chassis));
+}
+
 TEST_CASE("A Jolt-driven rover leaves terrain tracks end to end", "[game][terrain][vehicle][integration]") {
     Terrain terrain(small_settings());
     terrain.flatten_area(Vec3(8.0f, 0.0f, 8.0f), 7.0f, 7.0f, 0.0f);
@@ -575,7 +652,7 @@ TEST_CASE("Rover tracks mark both chunks across a seam and survive terrain save-
     RoverTerrainInteractor interactor(terrain);
     std::array<VehicleWheelState, 4> wheels{};
     wheels[0].in_contact = true;
-    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].normal_force_newtons = 2200.0f;
     wheels[0].contact_position = Vec3(7.7f, 0.0f, 4.0f);
     interactor.update(wheels, 1.0f / 60.0f);
     wheels[0].contact_position.x = 8.3f;
@@ -599,7 +676,7 @@ TEST_CASE("Rover tracks respect slip and safely reset contact history", "[game][
     RoverTerrainInteractor interactor(terrain);
     std::array<VehicleWheelState, 4> wheels{};
     wheels[0].in_contact = true;
-    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].normal_force_newtons = 2200.0f;
     wheels[0].contact_position = Vec3(4.0f, 0.0f, 4.0f);
     interactor.update(wheels, 1.0f / 60.0f);
     wheels[0].contact_position.x = 4.6f;

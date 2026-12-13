@@ -69,6 +69,16 @@ public:
     /// Registers a mesh and returns a handle. The mesh is copied, so callers may
     /// free their own copy immediately (a GPU backend would upload and release).
     MeshHandle add_mesh(const MeshData& mesh);
+
+    /// Replaces an existing mesh in place, keeping its handle.
+    ///
+    /// Terrain that the player digs is rebuilt every time the bucket cuts, and
+    /// `add_mesh` only ever appends: re-adding a chunk each frame leaked a mesh
+    /// per frame and grew without bound over a play session. Updating keeps the
+    /// handle stable, so the scene instance that references the chunk stays
+    /// valid and nothing accumulates. Returns false for an unknown handle.
+    bool update_mesh(MeshHandle handle, const MeshData& mesh);
+
     const MeshData* mesh(MeshHandle handle) const;
     usize mesh_count() const;
 

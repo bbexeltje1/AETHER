@@ -9,8 +9,7 @@
       "cacheVariables": {
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "AETHER_BUILD_TESTS": "ON",
-        "AETHER_BUILD_EDITOR": "ON",
-        "AETHER_BUILD_TOOLS": "ON"
+        "AETHER_BUILD_GAME": "ON"
       }
     },
     {

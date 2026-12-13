@@ -37,6 +37,7 @@ aether_add_test_suite(AetherTests_Core
     Unit/Core/TimeTests.cpp
     Unit/Core/ConfigTests.cpp
     Unit/Core/MathTests.cpp
+    Unit/Core/ControlsTests.cpp
     Unit/Core/WorldPositionTests.cpp
     Unit/Core/NoiseTests.cpp
     Unit/Core/JobSystemTests.cpp
@@ -65,6 +66,7 @@ aether_add_test_suite(AetherTests_Assets
 aether_add_test_suite(AetherTests_Physics
     Physics/PhysicsWorldTests.cpp
     Physics/PhysicsInteractionTests.cpp
+    Physics/VehicleHandlingTests.cpp
 )
 
 # ---------------------------------------------------------------------------

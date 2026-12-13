@@ -18,12 +18,30 @@ set(CMAKE_INCLUDE_CURRENT_DIR ON)
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 
 option(AETHER_BUILD_TESTS   "Build unit/integration test targets" ON)
-option(AETHER_BUILD_EDITOR  "Build the AetherEditor target" ON)
-option(AETHER_BUILD_TOOLS   "Build the AetherAssetTool target" ON)
 option(AETHER_BUILD_PLANETARY_APP "Build the SDL3/Vulkan planetary application (requires Vulkan SDK)" OFF)
 option(AETHER_WARNINGS_AS_ERRORS "Treat engine warnings as errors" OFF)
-option(AETHER_BUILD_INTERACTIVE "Build SDL3 interactive excavation challenge" OFF)
+# The playable game is the deliverable, so it is built by default. It is the only
+# target that needs SDL3, which is fetched from GitHub once, at a pinned tag, on
+# the first configure -- that is the one reason to turn it off (offline builds).
+option(AETHER_BUILD_GAME "Build the playable SDL3 game (AetherExcavationChallenge)" ON)
 option(AETHER_SDL_HEADLESS "Build SDL3 with offscreen/dummy video only" OFF)
+
+# An estimate of what a single machine can compile in parallel without exhausting
+# memory. Several translation units here pull in Jolt and miniaudio and need well
+# over a gigabyte each, so the core count alone over-subscribes a small box.
+# Used only as the default for run.bat's parallel jobs; CI sets its own.
+include(ProcessorCount)
+ProcessorCount(AETHER_NCPU)
+if(AETHER_NCPU EQUAL 0)
+    set(AETHER_NCPU 2)
+endif()
+math(EXPR _aether_mem_limited "${AETHER_NCPU} / 2")
+if(_aether_mem_limited LESS 1)
+    set(_aether_mem_limited 1)
+endif()
+set(AETHER_BUILD_JOBS ${_aether_mem_limited} CACHE STRING
+    "Parallel compile jobs run.bat passes to cmake --build")
+unset(_aether_mem_limited)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
@@ -135,7 +153,7 @@ endfunction()
 # ---------------------------------------------------------------------------
 add_subdirectory(ThirdParty)
 
-if(AETHER_BUILD_INTERACTIVE)
+if(AETHER_BUILD_GAME)
     include(FetchContent)
     set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
     set(SDL_TESTS OFF CACHE BOOL "" FORCE)
@@ -175,7 +193,7 @@ if(AETHER_BUILD_INTERACTIVE)
 endif()
 
 # ---------------------------------------------------------------------------
-# Engine / Game / Editor / Tools / Tests
+# Engine / Game / Tests
 # ---------------------------------------------------------------------------
 add_subdirectory(Engine)
 add_subdirectory(Game)

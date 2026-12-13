@@ -1294,12 +1294,17 @@ struct Vehicle::Impl {
     JPH::Ref<JPH::VehicleConstraint> constraint;
     JPH::Ref<JPH::VehicleCollisionTesterRay> collision_tester;
     SurfaceGripProvider surface_grip_provider;
+    /// Chassis mass and timestep, cached so wheel_states() can turn Jolt's
+    /// per-unit-mass suspension lambda into Newtons.
+    f32 chassis_mass = 1.0f;
+    f32 fixed_dt = 1.0f / 60.0f;
 };
 
 Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
     : impl_(std::make_unique<Impl>()) {
     impl_->world = &world;
     impl_->chassis_id = definition.chassis;
+    impl_->fixed_dt = world.fixed_timestep();
     PhysicsWorld::Impl& physics = *world.impl_;
     BodySlot* chassis_slot = physics.slot(definition.chassis);
     if (chassis_slot == nullptr || chassis_slot->motion != BodyMotion::Dynamic) {
@@ -1312,10 +1317,24 @@ Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
         impl_.reset();
         return;
     }
+    // Wheel loads are reported in Newtons and Jolt's suspension lambda is a
+    // per-unit-mass impulse coefficient, so the chassis mass is needed. Read it
+    // from the locked body, which is the authoritative value the mass override in
+    // create_body() produced; doing it before the lock got a null body and a
+    // hard-coded 1.0 kg.
+    const JPH::MotionProperties* chassis_motion = body_lock.GetBody().GetMotionProperties();
+    const f32 chassis_inverse_mass =
+        chassis_motion != nullptr ? chassis_motion->GetInverseMass() : 0.0f;
+    impl_->chassis_mass = chassis_inverse_mass > 0.0f ? 1.0f / chassis_inverse_mass : 1.0f;
 
     JPH::VehicleConstraintSettings settings;
     settings.mUp = JPH::Vec3::sAxisY();
     settings.mForward = JPH::Vec3::sAxisZ();
+    // Jolt holds the vehicle upright beyond this angle by applying a corrective
+    // impulse, which is what stops a bad landing from ending on the roof. It is
+    // a hard limit, not the damping the old vehicle relied on.
+    settings.mMaxPitchRollAngle = std::clamp(definition.max_pitch_roll_angle_radians,
+                                             0.0f, JPH::JPH_PI);
     auto controller_settings = new JPH::WheeledVehicleControllerSettings();
     controller_settings->mEngine.mMaxTorque = 420.0f;
     controller_settings->mEngine.mNormalizedTorque.Clear();
@@ -1365,6 +1384,22 @@ Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
         wheel_settings->mLateralFriction.AddPoint(20.0f, 1.0f * lateral_scale);
         wheel_settings->mLateralFriction.AddPoint(45.0f, 0.8f * lateral_scale);
         settings.mWheels.push_back(wheel_settings);
+    }
+
+    // Wheels are added above, so the bar indices now refer to real wheels.
+    for (const VehicleAntiRollBarConfig& bar : definition.anti_roll_bars) {
+        if (bar.stiffness <= 0.0f) continue;
+        if (bar.left_wheel < 0 || bar.right_wheel < 0 ||
+            bar.left_wheel >= static_cast<int>(settings.mWheels.size()) ||
+            bar.right_wheel >= static_cast<int>(settings.mWheels.size()) ||
+            bar.left_wheel == bar.right_wheel) {
+            continue;
+        }
+        JPH::VehicleAntiRollBar anti_roll;
+        anti_roll.mLeftWheel = bar.left_wheel;
+        anti_roll.mRightWheel = bar.right_wheel;
+        anti_roll.mStiffness = bar.stiffness;
+        settings.mAntiRollBars.push_back(anti_roll);
     }
 
     impl_->constraint = new JPH::VehicleConstraint(body_lock.GetBody(), settings);
@@ -1442,6 +1477,10 @@ std::array<VehicleWheelState, 4> Vehicle::wheel_states() const {
         states[i].longitudinal_friction = wheel->mCombinedLongitudinalFriction;
         states[i].lateral_friction = wheel->mCombinedLateralFriction;
         states[i].normal_impulse = wheel->GetSuspensionLambda();
+        // Jolt's lambda is a per-unit-mass impulse coefficient: force = lambda/dt *
+        // mass, where the mass is the chassis the suspension pushes against.
+        states[i].normal_force_newtons = states[i].normal_impulse * impl_->chassis_mass /
+                                         impl_->fixed_dt;
         states[i].longitudinal_impulse = wheel->GetLongitudinalLambda();
         if (wheel->HasContact()) {
             states[i].contact_longitudinal = from_jolt(wheel->GetContactLongitudinal());

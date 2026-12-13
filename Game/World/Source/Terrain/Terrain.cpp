@@ -126,7 +126,12 @@ TerrainMaterialProperties material_properties(TerrainMaterial material) {
             properties.shear_strength_pa = 180000.0f;
             properties.angle_of_repose_degrees = 30.0f;
             properties.max_talus_angle_degrees = 44.0f;
-            properties.color = Vec4(0.30f, 0.26f, 0.21f, 1.0f);
+            // A pressed track has to be *readable* from the driver's seat, not
+            // merely simulated. Loose ground is (0.34, 0.28, 0.21); the old value
+            // here was (0.30, 0.26, 0.21), a 12% difference that vanished into the
+            // per-vertex noise. Compaction also darkens real soil and gives it a
+            // wetter, greyer sheen, so both channels move.
+            properties.color = Vec4(0.21f, 0.175f, 0.145f, 1.0f);
             break;
     }
     return properties;
@@ -436,14 +441,31 @@ f32 Terrain::flatten_area(const Vec3& center, f32 half_width, f32 half_depth, f3
         if (touched) {
             current.mark_dirty();
             // Compacted pad: the outpost landing area.
+            //
+            // Per cell, and only where this call actually changed the height. The
+            // old version stamped every cell of any chunk it touched, so flattening
+            // a 22 m trench marked whole square kilometres of untouched terrain as
+            // compacted. That made wheel tracks indistinguishable from the ground
+            // (they shared the same material and colour) and it was invisible
+            // because "compacted" was only ever used to tint the surface slightly.
             for (u32 cell_z = 0; cell_z < settings_.chunk_resolution; ++cell_z) {
                 for (u32 cell_x = 0; cell_x < settings_.chunk_resolution; ++cell_x) {
                     const f32 world_x =
                         chunk_x + (static_cast<f32>(cell_x) + 0.5f) * settings_.cell_size;
                     const f32 world_z =
                         chunk_z + (static_cast<f32>(cell_z) + 0.5f) * settings_.cell_size;
-                    if (std::abs(world_x - center.x) <= half_width &&
-                        std::abs(world_z - center.z) <= half_depth) {
+                    if (std::abs(world_x - center.x) > half_width ||
+                        std::abs(world_z - center.z) > half_depth) {
+                        continue;
+                    }
+                    // Both corners of the cell must have been levelled by this
+                    // call, otherwise the stamp bleeds past the pad by a cell.
+                    const auto levelled = [&](u32 vx, u32 vz) {
+                        if (vx >= settings_.chunk_resolution || vz >= settings_.chunk_resolution)
+                            return false;
+                        return std::abs(current.height_at(vx, vz) - adjusted) <= 1e-4f;
+                    };
+                    if (levelled(cell_x, cell_z) && levelled(cell_x + 1, cell_z + 1)) {
                         current.set_material_at(cell_x, cell_z, TerrainMaterial::Compacted);
                     }
                 }

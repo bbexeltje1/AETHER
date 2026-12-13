@@ -55,7 +55,7 @@ add_executable(AetherGame Source/Main.cpp)
 target_link_libraries(AetherGame PRIVATE AetherGameWorld)
 target_compile_features(AetherGame PRIVATE cxx_std_20)
 
-if(AETHER_BUILD_INTERACTIVE)
+if(AETHER_BUILD_GAME)
     add_executable(AetherExcavationChallenge
         Source/ExcavationChallenge.cpp
         Source/RuntimeAudio.cpp

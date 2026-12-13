@@ -167,40 +167,53 @@ $scenarios = @(
         ExpectToolset    = $null
         ExpectBuildTools = $false
     },
-    # cmd.exe splits arguments on '=', so 'run.bat PLAY=1' arrives as PLAY and 1.
-    # Both spellings must enable the playable build; a regression here is silent,
-    # because run.bat simply skips the game and reports success.
+    # cmd.exe splits arguments on '=', so 'run.bat RENDER=1' arrives as RENDER
+    # and 1. Both spellings must enable the optional step; a regression here is
+    # silent, because run.bat would just skip the step and report success.
+    # The game itself is launched unconditionally now, so there is no PLAY flag
+    # to test; what matters is that the optional steps stay off unless asked for.
     @{
-        Name                  = 'PLAY argument selects the playable build'
+        Name                  = 'no arguments skips the optional steps'
         BT_INSTALL            = $btRoot
         IDE_INSTALL           = ''
         ANY_INSTALL           = $btRoot
         CL_EXE                = $btCl
         ExpectToolset         = $btCl
         ExpectBuildTools      = $true
-        ExpectPlay            = $true
-        RunArgs               = @('PLAY')
+        ExpectRender          = $false
+        RunArgs               = @()
     },
     @{
-        Name                  = 'PLAY=1 argument selects the playable build'
+        Name                  = 'RENDER enables the frames'
         BT_INSTALL            = $btRoot
         IDE_INSTALL           = ''
         ANY_INSTALL           = $btRoot
         CL_EXE                = $btCl
         ExpectToolset         = $btCl
         ExpectBuildTools      = $true
-        ExpectPlay            = $true
-        RunArgs               = @('PLAY=1')
+        ExpectRender          = $true
+        RunArgs               = @('RENDER')
     },
     @{
-        Name                  = 'no arguments leaves the playable build off'
+        Name                  = 'RENDER=1 enables the frames'
         BT_INSTALL            = $btRoot
         IDE_INSTALL           = ''
         ANY_INSTALL           = $btRoot
         CL_EXE                = $btCl
         ExpectToolset         = $btCl
         ExpectBuildTools      = $true
-        ExpectPlay            = $false
+        ExpectRender          = $true
+        RunArgs               = @('RENDER=1')
+    },
+    @{
+        Name                  = 'playable game is always built, never gated'
+        BT_INSTALL            = $btRoot
+        IDE_INSTALL           = ''
+        ANY_INSTALL           = $btRoot
+        CL_EXE                = $btCl
+        ExpectToolset         = $btCl
+        ExpectBuildTools      = $true
+        ExpectGameAlways      = $true
         RunArgs               = @()
     }
 )
@@ -221,6 +234,9 @@ foreach ($scenario in $scenarios) {
     $env:AETHER_VSWHERE = $shimPath
     $env:AETHER_DRY_RUN = '1'
     $env:FIX_NO_PAUSE   = '1'
+    # run.bat offers 'Retry? [y/N]' after a failed step. A test has nobody to
+    # answer, so it must fail immediately instead of waiting on stdin.
+    $env:FIX_NO_RETRY   = '1'
     if ($scenario.ExpectToolset) {
         $env:FIX_EXPECT_TOOLSET = $scenario.ExpectToolset
     } else {
@@ -267,12 +283,23 @@ foreach ($scenario in $scenarios) {
         }
     }
 
-    # A dry run prints which of the two footer hints it would have shown.
-    if ($null -ne $scenario.ExpectPlay) {
-        $reportedPlay = $output -match 'Play the game:'
-        if ($reportedPlay -ne $scenario.ExpectPlay) {
-            Write-Host ("        PLAY: expected {0}, reported {1}" -f `
-                        $scenario.ExpectPlay, $reportedPlay) -ForegroundColor Red
+    # A dry run still gets far enough to print the step plan, so the effect of
+    # the flags is observable without building anything.
+    if ($null -ne $scenario.ExpectRender) {
+        # 'Reference frames skipped' vs 'Rendering frames into output'.
+        $rendering = $output -match 'Rendering frames into'
+        if ($rendering -ne $scenario.ExpectRender) {
+            Write-Host ("        RENDER: expected {0}, reported {1}" -f `
+                        $scenario.ExpectRender, $rendering) -ForegroundColor Red
+            $failures++
+        }
+    }
+    if ($scenario.ExpectGameAlways) {
+        # The game must not be hidden behind a flag any more: the old script
+        # printed 'Build + play game: run.bat PLAY=1', which is exactly the
+        # behaviour that made people think the game was unavailable.
+        if ($output -match 'PLAY=1' -or $output -match 'PLAY') {
+            Write-Host '        the game is still gated behind a PLAY flag' -ForegroundColor Red
             $failures++
         }
     }
@@ -323,6 +350,7 @@ if ($failures -eq 0) {
 }
 
 Remove-Item Env:AETHER_VSWHERE, Env:AETHER_DRY_RUN, Env:FIX_NO_PAUSE -ErrorAction SilentlyContinue
+Remove-Item Env:FIX_NO_RETRY -ErrorAction SilentlyContinue
 Remove-Item Env:FIX_EXPECT_TOOLSET -ErrorAction SilentlyContinue
 if (-not $KeepTemp) {
     Remove-Item -Recurse -Force $tempRoot -ErrorAction SilentlyContinue
