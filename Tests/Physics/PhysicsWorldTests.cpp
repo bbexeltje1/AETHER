@@ -199,9 +199,11 @@ TEST_CASE("Virtual character retains bounded air control while gravity advances"
     REQUIRE(world.move_character(character, jump, world.fixed_timestep()));
     world.step();
     CHECK_FALSE(world.get_character_state(character).grounded);
+    const f32 takeoff_vertical_speed = world.get_character_state(character).velocity.y;
 
     CharacterMovementInput air;
     air.desired_horizontal_velocity = Vec3(4.0f, 0.0f, 0.0f);
+    air.jump = true; // Holding jump must not restore takeoff speed in mid-air.
     for (u32 step = 0; step < 12; ++step) {
         REQUIRE(world.move_character(character, air, world.fixed_timestep()));
         world.step();
@@ -209,6 +211,7 @@ TEST_CASE("Virtual character retains bounded air control while gravity advances"
     const CharacterState airborne = world.get_character_state(character);
     CHECK(airborne.velocity.x > 0.8f);
     CHECK(airborne.velocity.x < 2.0f);
+    CHECK(airborne.velocity.y < takeoff_vertical_speed);
     CHECK(airborne.velocity.y > 0.0f);
     CHECK(airborne.velocity.y < definition.jump_speed);
     CHECK(airborne.position.x > definition.position.x);
