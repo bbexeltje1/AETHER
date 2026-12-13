@@ -134,7 +134,11 @@ The current code path, from authoritative state to pixels, is:
 7. `CelestialCamera.h` carries a yaw/pitch camera from a previous body transform
    to the current one. The planetary app anchors within ten body radii, uses a
    one-frame hand-off when the nearest body changes, and marks the scene
-   `override_camera` so the engine adopts the corrected pose.
+   `override_camera` so the engine adopts the corrected pose. The same header
+   provides `camera_surface_clearance`/`push_camera_above_surface`, so the floor
+   follows the sampled height field instead of the body's worst-case relief; the
+   engine applies that clamp after the callback (the callback is what moves the
+   camera), in bounded radial steps so a cliff cannot be tunnelled.
 8. `PhysicsWorld::shift_world` and `LocalFrame` are the local-physics bridge. A
    moon trip reuses the same `relative_position` + rebase path; it does not load a
    new scene.
@@ -149,6 +153,14 @@ patch becomes fully detailed exactly when it would be split again. This removes
 the crack at LOD boundaries without a stitching pass. Odd resolutions cannot
 express the parent lattice, so they keep `morphable = false` and fall back to
 skirts.
+
+**Camera floor.** The old floor was `radius + relief + 2 m`, i.e. the body's
+highest possible peak, so a valley could never be entered and the camera hovered
+far above visible ground. The floor now samples the height field along the camera's
+own direction (rotated into the body frame) and pushes the camera out to a
+3 m clearance with at most 8 m of correction per frame. Slopes converge over a few
+frames rather than teleporting, and a sampling failure falls back to the old
+conservative bound.
 
 **Cost note:** analytic normals need four extra height samples per vertex, and the
 geomorph offsets need none — they reuse the patch's own positions. A level-0 64x64

@@ -81,6 +81,14 @@ struct VulkanTerrainScene {
     float camera_distance_m = 0.0f;
     float planet_radius_m = 0.0f;
     float relief_m = 0.0f;
+    /// Body-local camera clearance policy. When set, the engine keeps the camera
+    /// at least `camera_minimum_clearance_m` above the *sampled* surface instead
+    /// of the worst-case relief bound, so valleys can be entered. The sampler is
+    /// supplied by the app because only it owns the terrain recipe.
+    bool clamp_to_surface = false;
+    double camera_minimum_clearance_m = 2.0;
+    std::function<bool(const std::array<double, 3>& body_relative_m, double& height_m)>
+        sample_surface_height;
 };
 
 /// Runs the SDL3/Vulkan window and submits one ImGui frame per presented frame.

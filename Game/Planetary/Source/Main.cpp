@@ -8,6 +8,7 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -391,6 +392,27 @@ int main() {
             }
             frame_terrain.planet_radius_m = static_cast<float>(planet_state->radius_m);
             frame_terrain.relief_m = static_cast<float>(planet_state->relief_m);
+
+            // Keep the camera above the sampled surface rather than the body's
+            // worst-case relief, so valleys can actually be entered. The sampler
+            // captures the immutable biome recipe by value; it is called from the
+            // input update on the same thread as this callback.
+            frame_terrain.clamp_to_surface = true;
+            frame_terrain.camera_minimum_clearance_m = 3.0;
+            std::shared_ptr<const PlanetTerrainBiomeSystem> planet_recipe = planet_biome_system;
+            frame_terrain.sample_surface_height =
+                [planet_recipe](const std::array<double, 3>& body_relative_m,
+                                double& height_m) {
+                    if (!planet_recipe) return false;
+                    const DVec3 relative(body_relative_m[0], body_relative_m[1],
+                                         body_relative_m[2]);
+                    const double length = glm::length(relative);
+                    if (!(length > 1e-9)) return false;
+                    aether::f64 height = 0.0;
+                    if (!planet_recipe->sample_height(relative / length, height)) return false;
+                    height_m = height;
+                    return true;
+                };
 
             std::size_t selected_total = 0;
             for (auto* runtime : {planet_runtime.get(), moon_runtime.get()}) {

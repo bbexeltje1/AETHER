@@ -32,13 +32,13 @@ runners as well as locally. See `RENDERING.md`.
 
 | Suite | Cases | Covers |
 |---|---|---|
-| `AetherTests_Core` | 125 | logging, clocks/fixed-step, JSON config, math (transform, AABB, ray, frustum, camera), 64-bit celestial math, local frames, celestial body tree, planetary LOD/culling/hysteresis, biome sampling, biome-backed patch materials, flat sea-level ocean shells, geomorph targets and LOD morph weights, patch cache and streamer |
+| `AetherTests_Core` | 129 | logging, clocks/fixed-step, JSON config, math (transform, AABB, ray, frustum, camera), 64-bit celestial math, local frames, celestial body tree, planetary LOD/culling/hysteresis, biome sampling, biome-backed patch materials, flat sea-level ocean shells, geomorph targets and LOD morph weights, camera surface clearance, patch cache and streamer |
 | `AetherTests_Assets` | 67 | `MeshBuilder` invariants, ~40 procedural generators, triangle budgets, collision descriptions, mesh validation, determinism |
 | `AetherTests_Physics` | 62 | gravity with configurable g, resting contact heights, sleep, layers, sensors, raycasts, overlaps, contacts, kinematic doors/elevators, interpolation, perf stats |
 | `AetherTests_Game` | 165 | electrical network rules, weather and time of day, terrain generation/deformation/materials/persistence, outpost layout and validation, outpost wiring, prop mesh generation, mesh sharing, power-state tinting, a real frame render |
 | `AetherTests_Renderer` | 52 | framebuffer and depth buffer, planetary projection depth convention, Vulkan vertex layout, PNG round trip and corrupt input, device lifecycle, frustum and back-face culling, depth order, lighting response, fog and extinction, sky gradient, sRGB conversions, debug lines/AABBs, scene rendering, determinism, perf timing, supersample resolve and output size |
 
-Totals: **470 cases, 142 948 assertions**, well under a second on 2 cores. The only current failure is the pre-existing `crawler differential steering pivots the chassis on A and D input` threshold case inherited from base commit `e3b0a34`; it is unrelated to the planetary work and is tracked separately.
+Totals: **475 cases, 119 917 assertions**, well under a second on 2 cores. The only current failure is the pre-existing `crawler differential steering pivots the chassis on A and D input` threshold case inherited from base commit `e3b0a34`; it is unrelated to the planetary work and is tracked separately.
 
 ## What "a real test" means here
 

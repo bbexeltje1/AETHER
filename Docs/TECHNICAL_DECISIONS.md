@@ -457,3 +457,40 @@ bilinear surface for all 289 vertices, that odd resolutions report
 in distance, continuous (never a step), and rejects non-finite input. Renderer
 asserts the new vertex attribute's offset (64) and the 76-byte stride against the
 pipeline's hard-coded descriptor.
+
+---
+
+## ADR-0023 — The camera floor samples the terrain, and is applied after the callback
+
+**Decision.** `CelestialCamera.h` gains two renderer-neutral helpers:
+`camera_surface_clearance(body_relative, radius, clearance, sample, out)` and
+`push_camera_above_surface(...)`. The second one iterates a bounded radial
+correction until the sampled clearance is satisfied. `VulkanTerrainScene` gains
+`clamp_to_surface`, `camera_minimum_clearance_m`, and a `sample_surface_height`
+callback supplied by the app (only the app owns the terrain/biome recipe). The
+engine applies the policy in a new `ApplySurfaceClearance()` called *after*
+`SyncTerrainUploads`, not inside the input update, and limits each frame's
+correction to 8 m.
+
+**Why.** Two real defects. First, the floor was `radius + relief + 2 m` — the
+body's worst-case peak — so a valley could never be entered and the camera hovered
+hundreds of metres above visible ground; against a 9 km relief budget that is a
+9 km altitude floor under every viewpoint. Second, the clamp ran in
+`UpdatePlanetCamera`, which executes *before* the game callback, while the callback
+is what applies the body-anchoring delta. Clamping before the anchor means judging
+a pose that is about to be discarded, which with a realistic spin rate drifts or
+jumps the camera near the surface. Moving the clamp after the callback makes the
+authoritative pose the one that is corrected.
+
+**Cost.** One extra height sample per frame (negligible compared with a streamed
+patch build). The bounded step means a camera dropped into a cliff converges over a
+handful of frames instead of teleporting. The sampler crosses the engine/app
+boundary as a `std::function`, which is acceptable for a per-frame callback but
+should become a plain function pointer plus a `void*` context if it ever appears on
+a hot per-patch path.
+
+**Tests.** Core covers: a valley/ridge pair where the sampled floor permits the
+valley and reports negative clearance over the ridge; no-op when already clear;
+exact `radius + clearance` push-out when buried; convergence on a steep wall that a
+single delta would undershoot; and rejection of failing samplers, degenerate
+radius/clearance, zero-length position, and NaN input without touching the output.

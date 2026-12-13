@@ -73,4 +73,89 @@ inline CelestialCameraPose follow_celestial_body(
     return out;
 }
 
+/// Ground clearance for a camera flying over a body whose surface is a radial
+/// height field.
+///
+/// The renderer used to clamp the camera to `radius + relief + clearance`, i.e.
+/// the worst-case peak of the whole body. That is safe but wrong near the
+/// surface: a valley can never be entered and the camera stops hundreds of
+/// metres above visible ground. Sampling the height field along the camera's
+/// actual direction gives a floor that follows the terrain.
+///
+/// `minimum_clearance_m` is kept strictly above zero so the camera can never end
+/// up exactly on the surface, where the near plane would clip through geometry.
+/// Returns false (and leaves `out_clearance_m` untouched) when the inputs are
+/// not usable, so a caller can fall back to a conservative bound.
+template <typename SampleHeightFn>
+bool camera_surface_clearance(const DVec3& camera_body_relative_m, f64 surface_radius_m,
+                              f64 minimum_clearance_m, SampleHeightFn&& sample_height,
+                              f64& out_clearance_m) {
+    if (!aether::is_finite(camera_body_relative_m) || !std::isfinite(surface_radius_m) ||
+        !(surface_radius_m > 0.0) || !std::isfinite(minimum_clearance_m) ||
+        !(minimum_clearance_m > 0.0)) {
+        return false;
+    }
+    const f64 distance = glm::length(camera_body_relative_m);
+    if (!(distance > 1e-9)) return false;
+
+    f64 height = 0.0;
+    if (!sample_height(camera_body_relative_m / distance, height)) return false;
+    if (!std::isfinite(height)) return false;
+
+    out_clearance_m = distance - (surface_radius_m + height);
+    return std::isfinite(out_clearance_m);
+}
+
+/// Moves `camera_body_relative_m` out along its own radial direction until it
+/// clears the surface by at least `minimum_clearance_m`. Returns true when the
+/// camera was moved (and writes the corrected position), false when no change
+/// was needed or the inputs are unusable.
+template <typename SampleHeightFn>
+bool push_camera_above_surface(DVec3& camera_body_relative_m, f64 surface_radius_m,
+                               f64 minimum_clearance_m, SampleHeightFn&& sample_height) {
+    const DVec3 original = camera_body_relative_m;
+    f64 clearance = 0.0;
+    if (!camera_surface_clearance(camera_body_relative_m, surface_radius_m,
+                                  minimum_clearance_m, sample_height, clearance)) {
+        return false;
+    }
+    if (clearance >= minimum_clearance_m) return false;
+
+    // Move out along the radial direction. On a slope the surface height changes
+    // as the direction changes, so the correction is iterated a bounded number of
+    // times instead of trusting one step; the final sample decides the result.
+    DVec3 candidate = camera_body_relative_m;
+    for (int iteration = 0; iteration < 4; ++iteration) {
+        f64 iteration_clearance = 0.0;
+        const f64 distance = glm::length(candidate);
+        if (!(distance > 1e-9)) break;
+        if (!camera_surface_clearance(candidate, surface_radius_m, minimum_clearance_m,
+                                      sample_height, iteration_clearance)) {
+            break;
+        }
+        if (iteration_clearance >= minimum_clearance_m) {
+            camera_body_relative_m = candidate;
+            return true;
+        }
+        candidate = candidate + (candidate / distance) *
+                                    (minimum_clearance_m - iteration_clearance);
+        if (!aether::is_finite(candidate)) {
+            camera_body_relative_m = original;
+            return false;
+        }
+    }
+
+    f64 final_clearance = 0.0;
+    if (!camera_surface_clearance(candidate, surface_radius_m, minimum_clearance_m,
+                                  sample_height, final_clearance) ||
+        final_clearance < minimum_clearance_m - 1e-6) {
+        // Could not make progress (pathological step); leaving the camera where it
+        // was is safer than teleporting it somewhere unvalidated.
+        camera_body_relative_m = original;
+        return false;
+    }
+    camera_body_relative_m = candidate;
+    return true;
+}
+
 }  // namespace aether

@@ -21,6 +21,7 @@
 #endif
 #include <Aether/Core/CelestialMath.h>
 #include <Aether/Renderer/PlanetaryProjection.h>
+#include <Aether/World/CelestialCamera.h>
 #include <Aether/Renderer/VulkanBootstrap.h>
 #include <vk_mem_alloc.h>
 #include <vector>
@@ -122,6 +123,10 @@ static float g_TerrainSunIntensity = 3.0f;
 static VkPipeline g_SkyPipeline = VK_NULL_HANDLE;
 static VkPipelineLayout g_SkyPipelineLayout = VK_NULL_HANDLE;
 static aether::render::VulkanCameraState g_CameraState;
+// Surface-clearance policy from the last scene, applied after input movement.
+static bool g_ClampToSurface = false;
+static double g_MinimumClearanceM = 2.0;
+static std::function<bool(const std::array<double, 3>&, double&)> g_SampleSurfaceHeight;
 
 // Depth attachment owned by the engine, not by the ImGui helper: the helper
 // builds a color-only render pass, so the pass is rebuilt here with a D32
@@ -818,6 +823,12 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
     g_TerrainSunAngularRadiusRad = scene.sun_angular_radius_rad;
     g_TerrainSunColor = glm::vec3(scene.sun_color[0], scene.sun_color[1], scene.sun_color[2]);
     g_TerrainSunIntensity = scene.sun_intensity;
+    g_ClampToSurface = scene.clamp_to_surface &&
+                       static_cast<bool>(scene.sample_surface_height) &&
+                       std::isfinite(scene.camera_minimum_clearance_m) &&
+                       scene.camera_minimum_clearance_m > 0.0;
+    g_MinimumClearanceM = scene.camera_minimum_clearance_m;
+    g_SampleSurfaceHeight = scene.sample_surface_height;
     if (scene.override_camera) {
         const auto& c = scene.camera;
         if (std::isfinite(c.position_world_m[0]) && std::isfinite(c.position_world_m[1]) &&
@@ -1355,10 +1366,68 @@ static void UpdatePlanetCamera(double delta_seconds) {
     const double travel = speed * std::min(delta_seconds, 0.05);
     for (int axis = 0; axis < 3; ++axis)
         g_CameraState.position_world_m[axis] += static_cast<double>(move[axis]) * travel;
+}
+
+/// Applies the scene's surface-clearance policy to the authoritative camera.
+/// Runs after the game callback, because the callback is what applies the
+/// body-anchoring delta; clamping first would push the camera out using a
+/// pose that is about to be replaced.
+static void ApplySurfaceClearance() {
     const aether::DVec3 camera_world(g_CameraState.position_world_m[0],
                                      g_CameraState.position_world_m[1],
                                      g_CameraState.position_world_m[2]);
+    const auto& active_body = ActiveTerrainBody(camera_world);
+    const aether::DVec3 body_position(active_body.position_world_m[0],
+                                      active_body.position_world_m[1],
+                                      active_body.position_world_m[2]);
     const aether::DVec3 after = camera_world - body_position;
+
+    if (g_ClampToSurface && g_SampleSurfaceHeight) {
+        // Follow the sampled height field instead of the worst-case relief bound,
+        // so valleys are reachable and the camera cannot sink into a ridge. The
+        // geometry decision itself lives in CelestialCamera.h and is unit tested;
+        // this code only converts between world and body-local space and limits
+        // the per-frame correction distance.
+        const auto& q = active_body.rotation_xyzw;
+        const aether::DQuat body_rotation(q[3], q[0], q[1], q[2]);
+        const aether::DQuat inverse_rotation = glm::conjugate(body_rotation);
+        const auto sampler = [](const aether::DVec3& local_direction, aether::f64& height) {
+            const std::array<double, 3> direction{local_direction.x, local_direction.y,
+                                                  local_direction.z};
+            return g_SampleSurfaceHeight(direction, height);
+        };
+        aether::DVec3 local_after = inverse_rotation * after;
+        aether::f64 clearance = 0.0;
+        if (aether::camera_surface_clearance(local_after, active_body.radius_m,
+                                             g_MinimumClearanceM, sampler, clearance)) {
+            if (clearance < g_MinimumClearanceM) {
+                // One small radial step per frame: on a cliff the sampled surface
+                // changes faster than a single jump can account for, and a large
+                // jump would tunnel through the ridge. The camera converges within
+                // a few frames instead of snapping somewhere unvalidated.
+                constexpr aether::f64 kMaxStepM = 8.0;
+                const aether::f64 wanted = g_MinimumClearanceM - clearance;
+                const aether::f64 step = std::min(std::max(0.0, wanted), kMaxStepM);
+                const aether::f64 radius = glm::length(local_after);
+                if (radius > 1e-9) {
+                    const aether::DVec3 moved = local_after + (local_after / radius) * step;
+                    const aether::DVec3 world_moved = body_rotation * moved;
+                    const aether::DVec3 clamped = body_position + world_moved;
+                    g_CameraState.position_world_m = {clamped.x, clamped.y, clamped.z};
+                }
+            }
+        } else {
+            // No usable sample: fall back to the conservative relief bound.
+            const double radius = glm::length(after);
+            const double minimum = active_body.radius_m + active_body.relief_m + 2.0;
+            if (radius < minimum && radius > 1e-6) {
+                const aether::DVec3 clamped = body_position + after * (minimum / radius);
+                g_CameraState.position_world_m = {clamped.x, clamped.y, clamped.z};
+            }
+        }
+        return;
+    }
+
     const double radius = glm::length(after);
     const double minimum = active_body.radius_m + active_body.relief_m + 2.0;
     if (radius < minimum && radius > 1e-6) {
@@ -1580,6 +1649,9 @@ int aether::render::run_vulkan_window(
         aether::render::VulkanTerrainScene frame_terrain;
         if (draw_game_ui) draw_game_ui(frame_stats, g_CameraState, frame_terrain);
         SyncTerrainUploads(frame_terrain);
+        // Order matters: the callback first applies body anchoring, the engine then
+        // enforces surface clearance on the resulting authoritative pose.
+        ApplySurfaceClearance();
 
         // Rendering
         ImGui::Render();
