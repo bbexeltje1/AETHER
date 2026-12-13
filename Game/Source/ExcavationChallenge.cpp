@@ -1161,12 +1161,24 @@ int run_gameplay_check() {
     const std::vector<TrackedWheelState> resting_wheels =
         challenge.machine->tracked_vehicle().wheel_states();
     u32 contacting = 0;
-    for (const TrackedWheelState& wheel : resting_wheels)
-        if (wheel.in_contact) ++contacting;
-    std::printf("      support contacts: %u / %u\n",
-                contacting, static_cast<u32>(resting_wheels.size()));
+    f32 total_track_load = 0.0f;
+    for (const TrackedWheelState& wheel : resting_wheels) {
+        if (!wheel.in_contact) continue;
+        ++contacting;
+        total_track_load += wheel.normal_force_newtons;
+    }
+    const Vec3 resting_chassis = challenge.vehicle_position();
+    const f32 resting_ground = challenge.terrain.height_at_world(
+        resting_chassis.x, resting_chassis.z);
+    const f32 hull_clearance = resting_chassis.y -
+        CrawlerExcavatorSpec::kChassisHalfExtents.y - resting_ground;
+    std::printf("      support contacts: %u / %u, track load %.0f N, hull clearance %.2f m\n",
+                contacting, static_cast<u32>(resting_wheels.size()),
+                total_track_load, hull_clearance);
     check(resting_wheels.size() == 10, "five support rollers exist on each track");
     check(contacting >= 6, "crawler support rollers find the terrain");
+    check(total_track_load > 90000.0f,
+          "track suspension carries the crawler chassis instead of leaving it on the hull");
 
     const Transform drive_start = challenge.physics.get_transform(challenge.excavator);
     const Vec3 drive_forward = glm::normalize(

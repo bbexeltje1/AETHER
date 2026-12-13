@@ -88,7 +88,11 @@ TrackedVehicleDefinition make_crawler_excavator_definition(BodyId chassis) {
             wheel.width = CrawlerExcavatorSpec::kTrackRollerWidth;
             wheel.suspension_min_length = 0.06f;
             wheel.suspension_max_length = 0.34f;
-            wheel.suspension_frequency_hz = 1.15f;
+            // The complete upper house and arm load the crawler chassis.
+            // 1.15 Hz left the support rollers close to full extension, allowing
+            // the hull to take too much load and the tracks to spin on loose soil.
+            // A stiffer heavy-equipment suspension keeps the belt supported.
+            wheel.suspension_frequency_hz = 3.0f;
             wheel.suspension_damping = 0.88f;
             wheel.longitudinal_friction = 2.6f;
             wheel.lateral_friction = 1.55f;
