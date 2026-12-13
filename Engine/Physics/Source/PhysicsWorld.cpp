@@ -1298,6 +1298,27 @@ bool PhysicsWorld::validate_shape(const CollisionShapeDescription& shape,
 // ---------------------------------------------------------------------------
 // AETHER vehicle facade. Jolt types and handles remain in this translation unit.
 // ---------------------------------------------------------------------------
+namespace {
+
+/// Lets a wheel probe both the static (terrain, outpost floors) and the moving
+/// (props, debris) broadphase layers. See Impl::wheel_broad_phase_filter.
+struct WheelBroadPhaseFilter final : JPH::BroadPhaseLayerFilter {
+    [[nodiscard]] bool ShouldCollide(JPH::BroadPhaseLayer layer) const override {
+        return layer.GetValue() <= 1;
+    }
+};
+
+/// Object layers a wheel may land on. Layer 0 is terrain/static, 1 is dynamic
+/// props, 4 is debris. Vehicles (3) and players (2) are skipped: driving over a
+/// crate is a suspension event, driving into another chassis is not.
+struct WheelObjectLayerFilter final : JPH::ObjectLayerFilter {
+    [[nodiscard]] bool ShouldCollide(JPH::ObjectLayer layer) const override {
+        return layer == 0 || layer == 1 || layer == 4;
+    }
+};
+
+}  // namespace
+
 struct Vehicle::Impl {
     PhysicsWorld* world = nullptr;
     BodyId chassis_id = kInvalidBodyId;
@@ -1308,6 +1329,20 @@ struct Vehicle::Impl {
     /// per-unit-mass suspension lambda into Newtons.
     f32 chassis_mass = 1.0f;
     f32 fixed_dt = 1.0f / 60.0f;
+
+    /// Filters handed to the wheel collision tester.
+    ///
+    /// A wheel must find ground wherever it is drivable: the terrain heightfield
+    /// and the outpost live in the static broadphase layer, props and debris in
+    /// the moving one. Jolt's default filter is derived from the tester's own
+    /// object layer through the PhysicsSystem's filters, and AETHER's
+    /// `AetherObjectVsBroadPhaseLayerFilter` says "layer 0 vs the static
+    /// broadphase layer = false" (that rule exists so static bodies are not tested
+    /// against each other in the narrowphase). Reusing it here made every wheel ray
+    /// pass through the ground, so these override it and accept both broadphase
+    /// layers, then reject the vehicle layer (other cars) in the narrowphase.
+    WheelBroadPhaseFilter wheel_broad_phase_filter;
+    WheelObjectLayerFilter wheel_object_layer_filter;
 };
 
 Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
@@ -1350,6 +1385,19 @@ Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
     // here, which meant every vehicle in the project was a 420 N*m rear-wheel
     // drive hatchback no matter what the caller asked for.
     controller_settings->mEngine.mMaxTorque = std::max(0.0f, definition.engine_max_torque_nm);
+    // Engine speed band. Left at Jolt's 1000-6000 car defaults a machine reaches
+    // road-car speeds, which is both wrong for the vehicle and the reason it used
+    // to launch off every terrain step at full throttle.
+    controller_settings->mEngine.mMinRPM = std::max(1.0f, definition.engine_min_rpm);
+    controller_settings->mEngine.mMaxRPM =
+        std::max(controller_settings->mEngine.mMinRPM + 1.0f, definition.engine_max_rpm);
+    if (!definition.forward_gear_ratios.empty()) {
+        JPH::Array<float> ratios;
+        for (f32 ratio : definition.forward_gear_ratios) {
+            if (ratio > 0.0f) ratios.push_back(ratio);
+        }
+        if (!ratios.empty()) controller_settings->mTransmission.mGearRatios = ratios;
+    }
     controller_settings->mEngine.mNormalizedTorque.Clear();
     controller_settings->mEngine.mNormalizedTorque.AddPoint(0.0f, 0.65f);
     controller_settings->mEngine.mNormalizedTorque.AddPoint(0.45f, 1.0f);
@@ -1428,8 +1476,28 @@ Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
     }
 
     impl_->constraint = new JPH::VehicleConstraint(body_lock.GetBody(), settings);
+    // Which layer the wheel rays are allowed to hit.
+    //
+    // `VehicleCollisionTesterRay` filters to exactly one object layer, and this was
+    // hard-coded to 3 - the Vehicle layer. The wheels therefore only ever cast at
+    // other vehicles: they could not see the terrain, the outpost or anything else,
+    // so the suspension never found ground within its ray length. Jolt then reports
+    // the wheels as unsupported, `in_contact` goes false on flat sand, and the
+    // chassis is only caught by its own box collider hitting the heightfield - a
+    // per-contact impulse that ramps the machine up slopes and over pad edges
+    // instead of a suspension rolling over them. That is the hopping.
+    //
+    // 0 (Static) is the layer the terrain and the outpost live on; a wheel must not
+    // be blocked by a crate or by another vehicle's body.
     impl_->collision_tester = new JPH::VehicleCollisionTesterRay(
-        static_cast<JPH::ObjectLayer>(3), JPH::Vec3::sAxisY());
+        static_cast<JPH::ObjectLayer>(0), JPH::Vec3::sAxisY());
+    // The tester derives its filters from the object layer above via the
+    // PhysicsSystem's filters, and those reject "static vs static" so that static
+    // bodies never enter the narrowphase against each other. For a wheel ray that
+    // rule is fatal - it means the ray cannot hit the terrain. Override both
+    // filters so wheels test against terrain plus props and skip other vehicles.
+    impl_->collision_tester->SetBroadPhaseLayerFilter(&impl_->wheel_broad_phase_filter);
+    impl_->collision_tester->SetObjectLayerFilter(&impl_->wheel_object_layer_filter);
     impl_->constraint->SetVehicleCollisionTester(impl_->collision_tester);
     Impl* vehicle_impl = impl_.get();
     impl_->constraint->SetCombineFriction(

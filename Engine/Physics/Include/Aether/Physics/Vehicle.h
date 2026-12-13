@@ -47,6 +47,16 @@ struct VehicleDifferentialConfig {
 
 struct VehicleDefinition {
     BodyId chassis = kInvalidBodyId;
+    /// Engine speed band, RPM. Jolt defaults to a 1000-6000 RPM petrol engine with
+    /// a car gearbox; that is where a heavy machine's absurd top speed came from.
+    /// Road speed is `RPM / gear_ratio / differential_ratio * 2*pi*radius / 60`, so
+    /// at 6000 RPM in top gear a 0.34 m wheel covers 27 km/h - and a 5.2 t machine
+    /// arriving at a shoulder at that speed leaves the ground. A working machine has
+    /// a low-revving diesel and a working-gear transmission; see ExcavatorSpec.
+    f32 engine_min_rpm = 1000.0f;
+    f32 engine_max_rpm = 6000.0f;
+    /// Gear ratios, first gear first. An empty list keeps Jolt's car gearbox.
+    std::vector<f32> forward_gear_ratios;
     /// Engine torque at the crank, in N*m.
     ///
     /// This used to be a hard-coded 420 N*m inside PhysicsWorld::Vehicle, which is
