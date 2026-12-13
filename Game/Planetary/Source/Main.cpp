@@ -638,18 +638,28 @@ int main() {
                             to_leo.first_burn_m_s, to_leo.second_burn_m_s);
             }
             // Where the lander's *horizontal* speed would put it in a circular orbit.
-            // Only meaningful above the surface circular speed, and the helper says
-            // so rather than reporting an underground orbit.
+            // Only the horizontal component matters: a craft falling straight down at
+            // 5 m/s is not almost in orbit. Below the surface circular speed the
+            // algebra implies a radius far outside the body (5 m/s suggests a radius of
+            // billions of km), so a loose "same order as the body" bound keeps the HUD
+            // from printing an absurd figure.
             const double lander_speed = glm::length(lander.velocity_m_s);
+            const DVec3 lander_radial = glm::length2(lander.position_m) > 1e-9
+                                            ? glm::normalize(lander.position_m)
+                                            : DVec3(0.0, 0.0, 1.0);
+            const double lander_horizontal =
+                glm::length(lander.velocity_m_s - lander_radial *
+                                                      glm::dot(lander.velocity_m_s, lander_radial));
             double lander_orbit_altitude = 0.0;
-            if (aether::world::circular_orbit_altitude_for_speed(
-                    lander_speed, planet_state->radius_m, planet_mu, lander_orbit_altitude)) {
-                ImGui::Text("At %.0f m/s a circular orbit would sit at %.0f km",
-                            lander_speed, lander_orbit_altitude / 1000.0);
+            const bool circular_possible = aether::world::circular_orbit_altitude_for_speed(
+                lander_horizontal, planet_state->radius_m, planet_mu, lander_orbit_altitude);
+            if (circular_possible && lander_orbit_altitude < 100.0 * planet_state->radius_m) {
+                ImGui::Text("Horizontal %.0f m/s -> circular orbit at %.0f km",
+                            lander_horizontal, lander_orbit_altitude / 1000.0);
             } else {
-                ImGui::Text("At %.0f m/s no circular orbit exists (below surface speed "
+                ImGui::Text("Horizontal %.0f m/s: no nearby circular orbit (surface needs "
                             "%.0f m/s)",
-                            lander_speed,
+                            lander_horizontal,
                             aether::world::surface_orbit_speed(9.81, planet_state->radius_m));
             }
             ImGui::Text("Altitude above planet datum: %.1f km", altitude / 1000.0);
