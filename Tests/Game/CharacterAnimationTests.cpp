@@ -59,6 +59,20 @@ TEST_CASE("Procedural character rig keeps articulated body visible in first pers
     third_person.reserve(CharacterRig::kPartCount);
     rig.append_instances(third_person, false);
     CHECK(third_person.size() == CharacterRig::kPartCount);
+    CharacterCamera third_person_camera;
+    const CameraParams orbit = third_person_camera.update(
+        physics, state.position, CharacterCameraMode::ThirdPerson, 0.0f, 0.0f,
+        1.0f / 60.0f, 70.0f);
+    scene.render_frame(orbit, no_body, no_terrain, atmosphere, 0.0f, 0.8f);
+    const std::vector<u8> orbit_sky_pixels = scene.device().framebuffer().pixels;
+    const FrameResult third_frame = scene.render_frame(
+        orbit, third_person, no_terrain, atmosphere, 0.0f, 0.8f);
+    CHECK(third_frame.stats.triangles_submitted > 0);
+    const std::vector<u8>& orbit_body_pixels = scene.device().framebuffer().pixels;
+    changed_pixels = 0;
+    for (usize i = 0; i < orbit_sky_pixels.size(); ++i)
+        if (orbit_sky_pixels[i] != orbit_body_pixels[i]) ++changed_pixels;
+    CHECK(changed_pixels > 8);
     scene.shutdown();
 }
 
