@@ -83,8 +83,17 @@ struct CharacterDefinition {
     f32 half_height = 0.55f; ///< Capsule cylinder half-height (capsule total height = 2*(radius+half_height)).
     f32 max_slope_degrees = 50.0f;
     f32 max_speed = 4.5f;
+    f32 sprint_speed = 6.0f;
     f32 jump_speed = 5.0f;
+    f32 ground_acceleration = 24.0f;
+    f32 air_acceleration = 7.0f;
     f32 step_height = 0.35f;
+};
+
+struct CharacterMovementInput {
+    Vec3 desired_horizontal_velocity{0.0f};
+    bool sprint = false;
+    bool jump = false;
 };
 
 struct CharacterState {
@@ -166,7 +175,10 @@ public:
     CharacterId create_character(const CharacterDefinition& definition);
     bool move_character(CharacterId id, const Vec3& desired_horizontal_velocity,
                         f32 delta_seconds, bool jump = false);
+    bool move_character(CharacterId id, const CharacterMovementInput& input,
+                        f32 delta_seconds);
     CharacterState get_character_state(CharacterId id) const;
+    Vec3 get_interpolated_character_position(CharacterId id, f32 alpha) const;
     void set_character_position(CharacterId id, const Vec3& position);
     void destroy_character(CharacterId id);
     /// Creates a static Jolt heightfield. Heights are row-major Z*sample_count+X.
@@ -250,6 +262,10 @@ public:
     RaycastHit raycast_all(const Ray& ray, f32 max_distance,
                            BodyId ignore = kInvalidBodyId,
                            BodyId ignore_second = kInvalidBodyId) const;
+    /// Sweeps a sphere through the world. Used by shoulder cameras and foot probes.
+    RaycastHit sweep_sphere(const Vec3& origin, f32 radius, const Vec3& displacement,
+                            BodyId ignore = kInvalidBodyId,
+                            BodyId ignore_second = kInvalidBodyId) const;
     /// Calls the visitor for each body whose AABB overlaps the sphere.
     void query_sphere(const Vec3& center, f32 radius,
                       const std::function<void(BodyId)>& visitor) const;

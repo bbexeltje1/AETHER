@@ -75,6 +75,114 @@ TEST_CASE("Jolt virtual character walks and stays supported by ground", "[physic
     CHECK(walked.grounded);
 }
 
+TEST_CASE("Virtual character supports sprint, jump, and render interpolation", "[physics][character]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    REQUIRE(world.create_body(static_ground()) != kInvalidBodyId);
+    CharacterDefinition definition;
+    definition.position = Vec3(0.0f, 1.1f, 0.0f);
+    definition.max_speed = 2.0f;
+    definition.sprint_speed = 5.0f;
+    definition.jump_speed = 4.5f;
+    const CharacterId character = world.create_character(definition);
+    REQUIRE(character != kInvalidCharacterId);
+    for (u32 i = 0; i < 90; ++i) {
+        world.move_character(character, Vec3(0.0f), world.fixed_timestep());
+        world.step();
+    }
+    REQUIRE(world.get_character_state(character).grounded);
+    const Vec3 start = world.get_character_state(character).position;
+    CharacterMovementInput sprint;
+    sprint.desired_horizontal_velocity = Vec3(5.0f, 0.0f, 0.0f);
+    sprint.sprint = true;
+    world.begin_interpolation_pass();
+    REQUIRE(world.move_character(character, sprint, world.fixed_timestep()));
+    world.step();
+    CHECK(world.get_interpolated_character_position(character, 0.0f).x == Approx(start.x));
+    CHECK(world.get_interpolated_character_position(character, 1.0f).x > start.x);
+    CHECK(world.get_character_state(character).velocity.x <= Approx(5.0f));
+
+    CharacterMovementInput jump;
+    jump.jump = true;
+    REQUIRE(world.move_character(character, jump, world.fixed_timestep()));
+    world.step();
+    CHECK(world.get_character_state(character).velocity.y > 0.0f);
+    CHECK_FALSE(world.get_character_state(character).grounded);
+
+    CharacterDefinition comparison = definition;
+    comparison.position = Vec3(-10.0f, 0.95f, 0.0f);
+    const CharacterId walker = world.create_character(comparison);
+    comparison.position.x = 10.0f;
+    const CharacterId sprinter = world.create_character(comparison);
+    REQUIRE(walker != kInvalidCharacterId);
+    REQUIRE(sprinter != kInvalidCharacterId);
+    for (u32 i = 0; i < 60; ++i) {
+        CharacterMovementInput walk_input;
+        walk_input.desired_horizontal_velocity = Vec3(10.0f, 0.0f, 0.0f);
+        CharacterMovementInput sprint_input = walk_input;
+        sprint_input.sprint = true;
+        world.move_character(walker, walk_input, world.fixed_timestep());
+        world.move_character(sprinter, sprint_input, world.fixed_timestep());
+        world.step();
+    }
+    CHECK(world.get_character_state(sprinter).velocity.x >
+          world.get_character_state(walker).velocity.x + 1.0f);
+}
+
+TEST_CASE("Virtual character steps onto terrain and collides with vehicles", "[physics][character][vehicle][terrain]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    REQUIRE(world.create_body(static_ground()) != kInvalidBodyId);
+
+    BodyDefinition stair = static_ground(Vec3(0.85f, 0.15f, 0.0f),
+                                          Vec3(0.30f, 0.15f, 1.0f));
+    stair.debug_name = "character_step_test";
+    REQUIRE(world.create_body(stair) != kInvalidBodyId);
+    CharacterDefinition definition;
+    definition.position = Vec3(-1.0f, 0.95f, 0.0f);
+    definition.max_speed = 2.0f;
+    definition.step_height = 0.35f;
+    const CharacterId character = world.create_character(definition);
+    REQUIRE(character != kInvalidCharacterId);
+    f32 max_step_y = definition.position.y;
+    for (u32 i = 0; i < 150; ++i) {
+        world.move_character(character, Vec3(2.0f, 0.0f, 0.0f), world.fixed_timestep());
+        world.step();
+        max_step_y = std::max(max_step_y, world.get_character_state(character).position.y);
+    }
+    const CharacterState stepped = world.get_character_state(character);
+    CHECK(stepped.position.x > 0.65f);
+    CHECK(max_step_y > 1.0f);
+    CHECK(stepped.grounded);
+
+    BodyDefinition vehicle_wall = static_ground(Vec3(5.0f, 1.0f, 0.0f),
+                                                 Vec3(0.25f, 1.0f, 2.0f));
+    vehicle_wall.debug_name = "virtual_character_vehicle_wall";
+    vehicle_wall.layer = CollisionLayer::Vehicle;
+    const BodyId vehicle = world.create_body(vehicle_wall);
+    REQUIRE(vehicle != kInvalidBodyId);
+    for (u32 i = 0; i < 120; ++i) {
+        world.move_character(character, Vec3(2.0f, 0.0f, 0.0f), world.fixed_timestep());
+        world.step();
+    }
+    CHECK(world.get_character_state(character).position.x < 4.6f);
+}
+
+TEST_CASE("Sphere sweeps return an accurate obstruction and normal", "[physics][query]") {
+    PhysicsWorld world;
+    BodyDefinition wall = static_ground(Vec3(0.0f, 1.0f, 0.0f), Vec3(0.5f, 2.0f, 2.0f));
+    REQUIRE(world.create_body(wall) != kInvalidBodyId);
+    const RaycastHit hit = world.sweep_sphere(Vec3(-3.0f, 1.0f, 0.0f), 0.25f,
+                                               Vec3(6.0f, 0.0f, 0.0f));
+    REQUIRE(hit.hit);
+    CHECK(hit.fraction > 0.0f);
+    CHECK(hit.fraction < 0.5f);
+    CHECK(hit.normal.x < -0.8f);
+    CHECK(hit.distance == Approx(hit.fraction * 6.0f));
+}
+
 TEST_CASE("Force-limited hinged tool motor moves a bucket within its travel limits", "[physics][terrain]") {
     PhysicsWorldSettings settings;
     settings.gravity = Vec3(0.0f, -9.81f, 0.0f);

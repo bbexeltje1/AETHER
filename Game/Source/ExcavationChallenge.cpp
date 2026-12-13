@@ -2,6 +2,8 @@
 #include <Aether/Game/Terrain/Terrain.h>
 #include <Aether/Game/Terrain/TerrainPhysicsSync.h>
 #include <Aether/Game/Character/PlayerVehicleInteraction.h>
+#include <Aether/Game/Character/CharacterRig.h>
+#include <Aether/Game/Character/CharacterCamera.h>
 #include <SDL3/SDL.h>
 
 #include <Aether/Physics/PhysicsWorld.h>
@@ -154,7 +156,14 @@ struct Challenge {
     MeshHandle bucket_mesh = kInvalidMesh;
     MeshHandle bucket_soil_mesh = kInvalidMesh;
     MeshHandle loose_soil_mesh = kInvalidMesh;
-    MeshHandle person_mesh = kInvalidMesh;
+    CharacterRig character_rig;
+    CharacterCamera character_camera;
+    mutable std::vector<SceneInstance> scene_instance_buffer;
+    mutable std::vector<Transform> soil_pose_buffer;
+    f32 render_alpha = 1.0f;
+    f32 animation_frame_dt = 1.0f / 60.0f;
+    f32 pose_look_yaw = 0.0f;
+    f32 pose_look_pitch = -0.08f;
     /// Water simulation cadence. The flow pass is throttled hard - it is a shared
     /// 64-chunk field, and 4 Hz is more than enough for a puddle that takes
     /// seconds to settle.
@@ -172,16 +181,10 @@ struct Challenge {
     static constexpr f32 on_foot_speed = 3.5f;
     /// True while SPACE is held, i.e. while the bucket is being curled in.
     bool scooping = false;
+    bool jump_requested = false;
     /// How many wheel-track segments the machine has pressed into the ground. This
     /// is the visible proof that the wheels are touching a real surface.
     u32 track_segments = 0;
-    /// A CharacterState position is the capsule *centre*, and the capsule is
-    /// 2*(radius + half_height) tall. The person mesh is modelled with its origin
-    /// at the feet, so drawing it at the centre left the player hovering half a
-    /// body above the ground. Derived from CharacterDefinition so the two cannot
-    /// drift apart.
-    static constexpr f32 kCharacterFeetOffset = CharacterDefinition{}.radius +
-                                                CharacterDefinition{}.half_height;
     float excavated = 0.0f;
     float deposited = 0.0f;
     bool completed = false;
@@ -346,29 +349,9 @@ struct Challenge {
         loose_soil_mesh = scene.add_mesh(loose_soil_builder.build());
         bucket_soil_mesh = loose_soil_mesh;
 
-        MeshBuilder person;
-        const Vec4 suit(0.72f, 0.62f, 0.44f, 1.0f);
-        const Vec4 dark(0.22f, 0.24f, 0.26f, 1.0f);
-        const Vec4 helmet(0.90f, 0.86f, 0.74f, 1.0f);
-        // Legs, torso, head, held together by the origin at the feet.
-        for (const f32 x : {-0.16f, 0.16f}) {
-            person.add_box(Vec3(0.13f, 0.42f, 0.13f),
-                           Transform{Vec3(x, 0.42f, 0.0f)}, kDefaultMaterial, dark);
-        }
-        person.add_box(Vec3(0.30f, 0.42f, 0.19f),
-                       Transform{Vec3(0.0f, 1.16f, 0.0f)}, kDefaultMaterial, suit);
-        // Arms held slightly out from the body so the silhouette is not a box.
-        for (const f32 x : {-0.38f, 0.38f}) {
-            person.add_box(Vec3(0.10f, 0.34f, 0.11f),
-                           Transform{Vec3(x, 1.14f, 0.0f)}, kDefaultMaterial, suit);
-        }
-        person.add_box(Vec3(0.19f, 0.20f, 0.19f),
-                       Transform{Vec3(0.0f, 1.69f, 0.0f)}, kDefaultMaterial, helmet);
-        // A light on the helmet, so the player is findable in a crowd of props.
-        person.add_box(Vec3(0.06f, 0.05f, 0.05f),
-                       Transform{Vec3(0.0f, 1.72f, 0.20f)}, kDefaultMaterial,
-                       Vec4(1.0f, 0.85f, 0.35f, 1.0f));
-        person_mesh = scene.add_mesh(person.build());
+        character_rig.initialize(scene);
+        scene_instance_buffer.reserve(512);
+        soil_pose_buffer.reserve(128);
     }
 
     void refresh_scene_terrain() {
@@ -382,67 +365,32 @@ struct Challenge {
         }
     }
 
-    CameraParams camera_params(f32 yaw, f32 pitch, bool first_person, f32 field_of_view) const {
-        const Transform vehicle = physics.get_transform(excavator);
-        const Vec3 actor = in_vehicle() ? vehicle.position : player_position();
-        // One source of truth for the look direction. The camera used to build
-        // this by hand here while movement built its own basis, and the two
-        // disagreed about which way was right.
-        ViewAngles view;
-        view.yaw = yaw;
-        view.pitch = pitch;
-        const Vec3 forward = glm::normalize(view.look_direction());
-        CameraParams camera;
-        if (first_person) {
-            camera.position = actor + Vec3(0.0f, in_vehicle() ? 1.05f : 0.5f, 0.0f);
-            camera.target = camera.position + forward * 30.0f;
-            camera.vertical_fov_degrees = field_of_view;
-        } else {
-            // The excavator is much longer than the on-foot character. Keep
-            // enough distance to see the boom and bucket without them filling the
-            // frame, while retaining a closer shoulder view on foot.
-            const f32 distance = in_vehicle() ? 11.0f : 6.0f;
-            camera.position = actor - forward * distance +
-                Vec3(0.0f, in_vehicle() ? 4.4f : 3.0f, 0.0f);
-            camera.target = actor + Vec3(0.0f, in_vehicle() ? 0.8f : 1.0f, 0.0f);
-            camera.vertical_fov_degrees = field_of_view;
-        }
-        if (!first_person) {
-            // Push the camera in front of anything between it and the actor. The
-            // most common blocker is the ground itself: the third-person camera sits
-            // well above the machine, but a third-person view on a slope had it clip
-            // into the hillside and stare at the inside of the terrain.
-            const Vec3 ray_vector = camera.position - camera.target;
-            const f32 ray_length = glm::length(ray_vector);
-            if (ray_length > 0.01f) {
-                Ray ray;
-                ray.origin = camera.target;
-                ray.direction = ray_vector / ray_length;
-                // Ignore the machine and the bucket: they are what the player is
-                // looking at, and the ray starts inside them.
-                const RaycastHit obstacle = physics.raycast(
-                    ray, ray_length, CollisionLayer::Static);
-                if (obstacle.hit)
-                    camera.position = obstacle.position + obstacle.normal * 0.25f;
-            }
-            // Never let the camera end up under the terrain. raycast_all only sees
-            // bodies, and while the heightfields are bodies, a camera that starts
-            // inside the ground has nothing to hit on the way out.
-            if (terrain.contains(camera.position.x, camera.position.z)) {
-                const f32 floor = terrain.height_at_world(camera.position.x, camera.position.z) +
-                                  0.6f;
-                camera.position.y = std::max(camera.position.y, floor);
-            }
+    CameraParams camera_params(f32 yaw, f32 pitch, bool first_person, f32 field_of_view) {
+        pose_look_yaw = yaw;
+        pose_look_pitch = pitch;
+        const bool driving = in_vehicle();
+        const Vec3 actor = driving ? vehicle_position() :
+            player->interpolated_position(render_alpha);
+        const BodyId ignored = driving ? machine->chassis() : kInvalidBodyId;
+        const BodyId ignored_second = driving ? machine->bucket_body() : kInvalidBodyId;
+        CameraParams camera = character_camera.update(
+            physics, actor, first_person ? CharacterCameraMode::FirstPerson
+                                         : CharacterCameraMode::ThirdPerson,
+            yaw, pitch, animation_frame_dt, field_of_view, ignored, ignored_second, driving);
+        if (!first_person && terrain.contains(camera.position.x, camera.position.z)) {
+            const f32 floor = terrain.height_at_world(camera.position.x, camera.position.z) + 0.45f;
+            camera.position.y = std::max(camera.position.y, floor);
         }
         camera.aspect_ratio = static_cast<f32>(scene_width) /
                               static_cast<f32>(scene_height);
-        camera.near_plane = 0.05f;
+        camera.near_plane = 0.035f;
         camera.far_plane = 700.0f;
         return camera;
     }
 
-    std::vector<SceneInstance> scene_instances(bool first_person) const {
-        std::vector<SceneInstance> instances;
+    const std::vector<SceneInstance>& scene_instances(bool first_person) {
+        std::vector<SceneInstance>& instances = scene_instance_buffer;
+        instances.clear();
         if (machine && machine->valid()) {
             const bool show_undercarriage = !(in_vehicle() && first_person);
             const auto add_machine_part = [&](MeshHandle mesh, BodyId body, bool visible = true) {
@@ -473,7 +421,8 @@ struct Challenge {
             }
 
             if (loose_soil_mesh != kInvalidMesh) {
-                for (const Transform& pose : machine->loose_soil_clump_transforms()) {
+                machine->append_loose_soil_clump_transforms(soil_pose_buffer);
+                for (const Transform& pose : soil_pose_buffer) {
                     SceneInstance soil;
                     soil.mesh = loose_soil_mesh;
                     soil.transform = pose;
@@ -481,11 +430,12 @@ struct Challenge {
                 }
             }
         }
-        if (!in_vehicle() && !first_person && person_mesh != kInvalidMesh) {
-            SceneInstance human;
-            human.mesh = person_mesh;
-            human.transform.position = player_position() - Vec3(0.0f, kCharacterFeetOffset, 0.0f);
-            instances.push_back(human);
+        if (!in_vehicle() && character_rig.initialized()) {
+            CharacterState state = player->character_state();
+            state.position = player->interpolated_position(render_alpha);
+            character_rig.update(physics, state, pose_look_yaw,
+                                 pose_look_pitch, animation_frame_dt);
+            character_rig.append_instances(instances, first_person);
         }
         return instances;
     }
@@ -770,7 +720,8 @@ struct Challenge {
     int scene_width = kRenderWidth;
     int scene_height = kRenderHeight;
 
-    void update(const Vec3& desired_velocity, const ViewAngles& view, float dt) {
+    void update(const Vec3& desired_velocity, const ViewAngles& view, float dt,
+                bool sprint = false, bool jump = false) {
         if (in_vehicle()) {
             if (tank_drive_input_valid) {
                 machine->set_drive_controls(tank_drive_input);
@@ -788,7 +739,8 @@ struct Challenge {
             }
             machine->set_hydraulic_controls(arm_controls);
         } else {
-            player->move_on_foot(desired_velocity * on_foot_speed, dt);
+            const f32 speed = on_foot_speed * (sprint ? 1.6f : 1.0f);
+            player->move_on_foot(desired_velocity * speed, dt, sprint, jump);
             scooping = false;
             if (machine) machine->set_scoop_active(false);
         }
@@ -816,7 +768,7 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
             Challenge& challenge, float yaw, float pitch, bool first_person,
             float field_of_view) {
     const CameraParams camera = challenge.camera_params(yaw, pitch, first_person, field_of_view);
-    const std::vector<SceneInstance> instances = challenge.scene_instances(first_person);
+    const std::vector<SceneInstance>& instances = challenge.scene_instances(first_person);
     AtmosphereSettings atmosphere;
     atmosphere.exposure = 1.15f;
     // The reference frames use a thin aerial haze. Without it the ground renders
@@ -885,7 +837,7 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
 
     const char* controls = challenge.in_vehicle()
         ? "W/S DRIVE  |  A/D STEER  |  SPACE DIG  |  Q DUMP  |  C CAMERA  |  E EXIT"
-        : "W/A/S/D MOVE  |  E ENTER CRAWLER  |  C CAMERA  |  ESC PAUSE";
+        : "W/A/S/D MOVE  |  SHIFT SPRINT  |  SPACE JUMP  |  E ENTER CRAWLER  |  C CAMERA";
     hud->AddText(ImVec2(30.0f, 147.0f), white, controls);
 
     char performance[112];
@@ -1287,7 +1239,7 @@ int run_screenshot(const std::string& path, bool first_person, bool in_vehicle,
                         challenge.terrain.settings().chunk_resolution));
     }
     const CameraParams camera = challenge.camera_params(yaw, pitch, first_person, 55.0f);
-    const std::vector<SceneInstance> instances = challenge.scene_instances(first_person);
+    const std::vector<SceneInstance>& instances = challenge.scene_instances(first_person);
     AtmosphereSettings atmosphere;
     atmosphere.exposure = 1.15f;
     atmosphere.clear_fog_density = 0.0016f;
@@ -1325,6 +1277,7 @@ int main(int argc, char** argv) {
     bool screenshot_first_person = false;
     bool screenshot_in_vehicle = false;
     f32 screenshot_yaw = 0.0f;
+    f32 screenshot_pitch = -0.12f;
     f32 screenshot_drive = 0.0f;
     f32 screenshot_dig = 0.0f;
     int render_width = kRenderWidth;
@@ -1339,6 +1292,8 @@ int main(int argc, char** argv) {
             screenshot_in_vehicle = true;
         else if (std::strcmp(argv[i], "--screenshot-yaw") == 0 && i + 1 < argc)
             screenshot_yaw = static_cast<f32>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--screenshot-pitch") == 0 && i + 1 < argc)
+            screenshot_pitch = static_cast<f32>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--screenshot-drive") == 0 && i + 1 < argc)
             screenshot_drive = static_cast<f32>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--screenshot-dig") == 0 && i + 1 < argc)
@@ -1352,7 +1307,7 @@ int main(int argc, char** argv) {
     }
     if (!screenshot_path.empty())
         return run_screenshot(screenshot_path, screenshot_first_person,
-                              screenshot_in_vehicle, screenshot_yaw, -0.12f,
+                              screenshot_in_vehicle, screenshot_yaw, screenshot_pitch,
                               screenshot_drive, screenshot_dig, render_width, render_height);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
@@ -1451,7 +1406,7 @@ int main(int argc, char** argv) {
                 view.yaw = camera_yaw;
                 view.pitch = camera_pitch;
                 view.look(-event.motion.xrel * settings.mouse_sensitivity,
-                          -event.motion.yrel * settings.mouse_sensitivity);
+                          -event.motion.yrel * settings.mouse_sensitivity, -1.40f, 0.55f);
                 camera_yaw = view.yaw;
                 camera_pitch = view.pitch;
             }
@@ -1494,7 +1449,9 @@ int main(int argc, char** argv) {
                         camera_pitch = -0.08f;
                     }
                 }
-                else if (key == settings.scoop) challenge->scoop();
+                else if (key == settings.scoop && challenge->in_vehicle()) challenge->scoop();
+                else if (key == SDL_SCANCODE_SPACE && !challenge->in_vehicle())
+                    challenge->jump_requested = true;
                 else if (key == settings.dump) challenge->dump();
                 else if (key == settings.camera) first_person = !first_person;
             } else if (screen == AppScreen::Paused && key == settings.pause) {
@@ -1512,6 +1469,7 @@ int main(int argc, char** argv) {
         const float dt = std::min(static_cast<float>(now - previous) / 1000.0f, 0.05f);
         previous = now;
         if (screen == AppScreen::Playing && challenge != nullptr) {
+            challenge->animation_frame_dt = dt;
             const bool* keys = SDL_GetKeyboardState(nullptr);
             ExcavatorHydraulicControls arm;
             arm.boom = (keys[SDL_SCANCODE_I] ? 1.0f : 0.0f) -
@@ -1548,13 +1506,19 @@ int main(int argc, char** argv) {
             } else {
                 challenge->clear_tank_drive_input();
             }
+            const bool sprint = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
             accumulator += dt;
             u32 simulation_steps = 0;
             while (accumulator >= challenge->physics.fixed_timestep() && simulation_steps < 4) {
-                challenge->update(desired_velocity, view, challenge->physics.fixed_timestep());
+                challenge->physics.begin_interpolation_pass();
+                challenge->update(desired_velocity, view, challenge->physics.fixed_timestep(),
+                                  sprint, challenge->jump_requested);
+                challenge->jump_requested = false;
                 accumulator -= challenge->physics.fixed_timestep();
                 ++simulation_steps;
             }
+            challenge->render_alpha = std::clamp(
+                accumulator / challenge->physics.fixed_timestep(), 0.0f, 1.0f);
             if (simulation_steps == 4 && accumulator >= challenge->physics.fixed_timestep())
                 accumulator = 0.0f;
 

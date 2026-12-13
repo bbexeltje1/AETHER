@@ -45,8 +45,21 @@ bool PlayerVehicleInteraction::interact() {
 
 bool PlayerVehicleInteraction::move_on_foot(const Vec3& horizontal_velocity,
                                              f32 delta_seconds, bool jump) {
+    return move_on_foot(horizontal_velocity, delta_seconds, false, jump);
+}
+
+bool PlayerVehicleInteraction::move_on_foot(const Vec3& horizontal_velocity,
+                                             f32 delta_seconds, bool sprint, bool jump) {
     if (!valid() || mode_ != PlayerControlMode::OnFoot) return false;
-    return physics_.move_character(character_, horizontal_velocity, delta_seconds, jump);
+    CharacterMovementInput input;
+    input.desired_horizontal_velocity = horizontal_velocity;
+    input.sprint = sprint;
+    input.jump = jump;
+    return physics_.move_character(character_, input, delta_seconds);
+}
+
+Vec3 PlayerVehicleInteraction::interpolated_position(f32 alpha) const {
+    return physics_.get_interpolated_character_position(character_, alpha);
 }
 
 bool PlayerVehicleInteraction::try_exit() {

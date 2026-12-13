@@ -102,6 +102,7 @@ public:
     f32 swing_angle() const;
     u32 loose_soil_clump_count() const;
     std::vector<Transform> loose_soil_clump_transforms() const;
+    void append_loose_soil_clump_transforms(std::vector<Transform>& out) const;
 
 private:
     struct LooseSoilClump {

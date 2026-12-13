@@ -23,6 +23,7 @@
 #include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/CompoundShape.h>
@@ -363,8 +364,12 @@ struct PhysicsWorld::Impl {
     ConstraintId next_constraint_id = 1;
     struct VirtualCharacter {
         JPH::Ref<JPH::CharacterVirtual> character;
+        Vec3 previous_position{0.0f};
         f32 max_speed = 4.5f;
+        f32 sprint_speed = 6.0f;
         f32 jump_speed = 5.0f;
+        f32 ground_acceleration = 24.0f;
+        f32 air_acceleration = 7.0f;
         f32 step_height = 0.35f;
     };
     std::unordered_map<CharacterId, VirtualCharacter> characters;
@@ -527,35 +532,62 @@ CharacterId PhysicsWorld::create_character(const CharacterDefinition& definition
         settings, to_jolt_position(definition.position), JPH::Quat::sIdentity(), 0,
         &impl_->system);
     const CharacterId id = impl_->next_character_id++;
-    impl_->characters.emplace(id, Impl::VirtualCharacter{
-        std::move(character), definition.max_speed, definition.jump_speed, definition.step_height});
+    Impl::VirtualCharacter state;
+    state.character = std::move(character);
+    state.previous_position = definition.position;
+    state.max_speed = definition.max_speed;
+    state.sprint_speed = std::max(definition.max_speed, definition.sprint_speed);
+    state.jump_speed = definition.jump_speed;
+    state.ground_acceleration = std::max(0.0f, definition.ground_acceleration);
+    state.air_acceleration = std::max(0.0f, definition.air_acceleration);
+    state.step_height = std::max(0.0f, definition.step_height);
+    impl_->characters.emplace(id, std::move(state));
     return id;
 }
 
 bool PhysicsWorld::move_character(CharacterId id, const Vec3& desired_horizontal_velocity,
                                   f32 delta_seconds, bool jump) {
-    if (!impl_ || !is_finite(desired_horizontal_velocity) || !(delta_seconds > 0.0f) ||
+    CharacterMovementInput input;
+    input.desired_horizontal_velocity = desired_horizontal_velocity;
+    input.jump = jump;
+    return move_character(id, input, delta_seconds);
+}
+
+bool PhysicsWorld::move_character(CharacterId id, const CharacterMovementInput& input,
+                                  f32 delta_seconds) {
+    if (!impl_ || !is_finite(input.desired_horizontal_velocity) || !(delta_seconds > 0.0f) ||
         !std::isfinite(delta_seconds)) return false;
     const auto it = impl_->characters.find(id);
     if (it == impl_->characters.end()) return false;
-    JPH::CharacterVirtual& character = *it->second.character;
-    Vec3 desired = desired_horizontal_velocity;
+    Impl::VirtualCharacter& state = it->second;
+    JPH::CharacterVirtual& character = *state.character;
+    Vec3 desired = input.desired_horizontal_velocity;
     desired.y = 0.0f;
+    const f32 speed_limit = input.sprint ? state.sprint_speed : state.max_speed;
     const f32 speed = glm::length(desired);
-    if (speed > it->second.max_speed) desired *= it->second.max_speed / speed;
+    if (speed > speed_limit && speed > 1e-5f) desired *= speed_limit / speed;
+
     JPH::Vec3 velocity = character.GetLinearVelocity();
-    velocity.SetX(desired.x);
-    velocity.SetZ(desired.z);
-    if (character.GetGroundState() == JPH::CharacterBase::EGroundState::OnGround) {
+    const bool grounded = character.GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
+    const f32 acceleration = grounded ? state.ground_acceleration : state.air_acceleration;
+    const Vec3 current_horizontal(velocity.GetX(), 0.0f, velocity.GetZ());
+    const Vec3 difference = desired - current_horizontal;
+    const f32 difference_length = glm::length(difference);
+    const Vec3 adjusted = difference_length > acceleration * delta_seconds && difference_length > 1e-5f
+        ? current_horizontal + difference * ((acceleration * delta_seconds) / difference_length)
+        : desired;
+    velocity.SetX(adjusted.x);
+    velocity.SetZ(adjusted.z);
+    if (grounded) {
         if (velocity.GetY() < 0.0f) velocity.SetY(0.0f);
-        if (jump) velocity.SetY(it->second.jump_speed);
+        if (input.jump) velocity.SetY(state.jump_speed);
     } else {
         velocity += to_jolt(gravity()) * delta_seconds;
     }
     character.SetLinearVelocity(velocity);
     JPH::CharacterVirtual::ExtendedUpdateSettings update_settings;
     update_settings.mStickToFloorStepDown = JPH::Vec3(0.0f, -0.5f, 0.0f);
-    update_settings.mWalkStairsStepUp = JPH::Vec3(0.0f, it->second.step_height, 0.0f);
+    update_settings.mWalkStairsStepUp = JPH::Vec3(0.0f, state.step_height, 0.0f);
     character.ExtendedUpdate(delta_seconds, to_jolt(gravity()), update_settings,
         impl_->system.GetDefaultBroadPhaseLayerFilter(static_cast<JPH::ObjectLayer>(2)),
         impl_->system.GetDefaultLayerFilter(static_cast<JPH::ObjectLayer>(2)),
@@ -574,6 +606,14 @@ CharacterState PhysicsWorld::get_character_state(CharacterId id) const {
     return result;
 }
 
+Vec3 PhysicsWorld::get_interpolated_character_position(CharacterId id, f32 alpha) const {
+    if (!impl_) return Vec3(0.0f);
+    const auto it = impl_->characters.find(id);
+    if (it == impl_->characters.end()) return Vec3(0.0f);
+    const Vec3 current = from_jolt_position(it->second.character->GetPosition());
+    return glm::mix(it->second.previous_position, current, std::clamp(alpha, 0.0f, 1.0f));
+}
+
 void PhysicsWorld::destroy_character(CharacterId id) {
     if (impl_) impl_->characters.erase(id);
 }
@@ -583,6 +623,7 @@ void PhysicsWorld::set_character_position(CharacterId id, const Vec3& position) 
     const auto it = impl_->characters.find(id);
     if (it == impl_->characters.end()) return;
     it->second.character->SetPosition(to_jolt_position(position));
+    it->second.previous_position = position;
     it->second.character->SetLinearVelocity(JPH::Vec3::sZero());
     it->second.character->RefreshContacts(
         impl_->system.GetDefaultBroadPhaseLayerFilter(static_cast<JPH::ObjectLayer>(2)),
@@ -1103,6 +1144,10 @@ BodyState PhysicsWorld::get_state(BodyId id) const {
 }
 
 void PhysicsWorld::begin_interpolation_pass() {
+    for (auto& [id, character] : impl_->characters) {
+        (void)id;
+        character.previous_position = from_jolt_position(character.character->GetPosition());
+    }
     for (usize i = 0; i < impl_->slots.size(); ++i) {
         if (!impl_->slots[i].alive) continue;
         JPH::RVec3 position;
@@ -1234,8 +1279,14 @@ RaycastHit PhysicsWorld::raycast(const Ray& ray, f32 max_distance, CollisionLaye
             break;
         }
     }
-    // Approximate normal via a second short ray from just past the surface.
-    hit.normal = -direction;
+    {
+        JPH::BodyLockRead lock(impl_->system.GetBodyLockInterface(), result.mBodyID);
+        if (lock.Succeeded())
+            hit.normal = from_jolt(lock.GetBody().GetWorldSpaceSurfaceNormal(
+                result.mSubShapeID2, to_jolt_position(hit.position)));
+        else
+            hit.normal = -direction;
+    }
     return hit;
 }
 
@@ -1277,7 +1328,74 @@ RaycastHit PhysicsWorld::raycast_all(const Ray& ray, f32 max_distance,
             break;
         }
     }
-    hit.normal = -direction;
+    {
+        JPH::BodyLockRead lock(impl_->system.GetBodyLockInterface(), result.mBodyID);
+        if (lock.Succeeded())
+            hit.normal = from_jolt(lock.GetBody().GetWorldSpaceSurfaceNormal(
+                result.mSubShapeID2, to_jolt_position(hit.position)));
+        else
+            hit.normal = -direction;
+    }
+    return hit;
+}
+
+RaycastHit PhysicsWorld::sweep_sphere(const Vec3& origin, f32 radius,
+                                     const Vec3& displacement, BodyId ignore,
+                                     BodyId ignore_second) const {
+    RaycastHit hit;
+    if (!impl_ || !is_finite(origin) || !is_finite(displacement) ||
+        !(radius > 0.0f) || !std::isfinite(radius)) return hit;
+    const f32 length = glm::length(displacement);
+    if (length <= 1e-6f) return hit;
+
+    const BodySlot* ignored = ignore != kInvalidBodyId ? impl_->slot(ignore) : nullptr;
+    const BodySlot* ignored_second = ignore_second != kInvalidBodyId ? impl_->slot(ignore_second) : nullptr;
+    struct IgnoreFilter final : JPH::BodyFilter {
+        const BodySlot* first = nullptr;
+        const BodySlot* second = nullptr;
+        bool ShouldCollide(const JPH::BodyID& id) const override {
+            return (first == nullptr || id != first->jolt) &&
+                   (second == nullptr || id != second->jolt);
+        }
+        bool ShouldCollideLocked(const JPH::Body&) const override { return true; }
+    } body_filter;
+    body_filter.first = ignored;
+    body_filter.second = ignored_second;
+
+    JPH::SphereShape sphere(radius);
+    sphere.SetEmbedded();
+    const JPH::RShapeCast cast(&sphere, JPH::Vec3::sOne(),
+        JPH::RMat44::sTranslation(to_jolt_position(origin)), to_jolt(displacement));
+    JPH::ShapeCastSettings settings;
+    settings.mUseShrunkenShapeAndConvexRadius = true;
+    settings.mReturnDeepestPoint = true;
+    struct Closest final : JPH::CastShapeCollector {
+        JPH::ShapeCastResult result;
+        Closest() { result.mFraction = 1.0f; }
+        void AddHit(const JPH::ShapeCastResult& candidate) override {
+            if (candidate.mFraction < result.mFraction) {
+                result = candidate;
+                UpdateEarlyOutFraction(candidate.mFraction);
+            }
+        }
+    } collector;
+    impl_->system.GetNarrowPhaseQuery().CastShape(cast, settings,
+        cast.mCenterOfMassStart.GetTranslation(), collector,
+        JPH::BroadPhaseLayerFilter(), JPH::ObjectLayerFilter(), body_filter);
+    if (collector.result.mFraction >= 1.0f) return hit;
+
+    hit.hit = true;
+    hit.fraction = collector.result.mFraction;
+    hit.distance = length * hit.fraction;
+    hit.position = origin + displacement * hit.fraction;
+    hit.normal = -from_jolt(collector.result.mPenetrationAxis.Normalized());
+    for (usize i = 0; i < impl_->slots.size(); ++i) {
+        const BodySlot& slot = impl_->slots[i];
+        if (slot.alive && slot.jolt == collector.result.mBodyID2) {
+            hit.body = (slot.generation << 16) | static_cast<u32>(i);
+            break;
+        }
+    }
     return hit;
 }
 

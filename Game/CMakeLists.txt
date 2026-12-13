@@ -22,6 +22,8 @@ add_library(AetherGameWorld STATIC
     World/Source/Vehicle/RoverTerrainInteractor.cpp
     World/Source/Vehicle/CrawlerExcavator.cpp
     World/Source/Character/PlayerVehicleInteraction.cpp
+    World/Source/Character/CharacterRig.cpp
+    World/Source/Character/CharacterCamera.cpp
 )
 target_include_directories(AetherGameWorld PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/World/Include)
 target_link_libraries(AetherGameWorld PUBLIC AetherEngine)
@@ -50,6 +52,8 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES
     World/Source/Vehicle/RoverTerrainInteractor.cpp
     World/Source/Vehicle/CrawlerExcavator.cpp
     World/Source/Character/PlayerVehicleInteraction.cpp
+    World/Source/Character/CharacterRig.cpp
+    World/Source/Character/CharacterCamera.cpp
 )
 add_executable(AetherGame Source/Main.cpp)
 target_link_libraries(AetherGame PRIVATE AetherGameWorld)

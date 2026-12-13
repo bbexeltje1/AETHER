@@ -398,6 +398,7 @@ struct SoftwareRenderer::Impl {
     std::vector<f32> shadow_scratch_b;
     RenderStats stats;
     std::vector<DebugLine> debug_lines;
+    std::vector<const RenderItem*> visible_items;
 
     // Screen-space stamp of the current camera, for debug lines.
     Mat4 view_projection{1.0f};
@@ -530,6 +531,8 @@ bool SoftwareRenderer::initialize(const RenderSettings& settings, std::string* e
         return false;
     }
     impl_->settings = settings;
+    impl_->visible_items.reserve(1024);
+    impl_->debug_lines.reserve(128);
     const u32 scale = std::max(1u, settings.supersample);
     impl_->framebuffer.resize(settings.width * scale, settings.height * scale);
     impl_->resolved = Framebuffer{};
@@ -645,8 +648,9 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
     Clock cull_clock;
     const Clock total_clock;
     // Culling pass: reject whole items before touching their triangles.
-    std::vector<const RenderItem*> visible;
-    visible.reserve(items.size());
+    std::vector<const RenderItem*>& visible = state.visible_items;
+    visible.clear();
+    if (visible.capacity() < items.size()) visible.reserve(items.size());
     for (const RenderItem& item : items) {
         ++state.stats.draw_calls;
         if (item.mesh == nullptr || !item.visible) continue;

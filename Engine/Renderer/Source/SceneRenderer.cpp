@@ -36,6 +36,7 @@ Vec3 sky_color_for_daylight(f32 daylight) {
 
 struct SceneRenderer::Impl {
     std::vector<MeshData> meshes;
+    std::vector<RenderItem> render_items;
     std::vector<DebugLine> pending_debug_lines;
     RenderSettings settings;
 };
@@ -46,6 +47,8 @@ SceneRenderer::~SceneRenderer() = default;
 
 bool SceneRenderer::initialize(const RenderSettings& settings, std::string* error) {
     impl_->settings = settings;
+    impl_->render_items.reserve(1024);
+    impl_->pending_debug_lines.reserve(128);
     device_ = std::make_unique<SoftwareRenderer>();
     if (!device_->initialize(settings, error)) {
         device_.reset();
@@ -154,8 +157,10 @@ FrameResult SceneRenderer::render_frame(const CameraParams& camera,
 
     // Build the draw list: instances first, terrain second. Order does not
     // matter for correctness because the depth buffer resolves it.
-    std::vector<RenderItem> items;
-    items.reserve(instances.size() + terrain.size());
+    std::vector<RenderItem>& items = impl_->render_items;
+    items.clear();
+    if (items.capacity() < instances.size() + terrain.size())
+        items.reserve(instances.size() + terrain.size());
     for (const SceneInstance& instance : instances) {
         const MeshData* source = mesh(instance.mesh);
         if (source == nullptr) continue;

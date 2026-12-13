@@ -1,0 +1,74 @@
+#include <Aether/Game/Character/CharacterCamera.h>
+#include <Aether/Game/Character/CharacterRig.h>
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+using namespace aether;
+using namespace aether::game;
+using namespace aether::render;
+
+TEST_CASE("Procedural character rig keeps articulated body visible in first person", "[game][character][animation]") {
+    SceneRenderer scene;
+    RenderSettings settings;
+    settings.width = 32;
+    settings.height = 32;
+    std::string error;
+    REQUIRE(scene.initialize(settings, &error));
+
+    CharacterRig rig;
+    REQUIRE(rig.initialize(scene));
+    PhysicsWorld physics;
+    CharacterState state;
+    state.position = Vec3(0.0f, 0.9f, 0.0f);
+    state.grounded = true;
+    state.velocity = Vec3(2.0f, 0.0f, 0.0f);
+    rig.update(physics, state, 0.0f, -0.2f, 1.0f / 60.0f);
+
+    std::vector<SceneInstance> first_person;
+    first_person.reserve(CharacterRig::kPartCount);
+    rig.append_instances(first_person, true);
+    CHECK(first_person.size() == CharacterRig::kPartCount - 1);
+    CHECK(std::all_of(first_person.begin(), first_person.end(), [](const SceneInstance& instance) {
+        return instance.mesh != kInvalidMesh && instance.transform.is_finite_transform();
+    }));
+    CameraParams body_camera;
+    body_camera.position = Vec3(0.0f, 2.3f, 3.0f);
+    body_camera.target = Vec3(0.0f, 0.9f, 0.0f);
+    body_camera.aspect_ratio = 1.0f;
+    std::vector<TerrainDraw> no_terrain;
+    AtmosphereSettings atmosphere;
+    const FrameResult frame = scene.render_frame(body_camera, first_person, no_terrain,
+                                                  atmosphere, 0.0f, 0.8f);
+    CHECK(frame.stats.triangles_submitted > 0);
+    CHECK(frame.stats.pixels_shaded > 0);
+
+    std::vector<SceneInstance> third_person;
+    third_person.reserve(CharacterRig::kPartCount);
+    rig.append_instances(third_person, false);
+    CHECK(third_person.size() == CharacterRig::kPartCount);
+    scene.shutdown();
+}
+
+TEST_CASE("Unified character camera pulls a third-person orbit in before walls", "[game][character][camera]") {
+    PhysicsWorld physics;
+    BodyDefinition wall;
+    wall.debug_name = "camera_test_wall";
+    wall.motion = BodyMotion::Static;
+    wall.layer = CollisionLayer::Static;
+    wall.transform.position = Vec3(0.0f, 1.4f, -2.0f);
+    wall.shape = CollisionShapeDescription::make_box(Vec3(2.0f, 2.0f, 0.2f));
+    REQUIRE(physics.create_body(wall) != kInvalidBodyId);
+
+    CharacterCamera camera;
+    const CameraParams third = camera.update(physics, Vec3(0.0f, 0.9f, 0.0f),
+        CharacterCameraMode::ThirdPerson, 0.0f, 0.0f, 1.0f / 60.0f, 70.0f);
+    CHECK(third.position.z > -2.5f);
+    const CameraParams first = camera.update(physics, Vec3(0.0f, 0.9f, 0.0f),
+        CharacterCameraMode::FirstPerson, 0.0f, -0.2f, 1.0f / 60.0f, 70.0f);
+    CHECK(first.position.y > 1.5f);
+}

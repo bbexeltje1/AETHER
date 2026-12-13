@@ -809,14 +809,21 @@ u32 CrawlerExcavator::loose_soil_clump_count() const {
 
 std::vector<Transform> CrawlerExcavator::loose_soil_clump_transforms() const {
     std::vector<Transform> transforms;
-    transforms.reserve(loose_soil_clumps_.size());
+    append_loose_soil_clump_transforms(transforms);
+    return transforms;
+}
+
+void CrawlerExcavator::append_loose_soil_clump_transforms(
+        std::vector<Transform>& transforms) const {
+    transforms.clear();
+    if (transforms.capacity() < loose_soil_clumps_.size())
+        transforms.reserve(loose_soil_clumps_.size());
     for (const LooseSoilClump& clump : loose_soil_clumps_) {
         if (!physics_.is_valid(clump.body)) continue;
         Transform pose = physics_.get_transform(clump.body);
         pose.scale = Vec3(clump.radius_m);
         transforms.push_back(pose);
     }
-    return transforms;
 }
 
 f32 CrawlerExcavator::engine_rpm() const {

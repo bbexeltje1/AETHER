@@ -23,7 +23,10 @@ public:
     bool can_enter() const;
     bool interact(); ///< Enter if near the vehicle; otherwise exit if currently driving.
     bool move_on_foot(const Vec3& horizontal_velocity, f32 delta_seconds, bool jump = false);
+    bool move_on_foot(const Vec3& horizontal_velocity, f32 delta_seconds,
+                      bool sprint, bool jump);
     CharacterState character_state() const;
+    Vec3 interpolated_position(f32 alpha) const;
 
 private:
     bool try_exit();
