@@ -607,8 +607,8 @@ void Terrain::generate_procedural() {
                            << (settings_.use_planetary_biomes ? " with planetary biomes" : "");
 }
 
-const Vec3& center, f32 half_width, f32 half_depth, f32 height,
-                          f32 blend) {
+f32 Terrain::flatten_area(const Vec3& center, f32 half_width, f32 half_depth,
+                          f32 height, f32 blend) {
     f32 adjusted = std::clamp(height, settings_.min_height, settings_.max_height);
     // The shoulder has to read the terrain *before* it is overwritten, or the ramp
     // blends the pad into itself and produces a straight wall again.
