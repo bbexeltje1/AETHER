@@ -83,7 +83,10 @@ TEST_CASE("Celestial rotation advances at the sidereal rate", "[world][celestial
     const CelestialSystem system = make_system();
     const f64 quarter_day = 86'164.0 * 0.25;
 
-    DQuat orientation;
+    // Identity, not garbage: these are output parameters, but if a call ever
+    // failed without writing them the test would silently rotate by whatever was
+    // on the stack. The compiler warns about exactly that; -Werror would stop CI.
+    DQuat orientation(1.0, 0.0, 0.0, 0.0);
     REQUIRE(system.body_orientation(2, quarter_day, orientation));
     // +90 degrees about +Y maps local +X to world -Z.
     const DVec3 x_axis = orientation * DVec3(1.0, 0.0, 0.0);
@@ -98,7 +101,10 @@ TEST_CASE("A tidally locked moon keeps one face toward its planet",
         const f64 time = 2.3605915e6 * fraction;
         DVec3 moon(0.0);
         DVec3 earth(0.0);
-        DQuat orientation;
+        // Identity, not garbage: these are output parameters, but if a call ever
+    // failed without writing them the test would silently rotate by whatever was
+    // on the stack. The compiler warns about exactly that; -Werror would stop CI.
+    DQuat orientation(1.0, 0.0, 0.0, 0.0);
         REQUIRE(system.body_position(3, time, moon));
         REQUIRE(system.body_position(2, time, earth));
         REQUIRE(system.body_orientation(3, time, orientation));

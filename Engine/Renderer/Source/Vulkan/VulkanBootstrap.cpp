@@ -177,7 +177,23 @@ static void SetupVulkan(ImVector<const char*> instance_extensions)
     VkResult err;
 #ifdef IMGUI_IMPL_VULKAN_USE_VOLK
     err = volkInitialize();
-    check_vk_result(err);
+    // volkInitialize reports -3 (VK_ERROR_INITIALIZATION_FAILED) when no Vulkan
+    // runtime is installed at all. check_vk_result would abort() on that, so the
+    // user saw a bare crash with a numeric code and no explanation. Name the
+    // problem and exit cleanly instead.
+    if (err != VK_SUCCESS) {
+        fprintf(stderr,
+                "\n[vulkan] Could not load the Vulkan runtime (VkResult = %d).\n"
+                "  The planetary sandbox needs a Vulkan-capable GPU driver.\n"
+                "  * Windows: install the graphics driver from your GPU vendor;\n"
+                "    the loader is vulkan-1.dll in the system directory.\n"
+                "  * Linux: install the vendor driver package, for example\n"
+                "        mesa-vulkan-drivers  (Intel/AMD)\n"
+                "        nvidia-driver-<version>  (NVIDIA)\n"
+                "  * Verify with: vulkaninfo --summary\n"
+                "\n", static_cast<int>(err));
+        std::exit(EXIT_FAILURE);
+    }
 #endif
 
     // Create Vulkan Instance
@@ -1451,7 +1467,15 @@ int aether::render::run_vulkan_window(
     // [If using SDL_MAIN_USE_CALLBACKS: all code below until the main loop starts would likely be your SDL_AppInit() function]
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
     {
-        printf("Error: SDL_Init(): %s\n", SDL_GetError());
+        // The most common cause on a headless machine or an SSH session with no X
+        // display is simply that there is no video device to open.
+        fprintf(stderr,
+                "\n[sdl] Could not initialise video: %s\n"
+                "  The planetary sandbox opens a window, so it needs a display.\n"
+                "  * Desktop session: run it from the machine with the monitor.\n"
+                "  * Headless / SSH: use 'ssh -X' or set DISPLAY, or run the\n"
+                "    headless targets (AetherGame --render) instead.\n"
+                "\n", SDL_GetError());
         return 1;
     }
 
@@ -1462,7 +1486,16 @@ int aether::render::run_vulkan_window(
     SDL_Window* window = SDL_CreateWindow(title, (int)(1280 * main_scale), (int)(800 * main_scale), window_flags);
     if (window == nullptr)
     {
-        printf("Error: SDL_CreateWindow(): %s\n", SDL_GetError());
+        // A window that asks for a Vulkan surface fails here when the video driver
+        // reports no Vulkan support - which is what happens before volkInitialize is
+        // ever reached, so the message has to stand on its own.
+        fprintf(stderr,
+                "\n[sdl] Could not create a Vulkan window: %s\n"
+                "  The selected video driver reports no Vulkan support, or no\n"
+                "  Vulkan-capable GPU driver is installed.\n"
+                "  * Check the driver with: vulkaninfo --summary\n"
+                "  * Do not set SDL_VIDEODRIVER=dummy; the sandbox needs a real one.\n"
+                "\n", SDL_GetError());
         return 1;
     }
 

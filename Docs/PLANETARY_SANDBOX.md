@@ -4,6 +4,11 @@
 
 This document supersedes the outpost-only product goal where it conflicts. It does not discard existing tested code: each module must be assessed and retained only when its behavior, coordinate assumptions, and performance model suit the new game.
 
+**Running it:** see `Docs/RUNNING_PLANETARY.md`. The planetary frontend is *not*
+built by `run.bat`; it needs `cmake --preset planetary` (or
+`-DAETHER_BUILD_PLANETARY_APP=ON`) and a Vulkan SDK.
+
+
 ## Product target
 
 A grounded-sci-fi planetary exploration sandbox for Windows and Linux. The first release targets one explorable star system, built around a playable loop:

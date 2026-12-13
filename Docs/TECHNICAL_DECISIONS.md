@@ -845,3 +845,38 @@ change is 0.03 km, so 0.5 km leaves the assertion tight enough to catch a genuin
 integration error while immune to reordering.
 
 **Cost.** Four ascents, under 60 000 steps each, about 40 ms in total.
+
+---
+
+## ADR-0036 — The planetary app has a preset, and its startup failures explain themselves
+
+**Decision.** `CMakePresets.json` gains a `planetary` configure and build preset
+(`-DAETHER_BUILD_PLANETARY_APP=ON`, Release, Ninja). `Docs/RUNNING_PLANETARY.md`
+documents building, running, the controls, the tests and the failure modes. The
+three startup failure paths in `VulkanBootstrap.cpp` now print an actionable message
+and exit cleanly instead of aborting with a number.
+
+**Why.** The frontend was effectively unreachable. `AETHER_BUILD_PLANETARY_APP`
+defaults to OFF and `run.bat` never sets it, so the documented one-click path builds
+the *excavator game* and nothing in the planetary branch is visible at all — no
+error, just a different program. Reproducing the working configuration required
+four undocumented CMake flags, a Ninja make-program path, and Vulkan include and
+library overrides.
+
+The failure paths were worse than unhelpful. `volkInitialize()` returns -3
+(`VK_ERROR_INITIALIZATION_FAILED`, verified by running it here with no Vulkan
+runtime) and `check_vk_result` calls `abort()` on any negative result, so a missing
+driver produced a bare crash and the number -3. The SDL failures printed one line to
+stdout.
+
+**Verified by running.** All three messages were triggered on this machine:
+missing display (`No available video device`), a dummy video driver
+(`Vulkan support is either not configured...`), and a missing runtime
+(`volkInitialize` returning -3). Each now prints the cause, the platform-specific
+fix and a verification command (`vulkaninfo --summary`), and exits 1.
+
+**Also fixed here.** `DQuat orientation;` in two `CelestialSystemTests` cases was
+default-constructed without initialisation and then used as a rotation. It is an
+output parameter, so it is correct in practice, but a failed call would have rotated
+by whatever was on the stack, and `-Werror` stops CI. Both are now initialised to
+identity, which is what `body_orientation` writes on success anyway.

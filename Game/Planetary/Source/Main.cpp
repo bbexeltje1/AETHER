@@ -643,7 +643,6 @@ int main() {
             // algebra implies a radius far outside the body (5 m/s suggests a radius of
             // billions of km), so a loose "same order as the body" bound keeps the HUD
             // from printing an absurd figure.
-            const double lander_speed = glm::length(lander.velocity_m_s);
             const DVec3 lander_radial = glm::length2(lander.position_m) > 1e-9
                                             ? glm::normalize(lander.position_m)
                                             : DVec3(0.0, 0.0, 1.0);

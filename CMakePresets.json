@@ -1,6 +1,10 @@
 {
   "version": 6,
-  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
   "configurePresets": [
     {
       "name": "base",
@@ -17,21 +21,27 @@
       "inherits": "base",
       "displayName": "Debug (asserts on)",
       "generator": "Ninja",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
     },
     {
       "name": "release",
       "inherits": "base",
       "displayName": "Release",
       "generator": "Ninja",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
     },
     {
       "name": "reldbg",
       "inherits": "base",
       "displayName": "RelWithDebInfo (default dev)",
       "generator": "Ninja",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
     },
     {
       "name": "ci",
@@ -49,27 +59,66 @@
       "displayName": "Visual Studio 2022 (Windows x64)",
       "generator": "Visual Studio 17 2022",
       "architecture": "x64",
-      "cacheVariables": { "AETHER_WARNINGS_AS_ERRORS": "ON" }
+      "cacheVariables": {
+        "AETHER_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    {
+      "name": "planetary",
+      "inherits": "base",
+      "displayName": "Planetary sandbox (SDL3 + Vulkan, requires the Vulkan SDK)",
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "AETHER_BUILD_PLANETARY_APP": "ON"
+      }
     }
   ],
   "buildPresets": [
-    { "name": "debug",  "configurePreset": "debug" },
-    { "name": "release","configurePreset": "release" },
-    { "name": "reldbg", "configurePreset": "reldbg" },
-    { "name": "ci",     "configurePreset": "ci" },
-    { "name": "vs2022", "configurePreset": "vs2022", "configuration": "Release" }
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "reldbg",
+      "configurePreset": "reldbg"
+    },
+    {
+      "name": "ci",
+      "configurePreset": "ci"
+    },
+    {
+      "name": "vs2022",
+      "configurePreset": "vs2022",
+      "configuration": "Release"
+    },
+    {
+      "name": "planetary",
+      "configurePreset": "planetary"
+    }
   ],
   "testPresets": [
     {
       "name": "ci",
       "configurePreset": "ci",
-      "output": { "outputOnFailure": true },
-      "execution": { "noTestsAction": "error", "jobs": 2 }
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "jobs": 2
+      }
     },
     {
       "name": "debug",
       "configurePreset": "debug",
-      "output": { "outputOnFailure": true }
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }
