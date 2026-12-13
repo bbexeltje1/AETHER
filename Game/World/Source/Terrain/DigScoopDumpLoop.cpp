@@ -48,6 +48,15 @@ BucketPayload DigScoopDumpLoop::release_payload() {
     return released;
 }
 
+BucketPayload DigScoopDumpLoop::take_payload(f32 volume) {
+    BucketPayload taken = payload_;
+    const f32 requested = std::isfinite(volume) ? std::max(0.0f, volume) : 0.0f;
+    taken.current_fill_volume = std::min(payload_.current_fill_volume, requested);
+    payload_.current_fill_volume = std::max(0.0f,
+        payload_.current_fill_volume - taken.current_fill_volume);
+    return taken;
+}
+
 f32 DigScoopDumpLoop::restore_payload(f32 volume, TerrainMaterial material) {
     if (!std::isfinite(volume) || volume <= 0.0f) return 0.0f;
     const f32 restored = std::min(volume, payload_.capacity_volume - payload_.current_fill_volume);

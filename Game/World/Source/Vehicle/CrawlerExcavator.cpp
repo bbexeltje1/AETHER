@@ -114,6 +114,11 @@ CrawlerExcavator::CrawlerExcavator(PhysicsWorld& physics, Terrain& terrain,
 }
 
 CrawlerExcavator::~CrawlerExcavator() {
+    for (const LooseSoilClump& clump : loose_soil_clumps_) {
+        if (clump.body != kInvalidBodyId && physics_.is_valid(clump.body))
+            physics_.destroy_body(clump.body);
+    }
+    loose_soil_clumps_.clear();
     // Remove the step listener before the chassis is destroyed. Jolt removes
     // child constraints automatically as each connected body is deleted.
     tracked_.reset();
@@ -511,8 +516,10 @@ void CrawlerExcavator::update_track_deformation(CrawlerExcavatorStep& result) {
         const f32 shear_ratio = side_shear_ratio[side] * inverse_count;
         // Jolt remains the only rigid-body force solver. SCM supplies the
         // constitutive shear envelope and plastic rut depth for the next step.
+        // Preserve useful tractive force on loose sand. SCM shear still modulates
+        // grip, but a 20% floor made ordinary crawler input feel almost inert.
         soil_grip_scale_[side] = std::clamp(
-            0.20f + 0.80f * shear_ratio, 0.20f, 1.0f);
+            0.55f + 0.45f * shear_ratio, 0.55f, 1.0f);
 
         TrackPath& path = track_paths_[side];
         if (!path.valid) {
@@ -539,60 +546,231 @@ void CrawlerExcavator::update_track_deformation(CrawlerExcavatorStep& result) {
 
 void CrawlerExcavator::update_bucket_soil(f32 delta_seconds,
                                           CrawlerExcavatorStep& result) {
-    const Vec3 edge = cutting_edge_position();
-    if (!terrain_.contains(edge.x, edge.z)) {
-        if (dump_requested_) {
-            dump_requested_ = false;
-            spool_.bucket = 0.0f;
-        }
-        return;
-    }
+    const Transform bucket_pose = physics_.get_transform(bucket_);
+    const Vec3 edge = bucket_pose.position +
+                      bucket_pose.rotation * Vec3(0.0f, -0.29f, 0.52f);
+    const bool edge_inside_world = terrain_.contains(edge.x, edge.z);
 
+    // Release carried soil as physical clumps. The bucket mass is restored
+    // immediately; it must not keep the full-payload inertia after Q releases it.
     if (dump_requested_ && bucket_angle() > 0.82f && payload_) {
-        const TerrainEditResult deposited = payload_->dump(
-            dump_target_, 1.1f, 110.0f);
-        result.deposited_volume_m3 += deposited.volume_moved;
-        // A dump command is a one-shot action. Do not leave the bucket
-        // permanently driven against its open stop when it was empty or the
-        // destination could not accept more material.
-        terrain_sync_.synchronize_after_edits();
+        const BucketPayload released = payload_->release_payload();
+        const Vec3 requested_direction(
+            dump_target_.x - bucket_pose.position.x, 0.0f,
+            dump_target_.z - bucket_pose.position.z);
+        const u32 before_count = loose_soil_clump_count();
+        const f32 spawned = spawn_soil_clumps(
+            released,
+            bucket_pose.position + bucket_pose.rotation * Vec3(0.0f, -0.02f, 0.18f),
+            requested_direction, 1.05f);
+        payload_->restore_payload(
+            std::max(0.0f, released.current_fill_volume - spawned), released.material);
+        result.loose_soil_clumps_spawned += loose_soil_clump_count() - before_count;
         dump_requested_ = false;
         scoop_active_ = false;
         hydraulic_controls_.bucket = 0.0f;
+        spool_.bucket = 0.0f;
+        synchronize_bucket_mass();
     }
 
-    const f32 ground = terrain_.height_at_world(edge.x, edge.z);
-    const f32 depth = ground - edge.y;
-    const bool commanded = scoop_active_ || std::abs(spool_.bucket) > 0.12f ||
-                           std::abs(spool_.stick) > 0.12f;
-    if (depth <= 0.0f || !commanded ||
-        bucket_fill() >= CrawlerExcavatorSpec::kBucketCapacityM3) return;
+    if (edge_inside_world) {
+        const f32 ground = terrain_.height_at_world(edge.x, edge.z);
+        const f32 depth = ground - edge.y;
+        const bool commanded = scoop_active_ || std::abs(spool_.bucket) > 0.12f ||
+                               std::abs(spool_.stick) > 0.12f;
+        if (depth > 0.0f && commanded &&
+            bucket_fill() < CrawlerExcavatorSpec::kBucketCapacityM3) {
+            // Resolve tool motion against the surface normal. Only inward motion
+            // creates normal resistance; upward motion is the escape direction
+            // and must never be opposed by the soil contact adapter.
+            const BodyState state = physics_.get_state(bucket_);
+            const Vec3 lever = edge - state.position;
+            const Vec3 edge_velocity = state.linear_velocity +
+                glm::cross(state.angular_velocity, lever);
+            const Vec3 normal = terrain_.normal_at_world(edge.x, edge.z);
+            const f32 normal_speed = glm::dot(edge_velocity, normal);
+            const f32 inward_speed = std::max(0.0f, -normal_speed);
+            const Vec3 tangent_velocity = edge_velocity - normal * normal_speed;
+            const f32 tangent_speed = glm::length(tangent_velocity);
+            const bool moving_out_of_soil = normal_speed > 0.025f;
+            const bool scraping = scoop_active_ && tangent_speed > 0.12f &&
+                                  depth > 0.025f;
 
-    // Cutting transfers material only while the tooth is moving through the
-    // ground. A stationary bucket can hold its load or press against soil, but
-    // it must not remove another brush volume every fixed tick.
-    const BodyState state = physics_.get_state(bucket_);
-    const Vec3 lever = edge - state.position;
-    const Vec3 edge_velocity = state.linear_velocity +
-        glm::cross(state.angular_velocity, lever);
-    const f32 edge_speed = glm::length(edge_velocity);
-    if (edge_speed < 0.05f) return;
+            if (!moving_out_of_soil && (inward_speed > 0.025f || scraping)) {
+                const f32 cutting_speed = std::max(inward_speed, tangent_speed * 0.28f);
+                const f32 bite_depth = std::clamp(
+                    std::min(depth, cutting_speed * delta_seconds * 0.85f),
+                    0.002f, 0.075f);
+                const DigOperationResult bite = payload_->scoop(edge, 0.52f, bite_depth);
+                result.excavated_volume_m3 += bite.transferred_to_bucket;
+                result.soil_resistance_newtons = bite.resistive_force_newtons;
 
-    const f32 bite_depth = std::clamp(
-        std::min(depth, edge_speed * delta_seconds * 0.8f), 0.005f, 0.055f);
-    const DigOperationResult bite = payload_->scoop(edge, 0.52f, bite_depth);
-    result.excavated_volume_m3 += bite.transferred_to_bucket;
-    result.soil_resistance_newtons = bite.resistive_force_newtons;
-    if (bite.transferred_to_bucket > 0.0f) {
-        physics_.set_mass(bucket_, CrawlerExcavatorSpec::kBucketMassKg +
-                                    payload_->payload().current_fill_volume * kLooseSoilDensity);
-        terrain_sync_.synchronize_after_edits();
+                if (bite.transferred_to_bucket > 0.0f) {
+                    terrain_sync_.synchronize_after_edits();
 
-        const Vec3 resisting = -edge_velocity / edge_speed *
-                               bite.resistive_force_newtons * delta_seconds;
-        physics_.apply_impulse_at(bucket_, resisting, edge);
+                    // A small fraction of each cut is displaced as visible physical
+                    // loose soil. It is removed from the payload before spawning,
+                    // so bucket + clumps + ground remain a conserved material loop.
+                    soil_spill_accumulator_m3_ += bite.transferred_to_bucket * 0.20f;
+                    constexpr f32 kSpillParticleVolumeM3 = 0.075f;
+                    constexpr usize kMaxLooseSoilClumps = 24;
+                    while (soil_spill_accumulator_m3_ >= kSpillParticleVolumeM3 &&
+                           loose_soil_clumps_.size() < kMaxLooseSoilClumps) {
+                        BucketPayload spill = payload_->take_payload(kSpillParticleVolumeM3);
+                        if (spill.current_fill_volume <= 1e-6f) break;
+                        const Vec3 horizontal = tangent_speed > 0.05f
+                            ? tangent_velocity / tangent_speed
+                            : glm::normalize(Vec3(edge_velocity.x, 0.0f, edge_velocity.z) +
+                                             Vec3(0.001f, 0.0f, 0.0f));
+                        const Vec3 side(-horizontal.z, 0.0f, horizontal.x);
+                        const Vec3 launch = edge + normal * 0.32f + side *
+                            ((soil_clump_sequence_++ & 1u) == 0u ? 0.22f : -0.22f);
+                        const u32 count_before = loose_soil_clump_count();
+                        const f32 spilled = spawn_soil_clumps(
+                            spill, launch + Vec3(0.0f, 0.08f, 0.0f), side, 0.55f);
+                        payload_->restore_payload(
+                            std::max(0.0f, spill.current_fill_volume - spilled),
+                            spill.material);
+                        result.loose_soil_clumps_spawned +=
+                            loose_soil_clump_count() - count_before;
+                        if (spilled <= 1e-6f) break;
+                        soil_spill_accumulator_m3_ = std::max(
+                            0.0f, soil_spill_accumulator_m3_ - spilled);
+                    }
+
+                    synchronize_bucket_mass();
+
+                    // Normal resistance is proportional to penetration speed.
+                    // Tangential shear is smaller, and applies only during entry/
+                    // scraping, never when the operator is pulling the bucket out.
+                    const f32 normal_scale = std::clamp(inward_speed / 0.45f, 0.0f, 1.0f);
+                    Vec3 impulse = normal * (bite.resistive_force_newtons *
+                                              delta_seconds * normal_scale);
+                    if (scraping && tangent_speed > 1e-4f) {
+                        impulse -= tangent_velocity / tangent_speed *
+                                   (bite.resistive_force_newtons * delta_seconds * 0.12f);
+                    }
+                    if (glm::dot(impulse, impulse) > 1e-8f)
+                        physics_.apply_impulse_at(bucket_, impulse, edge);
+                }
+            }
+        }
     }
+
+    settle_soil_clumps(result);
 }
+
+f32 CrawlerExcavator::spawn_soil_clumps(const BucketPayload& payload, const Vec3& source,
+                                        const Vec3& release_direction, f32 launch_speed) {
+    if (payload.current_fill_volume <= 1e-6f) return 0.0f;
+    constexpr usize kMaxLooseSoilClumps = 24;
+    const usize slots = kMaxLooseSoilClumps > loose_soil_clumps_.size()
+        ? kMaxLooseSoilClumps - loose_soil_clumps_.size() : 0;
+    if (slots == 0) return 0.0f;
+
+    const u32 requested = std::clamp(
+        static_cast<u32>(std::ceil(payload.current_fill_volume / 0.13f)), 1u, 8u);
+    const u32 count = std::min<u32>(requested, static_cast<u32>(slots));
+    if (count == 0) return 0.0f;
+    const f32 volume_per_clump = payload.current_fill_volume / static_cast<f32>(count);
+
+    Vec3 forward(release_direction.x, 0.0f, release_direction.z);
+    f32 forward_length = glm::length(forward);
+    if (forward_length < 1e-4f) {
+        const Transform bucket = physics_.get_transform(bucket_);
+        forward = bucket.rotation * Vec3(0.0f, 0.0f, 1.0f);
+        forward.y = 0.0f;
+        forward_length = glm::length(forward);
+    }
+    forward = forward_length > 1e-4f ? forward / forward_length : Vec3(0.0f, 0.0f, 1.0f);
+    const Vec3 lateral(-forward.z, 0.0f, forward.x);
+    const Vec3 inherited_velocity = physics_.get_linear_velocity(bucket_);
+
+    f32 spawned_volume = 0.0f;
+    for (u32 index = 0; index < count; ++index) {
+        const f32 radius = std::clamp(std::cbrt(volume_per_clump) * 0.55f,
+                                     0.12f, 0.31f);
+        const f32 spread = (static_cast<f32>(index) -
+                            0.5f * static_cast<f32>(count - 1)) * 0.16f;
+        BodyDefinition soil;
+        soil.debug_name = "crawler_excavated_soil_clump";
+        soil.motion = BodyMotion::Dynamic;
+        soil.layer = CollisionLayer::Debris;
+        soil.transform.position = source + lateral * spread +
+                                  Vec3(0.0f, 0.10f + 0.045f * (index % 3), 0.0f);
+        soil.shape = CollisionShapeDescription::make_sphere(radius);
+        soil.mass_override_kg = std::max(2.0f, volume_per_clump * kLooseSoilDensity);
+        soil.material.friction = 0.82f;
+        soil.material.restitution = 0.035f;
+        soil.material.linear_damping = 0.18f;
+        soil.material.angular_damping = 0.32f;
+        soil.use_ccd = true;
+        const BodyId body = physics_.create_body(soil);
+        if (body == kInvalidBodyId) continue;
+
+        const f32 side_sign = (index & 1u) == 0u ? -1.0f : 1.0f;
+        const Vec3 initial_velocity = inherited_velocity + forward * launch_speed +
+            lateral * (side_sign * 0.52f) +
+            Vec3(0.0f, 0.62f + 0.12f * (index % 3), 0.0f);
+        physics_.set_linear_velocity(body, initial_velocity);
+        loose_soil_clumps_.push_back(
+            LooseSoilClump{body, volume_per_clump, radius, payload.material});
+        spawned_volume += volume_per_clump;
+    }
+    return spawned_volume;
+}
+
+void CrawlerExcavator::settle_soil_clumps(CrawlerExcavatorStep& result) {
+    bool terrain_changed = false;
+    for (usize index = 0; index < loose_soil_clumps_.size();) {
+        LooseSoilClump& clump = loose_soil_clumps_[index];
+        if (!physics_.is_valid(clump.body)) {
+            loose_soil_clumps_.erase(loose_soil_clumps_.begin() +
+                                     static_cast<isize>(index));
+            continue;
+        }
+        const BodyState state = physics_.get_state(clump.body);
+        if (!terrain_.contains(state.position.x, state.position.z)) {
+            ++index;
+            continue;
+        }
+        const f32 ground = terrain_.height_at_world(state.position.x, state.position.z);
+        const f32 speed = glm::length(state.linear_velocity);
+        if (speed > 0.85f || state.position.y > ground + clump.radius_m + 0.14f) {
+            ++index;
+            continue;
+        }
+
+        const TerrainEditResult deposit = terrain_.deposit_payload(
+            state.position, std::max(0.35f, clump.radius_m * 2.8f),
+            clump.volume_m3, clump.material);
+        if (deposit.volume_moved > 0.0f) {
+            clump.volume_m3 = std::max(0.0f, clump.volume_m3 - deposit.volume_moved);
+            result.deposited_volume_m3 += deposit.volume_moved;
+            terrain_changed = true;
+        }
+        if (clump.volume_m3 <= 1e-4f) {
+            physics_.destroy_body(clump.body);
+            loose_soil_clumps_.erase(loose_soil_clumps_.begin() +
+                                     static_cast<isize>(index));
+            ++result.loose_soil_clumps_settled;
+            continue;
+        }
+        ++index;
+    }
+    if (terrain_changed) terrain_sync_.synchronize_after_edits();
+}
+
+void CrawlerExcavator::synchronize_bucket_mass() {
+    if (!physics_.is_valid(bucket_) || !payload_) return;
+    const f32 target_mass = CrawlerExcavatorSpec::kBucketMassKg +
+                            payload_->payload().current_fill_volume * kLooseSoilDensity;
+    if (last_bucket_mass_kg_ >= 0.0f &&
+        std::abs(target_mass - last_bucket_mass_kg_) < 0.25f) return;
+    physics_.set_mass(bucket_, target_mass);
+    last_bucket_mass_kg_ = target_mass;
+}
+
 
 void CrawlerExcavator::reset_track_history() {
     track_paths_ = {};
@@ -623,6 +801,22 @@ f32 CrawlerExcavator::bucket_fill() const {
 
 f32 CrawlerExcavator::bucket_fill_ratio() const {
     return std::clamp(bucket_fill() / CrawlerExcavatorSpec::kBucketCapacityM3, 0.0f, 1.0f);
+}
+
+u32 CrawlerExcavator::loose_soil_clump_count() const {
+    return static_cast<u32>(loose_soil_clumps_.size());
+}
+
+std::vector<Transform> CrawlerExcavator::loose_soil_clump_transforms() const {
+    std::vector<Transform> transforms;
+    transforms.reserve(loose_soil_clumps_.size());
+    for (const LooseSoilClump& clump : loose_soil_clumps_) {
+        if (!physics_.is_valid(clump.body)) continue;
+        Transform pose = physics_.get_transform(clump.body);
+        pose.scale = Vec3(clump.radius_m);
+        transforms.push_back(pose);
+    }
+    return transforms;
 }
 
 f32 CrawlerExcavator::engine_rpm() const {

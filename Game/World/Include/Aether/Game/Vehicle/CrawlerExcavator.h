@@ -8,6 +8,7 @@
 
 #include <array>
 #include <memory>
+#include <vector>
 
 namespace aether::game {
 
@@ -51,6 +52,8 @@ struct CrawlerExcavatorStep {
     u32 soil_contact_patches = 0;
     f32 average_soil_sinkage_m = 0.0f;
     f32 average_soil_shear_stress_pa = 0.0f;
+    u32 loose_soil_clumps_spawned = 0;
+    u32 loose_soil_clumps_settled = 0;
     bool bucket_in_soil = false;
 };
 
@@ -97,8 +100,17 @@ public:
     f32 stick_angle() const;
     f32 bucket_angle() const;
     f32 swing_angle() const;
+    u32 loose_soil_clump_count() const;
+    std::vector<Transform> loose_soil_clump_transforms() const;
 
 private:
+    struct LooseSoilClump {
+        BodyId body = kInvalidBodyId;
+        f32 volume_m3 = 0.0f;
+        f32 radius_m = 0.2f;
+        TerrainMaterial material = TerrainMaterial::LooseGround;
+    };
+
     struct TrackPath {
         Vec3 last_position{0.0f};
         bool valid = false;
@@ -108,6 +120,10 @@ private:
     void update_hydraulics(f32 delta_seconds);
     void update_track_deformation(CrawlerExcavatorStep& result);
     void update_bucket_soil(f32 delta_seconds, CrawlerExcavatorStep& result);
+    f32 spawn_soil_clumps(const BucketPayload& payload, const Vec3& source,
+                          const Vec3& release_direction, f32 launch_speed);
+    void settle_soil_clumps(CrawlerExcavatorStep& result);
+    void synchronize_bucket_mass();
 
     PhysicsWorld& physics_;
     Terrain& terrain_;
@@ -123,6 +139,10 @@ private:
     ConstraintId bucket_joint_ = kInvalidConstraintId;
     std::unique_ptr<TrackedVehicle> tracked_;
     std::unique_ptr<DigScoopDumpLoop> payload_;
+    std::vector<LooseSoilClump> loose_soil_clumps_;
+    f32 soil_spill_accumulator_m3_ = 0.0f;
+    f32 last_bucket_mass_kg_ = -1.0f;
+    u32 soil_clump_sequence_ = 0;
 
     TrackedVehicleControls drive_controls_{};
     ExcavatorHydraulicControls hydraulic_controls_{};

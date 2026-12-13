@@ -26,6 +26,8 @@ public:
     TerrainEditResult dump(const Vec3& pile_center, f32 radius, f32 bucket_tilt_degrees);
     const BucketPayload& payload() const { return payload_; }
     BucketPayload release_payload();
+    /// Removes up to volume from the bucket while preserving its material.
+    BucketPayload take_payload(f32 volume);
     f32 restore_payload(f32 volume, TerrainMaterial material);
     void clear_payload() { payload_.current_fill_volume = 0.0f; }
 
