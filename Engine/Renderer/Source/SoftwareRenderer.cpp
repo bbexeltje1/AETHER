@@ -80,14 +80,24 @@ struct DirectionalShadowMap {
         const Vec3 ndc = Vec3(clip) / clip.w;
         if (ndc.x < -1.0f || ndc.x > 1.0f || ndc.y < -1.0f || ndc.y > 1.0f ||
             ndc.z < -1.0f || ndc.z > 1.0f) return 1.0f;
-        const i32 x = std::clamp(static_cast<i32>((ndc.x * 0.5f + 0.5f) * kResolution),
-                                 0, static_cast<i32>(kResolution) - 1);
-        const i32 y = std::clamp(static_cast<i32>((0.5f - ndc.y * 0.5f) * kResolution),
-                                 0, static_cast<i32>(kResolution) - 1);
+        const f32 sample_x = (ndc.x * 0.5f + 0.5f) * kResolution - 0.5f;
+        const f32 sample_y = (0.5f - ndc.y * 0.5f) * kResolution - 0.5f;
+        const i32 x0 = static_cast<i32>(std::floor(sample_x));
+        const i32 y0 = static_cast<i32>(std::floor(sample_y));
+        const f32 tx = sample_x - static_cast<f32>(x0);
+        const f32 ty = sample_y - static_cast<f32>(y0);
         const f32 receiver_depth = ndc.z * 0.5f + 0.5f;
-        const f32 caster_depth = depths[static_cast<usize>(y) * kResolution +
-                                        static_cast<usize>(x)];
-        return receiver_depth > caster_depth + 0.0015f ? 1.0f - strength : 1.0f;
+        const auto occluded = [&](i32 x, i32 y) {
+            x = std::clamp(x, 0, static_cast<i32>(kResolution) - 1);
+            y = std::clamp(y, 0, static_cast<i32>(kResolution) - 1);
+            const f32 caster_depth = depths[static_cast<usize>(y) * kResolution +
+                                            static_cast<usize>(x)];
+            return receiver_depth > caster_depth + 0.0015f ? 1.0f : 0.0f;
+        };
+        const f32 shadow = glm::mix(
+            glm::mix(occluded(x0, y0), occluded(x0 + 1, y0), tx),
+            glm::mix(occluded(x0, y0 + 1), occluded(x0 + 1, y0 + 1), tx), ty);
+        return 1.0f - strength * shadow;
     }
 };
 
