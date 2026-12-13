@@ -34,7 +34,6 @@ constexpr int kWidth = 1120;
 constexpr int kHeight = 760;
 constexpr float kScale = 8.0f;
 constexpr float kTargetVolume = 0.35f;
-constexpr Vec3 kTrench(40.0f, 0.0f, 43.0f);
 
  { MainMenu, Playing, Paused, Options };
 enum class OptionsTab { Graphics, Audio, Controls };
@@ -197,10 +196,30 @@ struct Challenge {
           terrain_sync(terrain, physics),
           scene_width(std::max(64, render_width)), scene_height(std::max(64, render_height)) {
         terrain.generate_procedural();
-        // Keep the natural generated terrain. Spawn at the selected working location
-        // without outpost pads, roads, delivery markers, or static structure colliders.
-        trench_height = terrain.height_at_world(kTrench.x, kTrench.z);
-        sandbox_spawn = Vec3(kTrench.x, trench_height, kTrench.z);
+        // Search a central patch for a gently sloped point above sea level. The
+        // excavator starts on natural terrain: no flattening, pads, or structures.
+        const f32 half_x = terrain.settings().world_size_x() * 0.5f;
+        const f32 half_z = terrain.settings().world_size_z() * 0.5f;
+        const f32 search_radius = std::min(half_x, half_z) * 0.12f;
+        const f32 stride = terrain.settings().cell_size * 2.0f;
+        f32 best_up = -1.0f;
+        f32 best_x = half_x;
+        f32 best_z = half_z;
+        for (f32 z = half_z - search_radius; z <= half_z + search_radius; z += stride) {
+            for (f32 x = half_x - search_radius; x <= half_x + search_radius; x += stride) {
+                const f32 height = terrain.height_at_world(x, z);
+                if (terrain.settings().use_planetary_biomes &&
+                    height <= terrain.settings().biome_sea_level_m + 0.5f) continue;
+                const f32 up = terrain.normal_at_world(x, z).y;
+                if (up > best_up) {
+                    best_up = up;
+                    best_x = x;
+                    best_z = z;
+                }
+            }
+        }
+        trench_height = terrain.height_at_world(best_x, best_z);
+        sandbox_spawn = Vec3(best_x, trench_height, best_z);
         terrain_sync.synchronize_after_edits();
         machine = std::make_unique<CrawlerExcavator>(
             physics, terrain, terrain_sync,
@@ -406,7 +425,7 @@ struct Challenge {
         camera.aspect_ratio = static_cast<f32>(scene_width) /
                               static_cast<f32>(scene_height);
         camera.near_plane = 0.05f;
-        camera.far_plane = 180.0f;
+        camera.far_plane = 700.0f;
         return camera;
     }
 
@@ -446,25 +465,22 @@ struct Challenge {
 
     static TerrainSettings make_settings() {
         TerrainSettings settings;
-        settings.chunk_count_x = 8;
-        settings.chunk_count_z = 8;
-        // 0.5 m cells: 8 chunks * 32 cells * 0.5 m = 128 m across.
-        //
-        // Cell size decides what the heightfield can represent at all, and the
-        // offline rover demo has always used 0.5 m for exactly this reason. A
-        // track is 0.34 m wide and a rut is a few centimetres deep; on 3 m cells
-        // (what this game shipped with) a rut is narrower than one cell and gets
-        // averaged away, so the wheels left no mark and the machine looked like it
-        // was driving over a picture of a desert.
+        // 16 x 16 chunks, 32 cells per chunk, 1 m cells: 512 m across.
+        // Fine enough for excavator interaction while large enough to expose
+        // distinct climate and biome regions around the spawn.
+        settings.chunk_count_x = 16;
+        settings.chunk_count_z = 16;
         settings.chunk_resolution = 32;
-        settings.cell_size = 0.5f;
+        settings.cell_size = 1.0f;
         settings.seed = 20241211;
-        // Generated terrain, not a blank plane. This used to be 0.0f, which made
-        // the playable game a featureless white field with two objects in it -
-        // every landmark, every reason to drive anywhere, was removed by one
-        // number. The offline renderer (which produced the frame that looked
-        // much better than the gameplay sandbox uses a biome-shaped planetary terrain field.
-        settings.height_scale = 9.0f;
+        settings.height_scale = 2.4f;
+        settings.use_planetary_biomes = true;
+        settings.biome_planet_radius_m = 300.0;
+        settings.biome_relief_m = 14.0;
+        settings.biome_sea_level_m = -2.0;
+        settings.biome_beach_width_m = 1.5;
+        settings.biome_alpine_height_m = 8.0;
+        settings.biome_moisture_bias = 0.0f;
         return settings;
     }
 
@@ -787,7 +803,7 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     rect(window_renderer, 259.0f, 125.0f, 84.0f, 16.0f, 12, 16, 18);
     SDL_SetRenderDrawColor(window_renderer, 245, 240, 224, 255);
     SDL_RenderDebugText(window_renderer, 28.0f, 8.0f, "CUT / LOAD");
-    SDL_RenderDebugText(window_renderer, 265.0f, 8.0f, "DELIVERED");
+    SDL_RenderDebugText(window_renderer, 265.0f, 8.0f, "DUMPED");
     SDL_RenderDebugText(window_renderer, 28.0f, 68.0f, challenge.in_vehicle()
         ? "CRAWLER: WASD drive | SPACE dig | Q dump | I/K boom | J/L stick | U/O bucket | Z/X swing | E exit"
         : (challenge.player->can_enter()
