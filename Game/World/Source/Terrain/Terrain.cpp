@@ -1069,7 +1069,6 @@ u32 Terrain::relax_field(f32 centre_x, f32 centre_z, f32 radius, u32 iterations)
     // `relax_region(c, r, 20)` left a heap at 2.30 m where twenty separate
     // `relax_region(c, r, 1)` calls brought it to 1.93 m.
     std::vector<f32> snapshot;
-    const u32 side = settings_.chunk_resolution + 1;
     const u32 columns = settings_.chunk_count_x;
     const u32 rows = settings_.chunk_count_z;
     const u32 resolution = settings_.chunk_resolution;
