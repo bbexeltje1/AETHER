@@ -88,6 +88,7 @@ aether_add_test_suite(AetherTests_Game
     Game/OutpostTests.cpp
     Game/OutpostColliderTests.cpp
     Game/CharacterInteractionTests.cpp
+    Game/DozerBladeTests.cpp
 )
 target_link_libraries(AetherTests_Game PRIVATE AetherGameWorld)
 

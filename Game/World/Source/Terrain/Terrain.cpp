@@ -83,6 +83,8 @@ const char* to_string(TerrainMaterial material) {
         case TerrainMaterial::Rock:        return "rock";
         case TerrainMaterial::Sand:        return "sand";
         case TerrainMaterial::Compacted:   return "compacted";
+        case TerrainMaterial::WetGround:   return "wet_ground";
+        case TerrainMaterial::Water:       return "water";
     }
     return "unknown";
 }
@@ -90,6 +92,8 @@ const char* to_string(TerrainMaterial material) {
 bool parse_terrain_material(const std::string& text, TerrainMaterial& out) {
     if (text == "loose_ground") { out = TerrainMaterial::LooseGround; return true; }
     if (text == "rock") { out = TerrainMaterial::Rock; return true; }
+    if (text == "wet_ground") { out = TerrainMaterial::WetGround; return true; }
+    if (text == "water") { out = TerrainMaterial::Water; return true; }
     if (text == "sand") { out = TerrainMaterial::Sand; return true; }
     if (text == "compacted") { out = TerrainMaterial::Compacted; return true; }
     return false;
@@ -128,6 +132,30 @@ TerrainMaterialProperties material_properties(TerrainMaterial material) {
             properties.max_talus_angle_degrees = 34.0f;
             properties.color = Vec4(0.46f, 0.38f, 0.26f, 1.0f);
             break;
+        case TerrainMaterial::WetGround:
+            // Saturated sand: the films of water between grains stop them
+            // interlocking. Grip and bearing both fall, and it will only stand at
+            // a shallower slope than the dry material it came from, which is why
+            // a cut face that reaches damp ground slumps as soon as it is opened.
+            properties.friction = 0.34f;
+            properties.compaction_resistance = 1.0f;
+            properties.rolling_resistance = 0.30f;
+            properties.dust_lift_factor = 0.05f;
+            properties.shear_strength_pa = 9000.0f;
+            properties.angle_of_repose_degrees = 22.0f;
+            properties.max_talus_angle_degrees = 25.0f;
+            properties.color = Vec4(0.24f, 0.19f, 0.14f, 1.0f);
+            break;
+        case TerrainMaterial::Water:
+            properties.friction = 0.05f;
+            properties.compaction_resistance = 0.0f;
+            properties.rolling_resistance = 0.42f;
+            properties.dust_lift_factor = 0.0f;
+            properties.shear_strength_pa = 0.0f;
+            properties.angle_of_repose_degrees = 0.0f;
+            properties.max_talus_angle_degrees = 0.0f;
+            properties.color = Vec4(0.13f, 0.22f, 0.24f, 1.0f);
+            break;
         case TerrainMaterial::Compacted:
             properties.friction = 0.78f;
             properties.compaction_resistance = 0.1f;
@@ -155,6 +183,8 @@ TerrainChunk::TerrainChunk(TerrainChunkId id, u32 x, u32 z, const TerrainSetting
     const usize verts = vertex_count();
     heights_.assign(verts, 0.0f);
     materials_.assign(static_cast<usize>(cell_count()), static_cast<u8>(TerrainMaterial::LooseGround));
+    water_.assign(verts, 0.0f);
+    moisture_.assign(verts, 0.0f);
 }
 
 Aabb TerrainChunk::world_bounds(f32 cell_size) const {
@@ -205,7 +235,38 @@ TerrainMaterial TerrainChunk::material_at(u32 local_x, u32 local_z) const {
     const u32 x = std::min(local_x, resolution_ - 1);
     const u32 z = std::min(local_z, resolution_ - 1);
     const u8 value = materials_[static_cast<usize>(z) * resolution_ + x];
+    // Clamp to the last *authored* material. WetGround and Water are written by the
+    // water layer at render time rather than stored here, so a stored value is
+    // always one of the four dry materials.
     return static_cast<TerrainMaterial>(std::min<u8>(value, 3));
+}
+
+f32 TerrainChunk::water_at(u32 local_x, u32 local_z) const {
+    const u32 size = resolution_ + 1;
+    const u32 x = std::min(local_x, size - 1);
+    const u32 z = std::min(local_z, size - 1);
+    return water_[static_cast<usize>(z) * size + x];
+}
+
+void TerrainChunk::set_water_at(u32 local_x, u32 local_z, f32 depth) {
+    const u32 size = resolution_ + 1;
+    const u32 x = std::min(local_x, size - 1);
+    const u32 z = std::min(local_z, size - 1);
+    water_[static_cast<usize>(z) * size + x] = std::max(0.0f, depth);
+}
+
+f32 TerrainChunk::moisture_at(u32 local_x, u32 local_z) const {
+    const u32 size = resolution_ + 1;
+    const u32 x = std::min(local_x, size - 1);
+    const u32 z = std::min(local_z, size - 1);
+    return moisture_[static_cast<usize>(z) * size + x];
+}
+
+void TerrainChunk::set_moisture_at(u32 local_x, u32 local_z, f32 moisture) {
+    const u32 size = resolution_ + 1;
+    const u32 x = std::min(local_x, size - 1);
+    const u32 z = std::min(local_z, size - 1);
+    moisture_[static_cast<usize>(z) * size + x] = std::clamp(moisture, 0.0f, 1.0f);
 }
 
 void TerrainChunk::set_material_at(u32 local_x, u32 local_z, TerrainMaterial material) {
@@ -284,9 +345,20 @@ MeshData TerrainChunk::build_mesh(const TerrainSettings& settings, const f32* ed
             const f32 variation = 0.9f + 0.2f * value_noise(global_x * 0.7f,
                                                             global_z * 0.7f,
                                                             settings.seed);
+            // Wet ground is darker and slightly red-shifted. This is the only place
+            // the water layer touches the ground mesh: no second material pass, no
+            // blended overlay, just the per-vertex colour the renderer already
+            // consumes. A damp patch reads as damp because it is *tinted*, which
+            // costs one multiply per vertex.
+            const f32 moisture = std::clamp(
+                moisture_[index] + std::clamp(water_[index] / (2.0f * kMinWaterDepth + 0.06f),
+                                              0.0f, 1.0f) * 0.85f,
+                0.0f, 1.0f);
+            const f32 wet = 1.0f - 0.42f * moisture;
             vertex.color = Vertex::pack_color(
-                Vec4(properties.color.x * variation, properties.color.y * variation,
-                     properties.color.z * variation, 1.0f));
+                Vec4(properties.color.x * variation * wet,
+                     properties.color.y * variation * wet * (1.0f - 0.06f * moisture),
+                     properties.color.z * variation * wet * (1.0f - 0.16f * moisture), 1.0f));
         }
     }
 
@@ -1001,9 +1073,20 @@ u32 Terrain::relax_field(f32 centre_x, f32 centre_z, f32 radius, u32 iterations)
         split(gx, gz, chunk_index, lx, lz);
         lx = std::min(lx, resolution - 1);
         lz = std::min(lz, resolution - 1);
-        const TerrainMaterial material = chunks_[chunk_index].material_at(lx, lz);
-        const f32 max_talus =
+        const TerrainChunk& chunk = chunks_[chunk_index];
+        const TerrainMaterial material = chunk.material_at(lx, lz);
+        f32 max_talus =
             glm::radians(material_properties(material).max_talus_angle_degrees);
+        // Wet ground will not stand as steep as the same material dry, so a cut
+        // face that reaches damp sand slumps shallower than one in dry sand. This
+        // is the feedback the water layer has on the slump pass: the saturated
+        // angle of repose, reached through the material, not a separate rule.
+        if (chunk.water_at(lx, lz) > kMinWaterDepth ||
+            chunk.moisture_at(lx, lz) > 0.5f) {
+            max_talus = std::min(max_talus,
+                                 glm::radians(material_properties(TerrainMaterial::WetGround)
+                                                  .max_talus_angle_degrees));
+        }
         return std::tan(std::min(max_talus, glm::radians(89.0f))) * cell;
     };
 
@@ -1199,7 +1282,14 @@ TerrainMaterial Terrain::material_at_world(f32 world_x, f32 world_z) const {
 }
 
 TerrainMaterialProperties Terrain::properties_at_world(f32 world_x, f32 world_z) const {
-    return material_properties(material_at_world(world_x, world_z));
+    const TerrainMaterial material = material_at_world(world_x, world_z);
+    if (material == TerrainMaterial::Rock) return material_properties(material);
+    const f32 depth = water_depth_at(world_x, world_z);
+    if (depth > 0.06f) return material_properties(TerrainMaterial::Water);
+    if (depth > kMinWaterDepth || moisture_at(world_x, world_z) > 0.45f) {
+        return material_properties(TerrainMaterial::WetGround);
+    }
+    return material_properties(material);
 }
 
 u32 Terrain::rebuild_dirty_chunks() {

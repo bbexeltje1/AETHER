@@ -34,10 +34,10 @@ struct ExcavatorSpec {
     /// Body mass. A 3.2 m tracked/ wheeled machine with a 55 kg bucket is about
     /// four tonnes; at the old 900 kg it was a car, and every ground-contact force
     /// (wheel load, rut depth, soil resistance) was scaled wrong.
-    static constexpr f32 kMassKg = 4200.0f;
+    static constexpr f32 kMassKg = 5200.0f;
     /// Torque at the crank. Enough to climb a 30% grade at part throttle while
     /// pushing a bucket through loose ground.
-    static constexpr f32 kEngineTorqueNm = 3200.0f;
+    static constexpr f32 kEngineTorqueNm = 4800.0f;
     /// Wheel radius and half track / wheelbase, shared by the mesh and the
     /// suspension. `attachment_y` is relative to the chassis centre.
     static constexpr f32 kWheelRadius = 0.42f;
@@ -70,8 +70,13 @@ struct ExcavatorSpec {
             // couple of degrees and keeps all four wheels down.
             wheel.suspension_frequency_hz = 1.05f;
             wheel.suspension_damping = 0.72f;
-            wheel.longitudinal_friction = 1.15f;
-            wheel.lateral_friction = 1.0f;
+            // Traction. A dozer that spins on 0.62-friction sand cannot push
+            // anything, and a 4.2 t machine with 1.15 of longitudinal friction
+            // broke away under its own blade load. The Jolt config friction and
+            // the terrain's coefficient combine, so 1.55 here against 0.62 sand
+            // gives a usable bite without turning the machine into a train.
+            wheel.longitudinal_friction = 1.55f;
+            wheel.lateral_friction = 1.25f;
             wheel.max_brake_torque_nm = 6000.0f;
             // Front wheels steer; the rear pair does not. A machine this size
             // turns about its centre, so the rear needs no steer angle but does
@@ -125,6 +130,48 @@ struct ExcavatorArmSpec {
     /// Hinge torque. The bucket is ~55 kg on a metre of leverage, and loose soil
     /// pushes back, so it needs well over its own weight to bite.
     static constexpr f32 kHingeTorqueNm = 2600.0f;
+};
+
+/// The dozer blade and its push arms, in chassis-local space.
+///
+/// The machine is a bulldozer first and a loader second: the blade is the heavy
+/// front attachment, on arms that run from the hull sides down to the mouldboard.
+/// Like the wheels and the arm, the numbers live here so the render mesh, the
+/// collision proxy and the physics controller cannot drift apart.
+struct DozerBladeSpec {
+    /// Blade centre, in chassis space, with the blade raised to its travel stop.
+    /// -Y here is "fully lowered".
+    ///
+    /// It sits *ahead of the loader bucket*, not beside it: both attachments hang
+    /// off the same end of the machine, and a blade whose box overlapped the
+    /// bucket's box wedged the hinge against a body that never yields. The bucket
+    /// stopped moving (0.02 m of travel instead of half a metre) and the hinge
+    /// motor, still commanding, reacted against the hull as a steady yaw torque -
+    /// so the machine also stopped steering. The bucket's rest box reaches 2.85 +
+    /// 0.78 = 3.63 m forward, so the blade's back face has to start beyond that;
+    /// 2.35 m of arm clears it by 0.16 m and is not a number to shave.
+    static constexpr Vec3 kBladeRest{0.0f, -0.16f, ExcavatorSpec::kChassisHalfExtents.z + 2.35f};
+    /// Blade box half extents: 2.5 m wide, 0.75 m tall, 0.22 m deep.
+    static constexpr Vec3 kBladeHalfExtents{1.25f, 0.38f, 0.16f};
+    /// Blade travel, metres. The lower stop puts the cutting edge just under the
+    /// surface the wheels stand on; the upper stop clears a spoil heap.
+    static constexpr f32 kLiftTravel = 0.78f;
+    /// Vertical speed of the blade, m/s. A real dozer's hydraulics are not fast;
+    /// 0.55 m/s means "lower, watch it bite, carry on" rather than a snap.
+    static constexpr f32 kLiftSpeed = 0.55f;
+    /// Where each push arm attaches to the hull, in chassis space.
+    static constexpr f32 kArmHalfTrack = 0.72f;
+    static constexpr f32 kArmRootY = -0.30f;
+    /// A full blade takes a 2.5 m x 0.25 m cut: about 0.6 m^3 of sand.
+    static constexpr f32 kCapacityM3 = 0.6f;
+    /// Grade float: the blade is servo'd to sit this far *below* the ground
+    /// surface, which is what a float/grade control does - it holds the blade
+    /// against the ground instead of letting it dig or climb.
+    static constexpr f32 kFloatDigDepth = 0.04f;
+    /// Push resistance while cutting, newtons per cubic metre of soil per second
+    /// per metre of cut. Sized so a full-width, full-depth cut at 2 m/s pulls
+    /// roughly 15 kN against a 22 kN tractive budget: heavy, but it still moves.
+    static constexpr f32 kResistancePerM3 = 26000.0f;
 };
 
 /// A VehicleDefinition for the excavator, with every physical property filled in.

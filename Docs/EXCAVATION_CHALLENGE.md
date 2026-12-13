@@ -68,6 +68,15 @@ driver; it does not provide a visible window.
   actually in the ground, which the HUD reports with "EDGE IN SOIL". Drive while
   holding it to take a bite; the bucket fill bar shows the payload.
 - **Q:** roll the bucket out to dump. Works within 8 m of the green zone.
+- **[ (hold):** lower the dozer blade. **[ ]** raise it. The blade is on push arms
+  ahead of the bucket and travels 0.78 m at 0.55 m/s; the hydraulics are slow on
+  purpose, because sinking it into the ground is the point. Lowering it into sand
+  and driving cuts the surface, carries it as a berm on the mouldboard, and drops
+  it as you drive or lift. A deep cut pushes back: the machine labours and slows
+  instead of ploughing at full speed.
+- **G:** toggle grade float. The blade then servo's to follow the ground it crosses
+  instead of holding a height, which is how you level a yard - hold G, drive, and
+  the blade shaves the high spots off without digging a staircase.
 - **Escape:** pause, with the options menu.
 
 Complete the objective by delivering at least 0.35 m³. The top progress bars show

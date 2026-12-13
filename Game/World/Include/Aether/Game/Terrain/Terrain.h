@@ -34,7 +34,19 @@ enum class TerrainMaterial : u8 {
     Rock = 1,
     Sand = 2,
     Compacted = 3,
+    /// Saturated soil. Authored by the water layer when a cell is wet, not by
+    /// digging: it is the same ground with its pores full, so it is darker,
+    /// slicker and it will not stand at the dry angle of repose.
+    WetGround = 4,
+    /// Standing water. A cell is water when the surface layer is more than a
+    /// film deep; it pools in basins and drains down the height gradient.
+    Water = 5,
 };
+
+/// Water shallower than this has drained: it is a damp film, not standing water.
+inline constexpr f32 kMinWaterDepth = 0.004f;
+/// Depth at which the ground reads as fully saturated for shading and traction.
+inline constexpr f32 kSaturationDepth = 0.10f;
 
 const char* to_string(TerrainMaterial material);
 bool parse_terrain_material(const std::string& text, TerrainMaterial& out);
@@ -106,6 +118,15 @@ public:
     const TerrainSampleBounds& height_dirty_bounds() const { return height_dirty_bounds_; }
     void clear_height_dirty() { height_dirty_bounds_.valid = false; }
 
+    /// Standing water depth on this vertex, metres (0 = dry).
+    f32 water_at(u32 local_x, u32 local_z) const;
+    void set_water_at(u32 local_x, u32 local_z, f32 depth);
+    /// Soil moisture on this vertex, 0..1.
+    f32 moisture_at(u32 local_x, u32 local_z) const;
+    void set_moisture_at(u32 local_x, u32 local_z, f32 moisture);
+    const std::vector<f32>& water() const { return water_; }
+    const std::vector<f32>& moisture() const { return moisture_; }
+
     /// Loose material available for deposition (cubic metres, approximated).
     f32 loose_volume() const { return loose_volume_; }
     void set_loose_volume(f32 volume) { loose_volume_ = std::max(0.0f, volume); }
@@ -140,6 +161,11 @@ private:
     u32 resolution_;
     std::vector<f32> heights_;
     std::vector<u8> materials_;
+    /// Shallow water depth and soil moisture, per vertex. Parallel to heights_ so
+    /// a chunk is still one contiguous allocation pattern and no cell can be
+    /// addressed by one field and not another.
+    std::vector<f32> water_;
+    std::vector<f32> moisture_;
     f32 loose_volume_ = 0.0f;
     bool dirty_ = true;
     TerrainSampleBounds height_dirty_bounds_{};
@@ -197,6 +223,44 @@ public:
     /// becomes a pit the machine falls into.
     TerrainEditResult vehicle_track(const Vec3& from, const Vec3& to, f32 width, f32 depth,
                                     f32 reference_height);
+    // -- water and moisture ---------------------------------------------------
+    //
+    // A shallow-water layer riding on the height field. Water is carried as a
+    // depth per cell and conservation is structural: rain adds a fixed budget,
+    // the flow pass only moves water between neighbours, and the only sink is
+    // infiltration, which turns it into moisture in the soil beneath.
+    //
+    // The layer is deliberately *not* a fluid simulation. It is enough to pool
+    // in a trench that gets cut below the water table, to drain along the height
+    // gradient when the trench is opened downhill, and to darken and weaken the
+    // sand it sits in.
+
+    /// Adds water over a disc, clamped by the surface height it would stand at.
+    f32 add_water(const Vec3& center, f32 radius, f32 volume);
+    /// Water depth standing on the cell at a world position, metres.
+    f32 water_depth_at(f32 world_x, f32 world_z) const;
+    /// Moisture in the soil at a world position, 0 (dry) to 1 (saturated).
+    f32 moisture_at(f32 world_x, f32 world_z) const;
+    /// Height of the free water surface, or NaN where there is no water.
+    f32 water_surface_at(f32 world_x, f32 world_z) const;
+
+    /// True when the water layer has changed since the last call, so a renderer
+    /// can rebuild its surface only when there is something new to draw.
+    bool consume_water_dirty();
+    /// Total standing water in the world, cubic metres.
+    f32 total_water_volume() const;
+
+    /// Flow, infiltration and the soil-parameter feedback. `delta_seconds` is
+    /// simulated time, not wall time. Returns the chunks whose surface layer
+    /// changed.
+    u32 update_water(f32 delta_seconds, u32 steps = 1);
+
+    /// Builds the flat-shaded water surface: one quad per wet cell, at the water
+    /// line, vertex coloured by depth. Returns an empty mesh when nothing is wet.
+    /// Chunked the same way the terrain is, so a future 64-bit world or GPU
+    /// backend can stream it without changing this signature.
+    MeshData build_water_mesh() const;
+
     /// Wind erosion: slowly lifts loose material from exposed cells.
     TerrainEditResult apply_wind_erosion(f32 delta_seconds, const Vec3& wind,
                                          f32 intensity);
@@ -223,6 +287,12 @@ public:
     /// Samples the surface material at a world position.
     TerrainMaterial material_at_world(f32 world_x, f32 world_z) const;
     /// Physical properties at a world position (friction for vehicles).
+    ///
+    /// Accounts for the water layer: saturated ground is reported as WetGround, and
+    /// standing water shallow enough to drive through is reported as Water. That
+    /// is the whole traction hook - the vehicle asks the terrain what it is
+    /// standing on and gets a different friction and rolling resistance, with no
+    /// coupling from Game/ into Engine/.
     TerrainMaterialProperties properties_at_world(f32 world_x, f32 world_z) const;
 
     /// True when the world position is inside the terrain extent.
@@ -284,6 +354,11 @@ private:
 
     TerrainSettings settings_;
     std::vector<TerrainChunk> chunks_;
+    /// Water layer scratch, reused between passes: the flow pass reads a copy of
+    /// the depths while writing the live field, so it cannot depend on chunk
+    /// iteration order.
+    std::vector<f32> water_scratch_;
+    bool water_dirty_ = false;
     usize last_rebuild_triangles_ = 0;
     u32 last_rebuild_chunks_ = 0;
     EditListener edit_listener_;

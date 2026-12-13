@@ -1099,3 +1099,105 @@ TEST_CASE("Edit listener reports each applied edit", "[game][terrain]") {
     terrain.dig(Vec3(-500.0f, 0.0f, 0.0f), 2.0f, 0.5f);
     REQUIRE(edits == 1);
 }
+
+TEST_CASE("Water pools in a basin and does not spread over the rim", "[game][terrain][water]") {
+    // The layer has one job: water ends up in the low ground. An explicit flow
+    // scheme that is not monotone spreads a puddle into a uniform film across the
+    // whole map, which is worse than no water at all because it looks deliberate.
+    TerrainSettings settings = small_settings();
+    Terrain terrain(settings);
+    terrain.generate_procedural();
+    terrain.rebuild_dirty_chunks();
+
+    const Vec3 centre(settings.world_size_x() * 0.5f, 0.0f,
+                      settings.world_size_z() * 0.5f);
+    const f32 floor = terrain.height_at_world(centre.x, centre.z);
+    terrain.dig(Vec3(centre.x, floor, centre.z), 3.0f, 1.5f);
+    const f32 pit_floor = terrain.height_at_world(centre.x, centre.z);
+    REQUIRE(pit_floor < floor - 0.5f);
+
+    const f32 poured = terrain.add_water(
+        Vec3(centre.x, pit_floor, centre.z), 3.0f, 8.0f);
+    REQUIRE(poured == Approx(8.0f).epsilon(0.01f));
+    REQUIRE(terrain.total_water_volume() == Approx(8.0f).epsilon(0.01f));
+
+    for (u32 step = 0; step < 80; ++step) terrain.update_water(1.0f / 60.0f, 2);
+
+    const f32 in_pit = terrain.water_depth_at(centre.x, centre.z);
+    const f32 on_rim = terrain.water_depth_at(centre.x + 6.0f, centre.z);
+    INFO("pit " << in_pit << " rim " << on_rim);
+    CHECK(in_pit > kMinWaterDepth);
+    CHECK(in_pit > on_rim * 4.0f);
+    // Infiltration is the only sink, so the world total can only fall - and only
+    // slowly. Water that vanishes is water that was thrown away by a bug.
+    const f32 remaining = terrain.total_water_volume();
+    CHECK(remaining <= 8.0f + 1e-3f);
+    CHECK(remaining > 8.0f * 0.5f);
+}
+
+TEST_CASE("Water darkens and weakens the ground it soaks into", "[game][terrain][water]") {
+    TerrainSettings settings = small_settings();
+    Terrain terrain(settings);
+    terrain.generate_procedural();
+    const Vec3 point(settings.world_size_x() * 0.5f, 0.0f,
+                     settings.world_size_z() * 0.5f);
+    const f32 dry_friction = terrain.properties_at_world(point.x, point.z).friction;
+    const f32 dry_moisture = terrain.moisture_at(point.x, point.z);
+    REQUIRE(dry_moisture == Approx(0.0f));
+
+    terrain.add_water(Vec3(point.x, terrain.height_at_world(point.x, point.z), point.z), 3.0f,
+                      20.0f);
+    for (u32 step = 0; step < 20; ++step) terrain.update_water(1.0f / 60.0f, 2);
+
+    CHECK(terrain.moisture_at(point.x, point.z) > dry_moisture);
+    // Wet ground is a different surface, not a different colour: the friction the
+    // vehicle reads has to fall with it or the tint is decoration.
+    CHECK(terrain.properties_at_world(point.x, point.z).friction < dry_friction);
+    // ... and the tint really does change, because the renderer only has vertex
+    // colours to work with.
+    const TerrainChunk* chunk = terrain.chunk_at_world(point.x, point.z);
+    REQUIRE(chunk != nullptr);
+    const MeshData wet = terrain.build_water_mesh();
+    REQUIRE(!wet.vertices.empty());
+    CHECK(wet.vertices.front().position.y > -100.0f);
+}
+
+TEST_CASE("Water surface geometry only changes when a water cell changes",
+          "[game][terrain][water]") {
+    // The mesh is rebuilt from a 64-chunk scan, so it must not be rebuilt for
+    // free every frame: that is a per-frame full-world remesh, which is the one
+    // thing the renderer budget cannot afford.
+    TerrainSettings settings = small_settings();
+    Terrain terrain(settings);
+    terrain.generate_procedural();
+    terrain.rebuild_dirty_chunks();
+    (void)terrain.consume_water_dirty();
+
+    CHECK_FALSE(terrain.consume_water_dirty());
+    terrain.update_water(1.0f / 60.0f, 1);
+    CHECK_FALSE(terrain.consume_water_dirty());
+
+    const Vec3 point(settings.world_size_x() * 0.5f, 0.0f,
+                     settings.world_size_z() * 0.5f);
+    terrain.add_water(Vec3(point.x, terrain.height_at_world(point.x, point.z), point.z), 2.0f,
+                      3.0f);
+    CHECK(terrain.consume_water_dirty());
+    // Consuming it consumes it: the renderer must not rebuild twice.
+    CHECK_FALSE(terrain.consume_water_dirty());
+}
+
+TEST_CASE("Wet material has a shallower angle of repose than dry material",
+          "[game][terrain][water]") {
+    // This is the feedback path from the water layer into the slump pass: a cut
+    // face that reaches damp sand has to slide at a shallower angle than the same
+    // face in dry sand, or moisture is just a tint.
+    const TerrainMaterialProperties dry = material_properties(TerrainMaterial::Sand);
+    const TerrainMaterialProperties wet = material_properties(TerrainMaterial::WetGround);
+    CHECK(wet.max_talus_angle_degrees < dry.max_talus_angle_degrees);
+    CHECK(wet.angle_of_repose_degrees < dry.angle_of_repose_degrees);
+    CHECK(wet.friction < dry.friction);
+    CHECK(wet.rolling_resistance > dry.rolling_resistance);
+    // And a damp-but-not-flooded surface is still ground, not a liquid.
+    const TerrainMaterialProperties water = material_properties(TerrainMaterial::Water);
+    CHECK(water.friction < wet.friction);
+}

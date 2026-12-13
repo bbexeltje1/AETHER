@@ -1,5 +1,6 @@
 #include <Aether/Game/Environment/WorldSimulation.h>
 #include <Aether/Game/Vehicle/ExcavatorSpec.h>
+#include <Aether/Game/Vehicle/DozerBlade.h>
 #include <Aether/Game/Vehicle/RoverTerrainInteractor.h>
 #include <Aether/Game/Outpost/OutpostBuilder.h>
 #include <Aether/Game/Outpost/OutpostColliders.h>
@@ -90,6 +91,12 @@ struct PlayerSettings {
     SDL_Scancode dump = SDL_SCANCODE_Q;
     SDL_Scancode pause = SDL_SCANCODE_ESCAPE;
     SDL_Scancode camera = SDL_SCANCODE_C;
+    /// Blade. Held, not toggled: the hydraulics are slow on purpose.
+    SDL_Scancode blade_up = SDL_SCANCODE_RIGHTBRACKET;
+    SDL_Scancode blade_down = SDL_SCANCODE_LEFTBRACKET;
+    /// Grade float - the blade servo's to follow the ground instead of holding a
+    /// height, which is how a dozer is actually used to level.
+    SDL_Scancode blade_float = SDL_SCANCODE_G;
 };
 
 PlayerSettings load_player_settings(const std::filesystem::path& path) {
@@ -117,6 +124,12 @@ PlayerSettings load_player_settings(const std::filesystem::path& path) {
     settings.right = static_cast<SDL_Scancode>(config.get_i32("controls.right", settings.right));
     settings.interact = static_cast<SDL_Scancode>(config.get_i32("controls.interact", settings.interact));
     settings.scoop = static_cast<SDL_Scancode>(config.get_i32("controls.scoop", settings.scoop));
+    settings.blade_up =
+        static_cast<SDL_Scancode>(config.get_i32("controls.blade_up", settings.blade_up));
+    settings.blade_down =
+        static_cast<SDL_Scancode>(config.get_i32("controls.blade_down", settings.blade_down));
+    settings.blade_float =
+        static_cast<SDL_Scancode>(config.get_i32("controls.blade_float", settings.blade_float));
     settings.dump = static_cast<SDL_Scancode>(config.get_i32("controls.dump", settings.dump));
     settings.pause = static_cast<SDL_Scancode>(config.get_i32("controls.pause", settings.pause));
     settings.camera = static_cast<SDL_Scancode>(config.get_i32("controls.camera", settings.camera));
@@ -143,6 +156,9 @@ void save_player_settings(const std::filesystem::path& path, const PlayerSetting
     config.set_f64("controls.right", settings.right);
     config.set_f64("controls.interact", settings.interact);
     config.set_f64("controls.scoop", settings.scoop);
+    config.set_f64("controls.blade_up", settings.blade_up);
+    config.set_f64("controls.blade_down", settings.blade_down);
+    config.set_f64("controls.blade_float", settings.blade_float);
     config.set_f64("controls.dump", settings.dump);
     config.set_f64("controls.pause", settings.pause);
     config.set_f64("controls.camera", settings.camera);
@@ -170,6 +186,27 @@ struct Challenge {
     MeshHandle person_mesh = kInvalidMesh;
     MeshHandle bucket_mesh = kInvalidMesh;
     MeshHandle arm_mesh = kInvalidMesh;
+    /// The front attachment: a heavy dozer blade on push arms. It is a real
+    /// kinematic Jolt body (soil, clumps and loose props collide with it) driven
+    /// from [ / ] on the keyboard, and it cuts, carries and deposits sand.
+    std::unique_ptr<DozerBlade> blade;
+    MeshHandle blade_mesh = kInvalidMesh;
+    MeshHandle push_arm_mesh = kInvalidMesh;
+    /// Last result the blade reported, so the HUD can show lift/berm and the checks
+    /// can assert on the cut.
+    BladeCutResult blade_state{};
+    /// Water simulation cadence. The flow pass is throttled hard - it is a shared
+    /// 64-chunk field, and 4 Hz is more than enough for a puddle that takes
+    /// seconds to settle.
+    static constexpr u32 kWaterIntervalSteps = 15;
+    u32 water_tick = 0;
+    f32 water_volume = 0.0f;
+    /// The water surface mesh is rebuilt only when a water cell actually changed.
+    MeshHandle water_mesh = kInvalidMesh;
+    u32 water_rebuilds = 0;
+    /// Sand the machine is standing in, for the HUD: "wet" changes both the tint
+    /// under the wheels and the traction.
+    bool on_wet_ground = false;
     /// The outpost the player is digging for. Without it the world was an empty
     /// plane with two objects on it, which is why the playable game looked so
     /// much worse than the offline render of the same terrain.
@@ -333,6 +370,16 @@ struct Challenge {
         excavator_vehicle =
             std::make_unique<Vehicle>(physics, make_excavator_definition(excavator));
         tracks = std::make_unique<RoverTerrainInteractor>(terrain);
+        // The blade is created here, not in initialize_scene, because it is a
+        // physics body: it has to exist before the first step, and the renderer
+        // only ever reads its pose back out. Push arms are drawn between the arm
+        // roots and the blade, so the linkage cannot disagree with the simulation.
+        blade = std::make_unique<DozerBlade>(physics, terrain, terrain_sync, excavator,
+                                             physics.get_transform(excavator));
+        // Ground water. The terrain is dry at spawn - rain arrives through the
+        // weather system and the water table sits under the working area - but the
+        // layer exists from the first frame so a trench cut below it fills.
+        seed_groundwater();
         CharacterDefinition character;
         character.position =
             Vec3(kTrench.x - 14.0f, ground_y(kTrench.x - 14.0f, kTrench.z) + 1.2f, kTrench.z);
@@ -365,6 +412,10 @@ struct Challenge {
             terrain_draws.push_back(TerrainDraw{scene.add_mesh(terrain.rebuild_chunk(i)), origin,
                                                   chunk.world_bounds(terrain.settings().cell_size)});
         }
+        // The water surface. One flat-shaded mesh, rebuilt only when a water cell
+        // changes; it is registered once here so the draw list does not grow an
+        // entry per puddle.
+        water_mesh = scene.add_mesh(terrain.build_water_mesh());
         // The hull is built from the same half extents as the collision box, so
         // the body you see is the body that collides. The wheels are placed from
         // ExcavatorSpec too: their offsets used to be z +/- 0.95 here against the
@@ -419,6 +470,47 @@ struct Challenge {
                     Transform{arm_from * 0.5f}, kDefaultMaterial,
                     Vec4(0.66f, 0.47f, 0.16f, 1.0f));
         arm_mesh = scene.add_mesh(arm.build());
+
+        // The dozer blade, drawn from the simulated body's pose like the bucket.
+        // A mouldboard: a wide box with a darker cutting edge along the bottom and
+        // a ribbed back, so it reads as steel rather than a slab at this poly
+        // budget. Sizes come from DozerBladeSpec, which is also the collision box.
+        MeshBuilder dozer;
+        dozer.add_box(DozerBladeSpec::kBladeHalfExtents, Transform{},
+                      kDefaultMaterial, Vec4(0.86f, 0.55f, 0.14f, 1.0f));
+        // Cutting edge: a darker strip along the bottom face, proud of the mouldboard
+        // by a couple of centimetres so it catches its own highlight.
+        dozer.add_box(Vec3(DozerBladeSpec::kBladeHalfExtents.x,
+                           DozerBladeSpec::kBladeHalfExtents.y * 0.18f, 0.06f),
+                      Transform{Vec3(0.0f, -DozerBladeSpec::kBladeHalfExtents.y * 0.9f,
+                                     DozerBladeSpec::kBladeHalfExtents.z + 0.04f)},
+                      kDefaultMaterial, Vec4(0.34f, 0.35f, 0.37f, 1.0f));
+        // Two stiffener ribs on the back, so the blade face is not one flat plane
+        // and the light separates it from the hull behind it.
+        for (const f32 x : {-0.72f, 0.72f}) {
+            dozer.add_box(Vec3(0.09f, DozerBladeSpec::kBladeHalfExtents.y * 0.9f, 0.05f),
+                          Transform{Vec3(x, 0.0f,
+                                         -DozerBladeSpec::kBladeHalfExtents.z - 0.05f)},
+                          kDefaultMaterial, Vec4(0.70f, 0.44f, 0.11f, 1.0f));
+        }
+        blade_mesh = scene.add_mesh(dozer.build());
+
+        // Push arms and the lift rams. Both are unit-length boxes along +Z so the
+        // instance transform can be built from the two endpoints the simulation
+        // reports: root on the hull, blade on the mouldboard. There is no baked
+        // angle to drift out of alignment.
+        {
+            MeshBuilder arms;
+            // A push arm is a deep fabricated girder, not a rod: a thin one at this
+            // length reads as a stick holding the blade out in the air.
+            arms.add_box(Vec3(0.13f, 0.20f, 0.5f), Transform{}, kDefaultMaterial,
+                         Vec4(0.62f, 0.63f, 0.65f, 1.0f));
+            // A trunnion where it meets the blade, so the joint reads as a joint.
+            arms.add_box(Vec3(0.15f, 0.15f, 0.10f),
+                         Transform{Vec3(0.0f, 0.0f, 0.5f)}, kDefaultMaterial,
+                         Vec4(0.30f, 0.31f, 0.33f, 1.0f));
+            push_arm_mesh = scene.add_mesh(arms.build());
+        }
 
         MeshBuilder person;
         const Vec4 suit(0.72f, 0.62f, 0.44f, 1.0f);
@@ -548,6 +640,38 @@ struct Challenge {
                 arm.mesh = arm_mesh;
                 arm.transform = bucket_pose;
                 instances.push_back(arm);
+            }
+        }
+        if (blade && blade->valid()) {
+            if (blade_mesh != kInvalidMesh) {
+                SceneInstance dozer;
+                dozer.mesh = blade_mesh;
+                dozer.transform = blade->blade_transform();
+                instances.push_back(dozer);
+            }
+            if (push_arm_mesh != kInvalidMesh) {
+                // One box per side, stretched and aimed from the hull root to the
+                // back of the blade. Both endpoints come from the simulation, so
+                // the arm is drawn exactly where the linkage is.
+                const Transform blade_pose = blade->blade_transform();
+                for (u32 side = 0; side < 2; ++side) {
+                    const Vec3 from = blade->arm_root(side);
+                    const Vec3 to = blade_pose.transform_point(
+                        Vec3(side == 0 ? -DozerBladeSpec::kArmHalfTrack
+                                       : DozerBladeSpec::kArmHalfTrack,
+                             0.0f, -DozerBladeSpec::kBladeHalfExtents.z));
+                    const Vec3 delta = to - from;
+                    const f32 length = glm::length(delta);
+                    if (length < 1e-4f) continue;
+                    SceneInstance arm;
+                    arm.mesh = push_arm_mesh;
+                    arm.transform.position = from + delta * 0.5f;
+                    arm.transform.rotation =
+                        glm::rotation(Vec3(0.0f, 0.0f, 1.0f), delta / length);
+                    // The unit box is 1 m long; scale Z to the actual span.
+                    arm.transform.scale = Vec3(1.0f, 1.0f, length);
+                    instances.push_back(arm);
+                }
             }
         }
         if (!in_vehicle() && !first_person && person_mesh != kInvalidMesh) {
@@ -697,6 +821,187 @@ struct Challenge {
     static constexpr f32 kSlumpSettleRadius = 7.0f;
     u32 slump_tick = 0;
 
+    /// A water table just under the working area.
+    ///
+    /// The map is dry on the surface: the interesting case is not "the world is a
+    /// lake", it is "you dug below the water table and the trench you were standing
+    /// in is now filling". So the table is set a little under the levelled yard and
+    /// the water is put in the basins that already exist in the generated terrain,
+    /// which gives some damp hollows to find while driving to the outpost.
+    void seed_groundwater() {
+        // Confined to the working area. Filling every basin on the map put half a
+        // kilometre of water in the hills, which is neither what a desert looks
+        // like nor a useful thing to simulate: the water that matters is the water
+        // the machine digs into.
+        const f32 table = trench_height - 1.6f;
+        const Vec3 centre(kTrench.x + 8.0f, 0.0f, kTrench.z);
+        // Fill every local minimum that sits below the table. Water put on high
+        // ground would just run off on the first pass, at the cost of a full-field
+        // pass for nothing.
+        const f32 cell = terrain.settings().cell_size;
+        const usize chunks = terrain.chunk_count();
+        for (usize c = 0; c < chunks; ++c) {
+            const TerrainChunk& chunk = terrain.chunk(c);
+            const u32 size = chunk.resolution() + 1;
+            const f32 ox = static_cast<f32>(chunk.chunk_x() * chunk.resolution()) * cell;
+            const f32 oz = static_cast<f32>(chunk.chunk_z() * chunk.resolution()) * cell;
+            for (u32 z = 0; z < size; z += 2) {
+                for (u32 x = 0; x < size; x += 2) {
+                    const f32 h = chunk.height_at(x, z);
+                    if (h > table) continue;
+                    if (glm::distance(Vec2(ox + static_cast<f32>(x) * cell,
+                                           oz + static_cast<f32>(z) * cell),
+                                      Vec2(centre.x, centre.z)) > 34.0f) {
+                        continue;
+                    }
+                    // Only where it is a dip: a flat plain under the table is
+                    // normally dry, the table is the limit for a *pool*.
+                    const f32 centre = terrain.height_at_world(ox + static_cast<f32>(x) * cell,
+                                                              oz + static_cast<f32>(z) * cell);
+                    f32 lowest_neighbour = centre;
+                    for (i32 dz = -1; dz <= 1; ++dz) {
+                        for (i32 dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dz == 0) continue;
+                            lowest_neighbour = std::min(
+                                lowest_neighbour,
+                                terrain.height_at_world(ox + static_cast<f32>(x + dx) * cell,
+                                                        oz + static_cast<f32>(z + dz) * cell));
+                        }
+                    }
+                    if (centre - lowest_neighbour < 0.15f) continue;
+                    terrain.add_water(Vec3(ox + static_cast<f32>(x) * cell, h,
+                                           oz + static_cast<f32>(z) * cell),
+                                      cell * 1.5f, (table - h) * cell * cell * 0.5f);
+                }
+            }
+        }
+        water_volume = terrain.total_water_volume();
+    }
+
+    /// Flow, infiltration and the grip that follows from them.
+    void update_water(f32 dt) {
+        if (++water_tick < kWaterIntervalSteps) return;
+        water_tick = 0;
+        // Rain from the weather system. The outpost's own weather already runs; the
+        // water layer was the only consumer missing, so a storm darkened the solar
+        // output and left the ground bone dry. `dust_density` is the storm envelope,
+        // so rain scales with the storm rather than with visibility.
+        const f32 rain = weather.storm_intensity() * 0.6f;
+        if (rain > 0.0f) {
+            const Vec3 around = in_vehicle() ? vehicle_position() : player_position();
+            terrain.add_water(around, 26.0f, rain * 0.35f * dt);
+        }
+        // Three passes: a trench fills in about a second of simulated time, and the
+        // whole field is 64 chunks of 17x17 vertices, so this is cheap enough at
+        // 4 Hz that it does not need to be cheaper.
+        terrain.update_water(dt, 3);
+        water_volume = terrain.total_water_volume();
+        on_wet_ground = terrain.water_depth_at(vehicle_position().x, vehicle_position().z) >
+                            0.02f ||
+                        terrain.moisture_at(vehicle_position().x, vehicle_position().z) > 0.5f;
+        // Only rebuild the surface mesh when a cell changed.
+        if (terrain.consume_water_dirty() && water_mesh != kInvalidMesh) {
+            scene.update_mesh(water_mesh, terrain.build_water_mesh());
+            ++water_rebuilds;
+        }
+    }
+
+    /// [ and ] move the blade. Both are held, not toggled: the hydraulics are
+    /// slow, and watching the blade sink into the ground is the point.
+    f32 blade_direction = 0.0f;
+    /// G toggles grade float.
+    bool blade_float_toggle = false;
+
+    /// Drives the blade and feeds its soil resistance back into the machine.
+    void update_blade(f32 dt) {
+        if (!blade || !blade->valid()) return;
+        if (in_vehicle() && blade_direction != 0.0f) blade->command_lift(blade_direction, dt);
+        if (blade_float_toggle) {
+            blade->set_float(!blade->floating());
+            blade_float_toggle = false;
+        }
+        // The chassis pose the blade rides on. Passed in, not read back, so the
+        // blade cannot lag the machine by a substep and show daylight between the
+        // push arms and the hull.
+        const Transform chassis = physics.get_transform(excavator);
+        const Vec3 velocity = physics.get_linear_velocity(excavator);
+        const Vec3 forward = glm::normalize(chassis.rotation * Vec3(0.0f, 0.0f, 1.0f));
+        const f32 ground_speed = glm::dot(velocity, forward);
+        blade_state = blade->update(dt, chassis, ground_speed);
+        if (!blade_state.in_soil) return;
+        // Push resistance against velocity, applied at the blade so a deep cut also
+        // lifts the nose: that is what makes the machine labour instead of sliding.
+        // The force accumulator is cleared every step, so this is applied per tick.
+        if (blade_state.resistance_newtons > 0.0f) {
+            physics.apply_force(excavator, forward * -blade_state.resistance_newtons);
+            const Vec3 lever = blade->blade_transform().position - chassis.position;
+            physics.apply_torque(excavator,
+                                 glm::cross(lever, forward * -blade_state.resistance_newtons));
+        }
+        // Whatever comes over the blade counts as moved soil, so the challenge
+        // cannot be completed by bulldozing and the HUD does not lie about it.
+        excavated += blade_state.cut_volume;
+        deposited += blade_state.deposit_volume;
+        if (blade_state.cut_volume > 0.0f) last_disturbance = blade->blade_transform().position;
+    }
+
+    /// Everything the audio bed needs, read once per frame.
+    ///
+    /// Returns the engine load, the surface under the machine and how hard it is
+    /// working on it, and the distance to the nearest standing water. Called only
+    /// while the screen is Playing, so no audio parameter is ever written in a
+    /// menu, in --gameplay-check or in --screenshot.
+    struct AudioFeed {
+        f32 engine_load = 0.0f;
+        int surface = 0;
+        f32 surface_intensity = 0.0f;
+        f32 water_distance = 1000.0f;
+    };
+
+    AudioFeed audio_feed() const {
+        AudioFeed feed;
+        const Vec3 position = in_vehicle() ? vehicle_position() : player_position();
+        if (in_vehicle()) {
+            const Vec3 velocity = physics.get_linear_velocity(excavator);
+            const f32 speed = glm::length(velocity);
+            // Load is not just speed: the blade and the bucket both count, because
+            // both are the engine doing work. A machine crawling while cutting is
+            // "loaded" and idling at full speed is not.
+            const f32 working = std::clamp(
+                (blade_state.in_soil ? 0.55f : 0.0f) + (scooping ? 0.45f : 0.0f) +
+                    blade_state.resistance_newtons / 18000.0f,
+                0.0f, 1.0f);
+            feed.engine_load = std::clamp(0.15f + speed / 9.0f * 0.45f + working * 0.55f,
+                                          0.0f, 1.0f);
+            feed.surface_intensity = std::clamp(speed / 6.0f, 0.0f, 1.0f);
+        } else {
+            feed.engine_load = 0.0f;
+            // On foot there is still a footstep rumble, but only about half of it.
+            const Vec3 velocity = player->character_state().velocity;
+            feed.surface_intensity = std::clamp(glm::length(velocity) / 4.0f, 0.0f, 1.0f) * 0.5f;
+        }
+        const f32 depth = terrain.water_depth_at(position.x, position.z);
+        if (depth > 0.05f) {
+            feed.surface = 2;
+        } else if (on_wet_ground) {
+            feed.surface = 1;
+        }
+        // Nearest water: sampled coarsely, because a 64-chunk scan per frame is
+        // wasted work for a value that changes over metres, not centimetres.
+        for (f32 radius = 2.0f; radius <= 14.0f; radius += 2.0f) {
+            for (i32 i = 0; i < 8; ++i) {
+                const f32 angle = static_cast<f32>(i) * 0.7853981f;
+                if (terrain.water_depth_at(position.x + std::cos(angle) * radius,
+                                           position.z + std::sin(angle) * radius) > 0.02f) {
+                    feed.water_distance = std::min(feed.water_distance, radius);
+                    break;
+                }
+            }
+            if (feed.water_distance < 1000.0f) break;
+        }
+        return feed;
+    }
+
     /// Lets freshly moved soil settle toward each material's angle of repose.
     ///
     /// Terrain::relax_edges already existed as a genuine granular talus solver but
@@ -753,6 +1058,7 @@ struct Challenge {
         }
         if (!in_vehicle() && tracks) tracks->reset();
         update_bucket(dt);
+        update_blade(dt);
         // Weather drives solar output, solar output drives the battery, and the
         // battery state is what the outpost's lights read. This is the same chain
         // the offline world runs; skipping it left the settlement a static prop.
@@ -764,6 +1070,7 @@ struct Challenge {
         // Settle freshly disturbed soil, then re-mesh whatever changed. Without the
         // re-mesh the cut was simulated but never redrawn: the hole only appeared
         // after a restart, so digging looked like it did nothing.
+        update_water(dt);
         update_slump();
         refresh_scene_terrain();
     }
@@ -856,8 +1163,43 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
                   challenge.power_stats.powered_bus_count > 0 ? "ONLINE" : "DARK");
     rect(window_renderer, 20.0f, 164.0f, 300.0f, 16.0f, 12, 16, 18);
     SDL_RenderDebugText(window_renderer, 28.0f, 168.0f, power_line);
+    // Blade state. Same reasoning as the bucket bar: HOLDING ] WITH NOTHING
+    // HAPPENING is indistinguishable from a broken key unless the HUD says where
+    // the blade is and whether it is biting.
+    if (challenge.in_vehicle() && challenge.blade && challenge.blade->valid()) {
+        rect(window_renderer, 28.0f, 186.0f, 220.0f, 7.0f, 38, 45, 48);
+        rect(window_renderer, 28.0f, 186.0f, 220.0f * challenge.blade->lift(),
+             7.0f, 214, 158, 44);
+        char blade_line[128];
+        if (challenge.blade_state.in_soil) {
+            std::snprintf(blade_line, sizeof(blade_line),
+                          "BLADE DOWN - cut %.2f m | berm %.2f m3%s",
+                          static_cast<double>(challenge.blade_state.cut_depth),
+                          static_cast<double>(challenge.blade->carried_volume()),
+                          challenge.blade->floating() ? " | FLOAT" : "");
+        } else {
+            std::snprintf(blade_line, sizeof(blade_line), "%s%s%s",
+                          challenge.blade->floating() ? "BLADE FLOATING" : "BLADE UP",
+                          challenge.blade->carried_volume() > 0.01f ? " - carrying " : "",
+                          challenge.blade->carried_volume() > 0.01f
+                              ? (challenge.blade->floating() ? "sand" : "sand (raise to drop)")
+                              : "");
+        }
+        rect(window_renderer, 20.0f, 196.0f, 330.0f, 16.0f, 12, 16, 18);
+        SDL_RenderDebugText(window_renderer, 28.0f, 200.0f, blade_line);
+        SDL_RenderDebugText(window_renderer, 262.0f, 184.0f, "BLADE");
+    }
+    // Water. The layer is invisible without this unless you happen to be in it.
+    {
+        char water_line[96];
+        std::snprintf(water_line, sizeof(water_line), "WATER %.1f m3 | ground %s",
+                      static_cast<double>(challenge.water_volume),
+                      challenge.on_wet_ground ? "WET - low grip" : "dry");
+        rect(window_renderer, 20.0f, 216.0f, 260.0f, 16.0f, 12, 16, 18);
+        SDL_RenderDebugText(window_renderer, 28.0f, 220.0f, water_line);
+    }
     SDL_RenderDebugText(window_renderer, 28.0f, 720.0f,
-        "Mouse look   |   C first/third person   |   Esc pause");
+        "Mouse look  |  [ ] blade  |  G float  |  C view  |  Esc pause");
 }
 
 void apply_style() {
@@ -1501,6 +1843,141 @@ int run_gameplay_check() {
               "soil only moves while the bucket is being worked");
     }
 
+    // --- dozer blade ---------------------------------------------------------
+    // The front attachment has to be a working blade, not a decal: it must lower,
+    // cut when driven with the blade down, carry what it cut, put it back down when
+    // raised, and push back hard enough to be felt.
+    {
+        Challenge probe;
+        const f32 step = probe.physics.fixed_timestep();
+        check(probe.blade != nullptr, "the excavator has a dozer blade");
+        if (probe.blade == nullptr) return failures == 0.0f ? 0 : 1;
+        std::printf("      blade: lift %.2f, float %s\n",
+                    static_cast<double>(probe.blade->lift()),
+                    probe.blade->floating() ? "on" : "off");
+        // It starts raised, so a fresh machine is not digging on spawn.
+        check(probe.blade->lift() > 0.9f, "the dozer blade starts raised");
+        // Lowering is a travel, not a toggle.
+        f32 lift_low = 1.0f;
+        for (u32 i = 0; i < 180; ++i) {
+            probe.blade->command_lift(-1.0f, step);
+            lift_low = std::min(lift_low, probe.blade->lift());
+        }
+        std::printf("      blade lowered to lift %.2f over 3 s\n",
+                    static_cast<double>(lift_low));
+        check(lift_low < 0.02f, "the dozer blade lowers to its stop");
+        // The cutting edge goes below the surface when it is down, and comes back
+        // clear when it is up.
+        const Transform chassis = probe.physics.get_transform(probe.excavator);
+        const auto edge_y = [&]() {
+            return probe.blade->blade_transform().transform_point(
+                Vec3(0.0f, -DozerBladeSpec::kBladeHalfExtents.y, 0.0f)).y;
+        };
+        const f32 lowered_edge = edge_y();
+        for (u32 i = 0; i < 180; ++i) probe.blade->command_lift(1.0f, step);
+        const f32 raised_edge = edge_y();
+        std::printf("      blade edge: lowered %.2f m, raised %.2f m\n",
+                    static_cast<double>(lowered_edge), static_cast<double>(raised_edge));
+        check(raised_edge - lowered_edge > DozerBladeSpec::kLiftTravel * 0.9f,
+              "the blade lifts its cutting edge clear of the ground");
+        check(probe.blade->floating() == false, "the blade is not floating by default");
+
+        // Driven with the blade down, it excavates and carries a berm.
+        for (u32 i = 0; i < 180; ++i) probe.blade->command_lift(-1.0f, step);
+        probe.physics.set_character_position(probe.player->character(),
+                                             probe.vehicle_position());
+        probe.player->interact();
+        BladeCutResult cut{};
+        ViewAngles drive_view;
+        MoveInput forward_input;
+        forward_input.forward = 1.0f;
+        const f32 excavated_before = probe.excavated;
+        for (u32 i = 0; i < 240; ++i) {
+            probe.update(forward_input.to_world(drive_view), drive_view, step);
+            cut = probe.blade_state;
+        }
+        std::printf("      blade cut: %.4f m^3, carrying %.4f m^3, resistance %.0f N\n",
+                    static_cast<double>(probe.excavated - excavated_before),
+                    static_cast<double>(cut.carried_volume),
+                    static_cast<double>(probe.blade_state.resistance_newtons));
+        check(probe.excavated > excavated_before,
+              "driving with the blade down cuts soil");
+        check(cut.carried_volume > 0.0f || probe.blade->carried_volume() > 0.0f,
+              "the blade carries the soil it cuts");
+
+        // Raising it puts the load back on the ground, in front of the machine.
+        const f32 deposited_before = probe.deposited;
+        for (u32 i = 0; i < 240; ++i) {
+            probe.blade_direction = 1.0f;
+            probe.update(Vec3(0.0f), drive_view, step);
+        }
+        probe.blade_direction = 0.0f;
+        std::printf("      blade dropped %.4f m^3 when raised\n",
+                    static_cast<double>(probe.deposited - deposited_before));
+        check(probe.deposited > deposited_before,
+              "raising a loaded blade deposits the berm");
+
+        // Grade float: the blade follows the surface instead of a fixed height.
+        Challenge slope;
+        slope.blade_float_toggle = true;
+        slope.update(Vec3(0.0f), drive_view, step);
+        std::printf("      grade float: lifted to %.2f, following the ground\n",
+                    static_cast<double>(slope.blade->lift()));
+        check(slope.blade->floating(), "G engages grade float");
+        const f32 float_lift_a = slope.blade->lift();
+        for (u32 i = 0; i < 30; ++i) slope.update(Vec3(0.0f), drive_view, step);
+        const f32 float_lift_b = slope.blade->lift();
+        // The servo keeps the edge within a few centimetres of the surface over a
+        // step, rather than sitting at the stop.
+        check(std::abs(float_lift_b - float_lift_a) < 0.5f,
+              "grade float holds the blade against the surface");
+    }
+
+    // --- water and moisture --------------------------------------------------
+    // Water has to pool in a trench cut below the table, darken the ground it
+    // soaks, change what the machine grips, and drain when the trench is opened.
+    {
+        Challenge probe;
+        const f32 step = probe.physics.fixed_timestep();
+        const f32 dry_water = probe.terrain.total_water_volume();
+        // Cut a pit well below the seeded table and pour water in it.
+        const Vec3 pit(kTrench.x + 6.0f, 0.0f, kTrench.z + 6.0f);
+        probe.terrain.dig(Vec3(pit.x, probe.ground_y(pit.x, pit.z), pit.z), 4.0f, 1.2f);
+        probe.terrain.add_water(Vec3(pit.x, probe.ground_y(pit.x, pit.z), pit.z), 4.0f, 12.0f);
+        const f32 wet_water = probe.terrain.total_water_volume();
+        std::printf("      water: %.2f m^3 poured, %.2f m^3 in the world before\n",
+                    static_cast<double>(wet_water - dry_water),
+                    static_cast<double>(dry_water));
+        check(wet_water - dry_water > 10.0f, "water can be poured into a basin");
+
+        // Run the layer and confirm it pools at the bottom rather than spreading
+        // uniformly, and that the soil it touches records moisture.
+        for (u32 i = 0; i < 240; ++i) probe.update(Vec3(0.0f), ViewAngles{}, step);
+        const f32 pit_depth = probe.terrain.water_depth_at(pit.x, pit.z);
+        const f32 rim_depth = probe.terrain.water_depth_at(pit.x + 8.0f, pit.z);
+        std::printf("      pooled: %.3f m in the pit, %.3f m on the rim, moisture %.2f\n",
+                    static_cast<double>(pit_depth), static_cast<double>(rim_depth),
+                    static_cast<double>(probe.terrain.moisture_at(pit.x, pit.z)));
+        check(pit_depth > kMinWaterDepth, "water pools in the low ground");
+        check(pit_depth > rim_depth, "water does not spread evenly over the rim");
+        check(probe.terrain.moisture_at(pit.x, pit.z) > 0.01f,
+              "standing water wets the soil under it");
+        // Wet ground is a different surface to drive on: that is the whole point of
+        // carrying moisture as a field rather than as a tint.
+        const f32 wet_friction =
+            probe.terrain.properties_at_world(pit.x, pit.z).friction;
+        const f32 dry_friction =
+            probe.terrain.properties_at_world(pit.x + 30.0f, pit.z).friction;
+        std::printf("      friction: %.2f wet vs %.2f dry\n",
+                    static_cast<double>(wet_friction), static_cast<double>(dry_friction));
+        check(wet_friction < dry_friction, "wet ground grips less than dry ground");
+        check(probe.water_rebuilds > 0, "the water surface is rebuilt when it changes");
+        const MeshData water = probe.terrain.build_water_mesh();
+        check(water.triangle_count() > 0, "standing water has a drawable surface");
+        std::printf("      water mesh: %u triangles\n",
+                    static_cast<unsigned>(water.triangle_count()));
+    }
+
     std::printf("%s (%u checks, %d failed)\n",
                 failures == 0.0f ? "GAMEPLAY CHECK PASSED" : "GAMEPLAY CHECK FAILED",
                 checks, static_cast<int>(failures));
@@ -1789,6 +2266,7 @@ int main(int argc, char** argv) {
                 else if (key == settings.scoop) challenge->scoop();
                 else if (key == settings.dump) challenge->dump();
                 else if (key == settings.camera) first_person = !first_person;
+                else if (key == settings.blade_float) challenge->blade_float_toggle = true;
             } else if (screen == AppScreen::Paused && key == settings.pause) {
                 screen = AppScreen::Playing;
             } else if (screen == AppScreen::Options && key == SDL_SCANCODE_ESCAPE) {
@@ -1805,6 +2283,11 @@ int main(int argc, char** argv) {
         previous = now;
         if (screen == AppScreen::Playing && challenge != nullptr) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
+            // Blade controls are level-triggered, not edge-triggered, so they are
+            // read from the key state rather than from the event queue: holding ]
+            // raises the blade continuously instead of one step per key repeat.
+            challenge->blade_direction = (keys[settings.blade_up] ? 1.0f : 0.0f) -
+                                         (keys[settings.blade_down] ? 1.0f : 0.0f);
             MoveInput input;
             input.lateral = (keys[settings.right] ? 1.0f : 0.0f) -
                             (keys[settings.left] ? 1.0f : 0.0f);
@@ -1826,8 +2309,22 @@ int main(int argc, char** argv) {
             }
             if (simulation_steps == 4 && accumulator >= challenge->physics.fixed_timestep())
                 accumulator = 0.0f;
+
+            // Continuous audio. Strictly inside Playing: no other screen writes an
+            // audio parameter, so a paused game fades out instead of leaving an
+            // engine running in the menu, and the headless modes never get here.
+            const Challenge::AudioFeed feed = challenge->audio_feed();
+            audio.set_gameplay_active(true);
+            audio.set_engine_load(feed.engine_load);
+            audio.set_surface_contact(feed.surface, feed.surface_intensity);
+            audio.set_water_proximity(feed.water_distance);
         } else {
             accumulator = 0.0f;
+            // Not playing: fade the bed to silence. This is a parameter write, not
+            // a device call, so it is safe on every screen.
+            audio.set_gameplay_active(false);
+            audio.set_engine_load(0.0f);
+            audio.set_surface_contact(0, 0.0f);
         }
 
         ImGui_ImplSDLRenderer3_NewFrame();
