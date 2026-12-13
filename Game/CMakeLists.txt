@@ -18,7 +18,6 @@ add_library(AetherGameWorld STATIC
     World/Source/Vehicle/DozerBlade.cpp
     World/Source/Vehicle/RoverTerrainInteractor.cpp
     World/Source/Vehicle/CrawlerExcavator.cpp
-    World/Source/Vehicle/CrawlerExcavator.cpp
     World/Source/Character/PlayerVehicleInteraction.cpp
 )
 
@@ -52,6 +51,7 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES
     World/Source/Terrain/TerrainWater.cpp
     World/Source/Vehicle/DozerBlade.cpp
     World/Source/Vehicle/RoverTerrainInteractor.cpp
+    World/Source/Vehicle/CrawlerExcavator.cpp
     World/Source/Character/PlayerVehicleInteraction.cpp
 )
 

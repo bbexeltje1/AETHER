@@ -3,7 +3,6 @@
 #include <Aether/Game/Outpost/OutpostBuilder.h>
 #include <Aether/Game/Outpost/OutpostColliders.h>
 #include <Aether/Game/Outpost/OutpostView.h>
-#include <Aether/Game/Terrain/DigScoopDumpLoop.h>
 #include <Aether/Game/Terrain/Terrain.h>
 #include <Aether/Game/Terrain/TerrainPhysicsSync.h>
 #include <Aether/Game/Character/PlayerVehicleInteraction.h>
