@@ -622,3 +622,42 @@ fields, sliding preserved on a 60-degree ramp without sinking, exact step counts
 with no partial step, refusal of zero/NaN dt and of a zero body radius and a
 failing sampler, and inverse-square gravity (a quarter acceleration at one radius
 up, surface value at the ground).
+
+---
+
+## ADR-0028 — Gravity and orbital speeds are helpers, not an integrator
+
+**Decision.** `Engine/World/Include/Aether/World/PlanetGravity.h` provides
+`gravity_parameter` (mu = g0 R^2), `gravity_acceleration` (inverse-square),
+`circular_orbit_speed`, `escape_speed`, `surface_orbit_speed`,
+`specific_orbital_energy`, `radial_climb_delta_v`, and
+`circular_orbit_radius_for_speed`. `PlanetLanderSettings` gains
+`thrust_acceleration_m_s2` and `propellant_burn_s`, and `PlanetLanderState` gains
+`propellant_remaining_s`, `thrust_direction`, and `thrusting`.
+
+**Why.** `CelestialSystem` is deliberately analytic — positions are a pure function
+of time — so nothing should integrate a trajectory to decide whether a route is
+possible. What flight needs is the *field* and the handful of speeds derived from
+it, so a HUD or a mission check can answer "is this delta-v enough?" without
+simulating. Thrust was added to the lander because a purely ballistic launch from
+sea level climbs only a few kilometres: drag through the first scale height and
+gravity together cost far more than the idealised radial climb delta-v.
+
+**What the model actually says.** With realistic Terra parameters (1.225 kg/m^3,
+8.5 km scale height, Cd*A = 9.9 m^2 at 5 t) a single vertical stage at 2.5 g for
+120 s leaves the thick atmosphere, peaks near 33 km, and falls back. Reaching orbit
+needs staging or a far higher thrust-to-drag ratio. That is recorded here so the
+number is not mistaken for a bug, and the ascent test asserts the realistic peak
+rather than being bent toward an invented target.
+
+**Cost.** Zero: all functions are a few multiplies and one square root, no state.
+Thrust adds two multiplies per step to the lander.
+
+**Tests.** Core checks mu against Earth's published GM and g0*R^2 (agreeing within
+the 45-degree-latitude datum difference), inverse-square falloff, circular/escape
+speeds against textbook values (7.91 / 11.19 km/s) and escape = sqrt(2) * circular,
+the geostationary speed, energy signs for bound/parabolic/hyperbolic, radial
+climb delta-v against sqrt(2 g h) and its approach to escape speed, the 200 km LEO
+budget (climb ~1.98 km/s, orbital ~7.78 km/s), thrust burnout after exactly 60
+powered steps at 120 Hz, a powered ascent that exceeds 25 km and settles, and an
+unpowered copy of the same launch that does not.

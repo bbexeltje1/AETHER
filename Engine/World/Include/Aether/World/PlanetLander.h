@@ -42,6 +42,15 @@ struct PlanetLanderSettings {
     /// Fraction of tangential speed retained per ground step (rolling/contact
     /// friction). 1.0 keeps every bit of speed, 0.0 stops dead on touchdown.
     f64 ground_friction = 0.92;
+
+    // -- propulsion ---------------------------------------------------------
+    /// Thrust acceleration available while the stage has propellant, m/s^2.
+    /// Zero means an unpowered descent. A launch stage sets this above local
+    /// gravity; a lander leaves it at zero.
+    f64 thrust_acceleration_m_s2 = 0.0;
+    /// Seconds of powered flight. A stage with `thrust_acceleration_m_s2 > 0` and
+    /// zero duration never burns out, which is only useful for tests.
+    f64 propellant_burn_s = 0.0;
 };
 
 /// Simulation state. Position and velocity are body-local.
@@ -61,6 +70,14 @@ struct PlanetLanderState {
     f64 elapsed_s = 0.0;
     /// Completed integration steps.
     u64 steps = 0;
+    /// Remaining powered-flight time, seconds. Zero once the stage burns out.
+    f64 propellant_remaining_s = 0.0;
+    /// Direction thrust is applied along, body-local and unit length. Callers
+    /// steering a gravity turn update this between steps; it defaults to radial
+    /// up, which is a vertical launch.
+    DVec3 thrust_direction{0.0, 0.0, 1.0};
+    /// True on the last step if thrust was actually applied.
+    bool thrusting = false;
 };
 
 /// Advances a lander by exactly `dt` seconds.
@@ -110,6 +127,21 @@ bool step_planet_lander(PlanetLanderState& state, const PlanetLanderSettings& se
     velocity -= up * (gravity * dt);
     if (settings.mass_kg > 0.0) velocity += (drag_force / settings.mass_kg) * dt;
 
+    // Thrust: applied along the caller-steered direction while propellant lasts.
+    // Kept separate from drag so a launch can be reasoned about as
+    // gravity + drag + thrust rather than one lumped acceleration.
+    bool thrusting = false;
+    f64 propellant = state.propellant_remaining_s;
+    if (settings.thrust_acceleration_m_s2 > 0.0 && propellant > 0.0) {
+        const f64 thrust_length = glm::length(state.thrust_direction);
+        if (thrust_length > 1e-9 && std::isfinite(thrust_length)) {
+            velocity += (state.thrust_direction / thrust_length) *
+                        (settings.thrust_acceleration_m_s2 * dt);
+            propellant = std::max(0.0, propellant - dt);
+            thrusting = true;
+        }
+    }
+
     DVec3 position = state.position_m + velocity * dt;
 
     // Contact. The resolver places the object on the surface and removes only the
@@ -142,6 +174,8 @@ bool step_planet_lander(PlanetLanderState& state, const PlanetLanderSettings& se
     state.air_density_kg_m3 = density;
     state.dynamic_pressure_pa = 0.5 * density * glm::length2(velocity);
     state.elapsed_s += dt;
+    state.propellant_remaining_s = propellant;
+    state.thrusting = thrusting;
     ++state.steps;
     return true;
 }

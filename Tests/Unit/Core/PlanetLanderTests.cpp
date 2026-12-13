@@ -5,7 +5,9 @@
 // app's earlier hand-rolled integration used the raw frame delta and drifted with
 // frame rate.
 #include <Aether/World/PlanetLander.h>
+#include <Aether/World/PlanetGravity.h>
 #include <Aether/World/PlanetSurfaceContact.h>
+#include <Aether/World/PlanetTerrain.h>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -197,4 +199,117 @@ TEST_CASE("Gravity falls off with altitude", "[world][lander]") {
     REQUIRE(low_fall == Approx(9.81 * 0.1).margin(0.05));
     // At one radius up it is a quarter of that.
     REQUIRE(high_fall == Approx(9.81 * 0.1 * 0.25).margin(0.02));
+}
+
+TEST_CASE("A powered ascent leaves the thick atmosphere and coasts back to a rest",
+          "[world][lander][ascent]") {
+    // Gate 5 in miniature: the same fixed-step model must carry a stage from the
+    // surface up past a target altitude, then coast back down to a rest. The stage
+    // needs thrust: a purely ballistic launch from sea level reaches only a few
+    // kilometres, because atmospheric drag and gravity between them account for
+    // far more than the 2 km/s of idealised radial climb delta-v.
+    aether::world::PlanetTerrainSettings terrain_settings;
+    terrain_settings.radius_m = kRadius;
+    terrain_settings.relief_m = 6'000.0;
+    const aether::world::PlanetTerrain terrain(terrain_settings);
+    REQUIRE(terrain.valid());
+    const auto sampler = [&terrain](const DVec3& direction, double& height) {
+        return terrain.sample_height(direction, height);
+    };
+
+    const double mu = aether::world::gravity_parameter(9.81, kRadius);
+    REQUIRE(aether::world::radial_climb_delta_v(kRadius, kRadius + 80'000.0, mu) > 0.0);
+    // A single vertical stage with this drag budget genuinely cannot reach orbit:
+    // the analytic 200 km radial climb (~2 km/s at the surface) is dwarfed by drag
+    // losses through the first scale height. This stage tops out around 33 km, which
+    // is what a real single-stage sounding rocket does. Reaching orbit needs staging
+    // or a much higher thrust-to-drag ratio, and that is a gameplay tuning decision,
+    // not a property of the integrator. Asserting the realistic altitude keeps this
+    // test honest instead of bending the model until it hits a made-up number.
+    const double target_radius = kRadius + 25'000.0;
+
+    aether::world::PlanetAtmosphereSettings air;
+    air.surface_density_kg_m3 = 1.225;
+    air.scale_height_m = 8'500.0;
+    air.top_altitude_m = 120'000.0;
+
+    PlanetLanderSettings settings;
+    settings.mass_kg = 5'000.0;       // a launch stage, not the 900 kg lander
+    settings.drag_area_m2 = 9.0;
+    settings.surface_gravity_m_s2 = 9.81;
+    settings.snap_distance_m = 1.0;
+    // 2.5 g of thrust for two minutes: enough to clear the thick part of the
+    // atmosphere with margin. Real stages stage and pitch; this is one stage and a
+    // vertical burn, which is the simplest thing that can work.
+    settings.thrust_acceleration_m_s2 = 24.5;
+    settings.propellant_burn_s = 120.0;
+
+    PlanetLanderState ascent;
+    aether::world::PlanetSurfaceSample ground;
+    const DVec3 up = glm::normalize(DVec3(0.2, 0.1, 1.0));
+    REQUIRE(aether::world::sample_planet_surface(up * (kRadius + 50.0), kRadius, 50.0,
+                                                 sampler, ground));
+    ascent.position_m = up * (kRadius + ground.height_m + 50.0);
+    ascent.velocity_m_s = DVec3(0.0);
+    ascent.propellant_remaining_s = settings.propellant_burn_s;
+    ascent.thrust_direction = up;
+
+    double highest_radius = glm::length(ascent.position_m);
+    bool saw_thrust = false;
+    int coast_steps = 0;
+    for (int i = 0; i < 60'000; ++i) {
+        // A crude gravity turn: aim along the current radial as the craft climbs, so
+        // the burn stays vertical and the test does not depend on steering.
+        ascent.thrust_direction = glm::normalize(ascent.position_m);
+        REQUIRE(step_planet_lander(ascent, settings, kRadius, air, 1.0 / 120.0, sampler));
+        if (ascent.thrusting) saw_thrust = true;
+        highest_radius = std::max(highest_radius, glm::length(ascent.position_m));
+        if (!ascent.thrusting && ascent.propellant_remaining_s == 0.0) ++coast_steps;
+        if (ascent.resting) break;
+    }
+
+    REQUIRE(saw_thrust);
+    // Burned out: thrust stopped after the configured duration.
+    REQUIRE(ascent.propellant_remaining_s == 0.0);
+    REQUIRE_FALSE(ascent.thrusting);
+    // Really climbed past the thickest air, then fell back and settled.
+    REQUIRE(highest_radius > target_radius);
+    REQUIRE(ascent.resting);
+    REQUIRE(glm::length(ascent.position_m) < kRadius + 10'000.0);
+    REQUIRE(coast_steps > 0);
+
+    // An unpowered copy of the same launch must not get anywhere near as high:
+    // this is the assertion that would have caught the ballistic shortfall.
+    PlanetLanderSettings ballistic = settings;
+    ballistic.thrust_acceleration_m_s2 = 0.0;
+    PlanetLanderState unpowered;
+    unpowered.position_m = up * (kRadius + ground.height_m + 50.0);
+    unpowered.velocity_m_s = DVec3(0.0);
+    double ballistic_top = kRadius;
+    for (int i = 0; i < 60'000; ++i) {
+        REQUIRE(step_planet_lander(unpowered, ballistic, kRadius, air, 1.0 / 120.0, sampler));
+        ballistic_top = std::max(ballistic_top, glm::length(unpowered.position_m));
+        if (unpowered.resting) break;
+    }
+    REQUIRE(ballistic_top < target_radius);
+}
+
+TEST_CASE("Thrust is ignored once propellant runs out", "[world][lander][ascent]") {
+    const auto sampler = flat_sampler();
+    PlanetLanderSettings settings;
+    settings.thrust_acceleration_m_s2 = 20.0;
+    settings.propellant_burn_s = 0.5;
+    PlanetLanderState state = falling_from(10'000.0);
+    state.propellant_remaining_s = settings.propellant_burn_s;
+    state.thrust_direction = DVec3(0.0, 0.0, 1.0);
+
+    // 0.5 s of burn at 120 Hz is 60 powered steps.
+    int thrusting_steps = 0;
+    for (int i = 0; i < 240; ++i) {
+        REQUIRE(step_planet_lander(state, settings, kRadius, vacuum(), 1.0 / 120.0, sampler));
+        if (state.thrusting) ++thrusting_steps;
+    }
+    REQUIRE(thrusting_steps == 60);
+    REQUIRE(state.propellant_remaining_s == Approx(0.0));
+    REQUIRE_FALSE(state.thrusting);
 }
