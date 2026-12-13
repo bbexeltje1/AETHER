@@ -35,7 +35,7 @@ constexpr int kHeight = 760;
 constexpr float kScale = 8.0f;
 constexpr float kTargetVolume = 0.35f;
 
- { MainMenu, Playing, Paused, Options };
+enum class AppScreen { MainMenu, Playing, Paused, Options };
 enum class OptionsTab { Graphics, Audio, Controls };
 enum class RebindAction { None, Forward, Backward, Left, Right, Interact, Scoop, Dump, Pause, Camera };
 
