@@ -790,7 +790,13 @@ struct Challenge {
         } else {
             player->move_on_foot(desired_velocity * on_foot_speed, dt);
             scooping = false;
-            if (machine) machine->set_scoop_active(false);
+            if (machine) {
+                machine->set_scoop_active(false);
+                // The driver may exit while the tracks are still commanded.
+                // Apply the parking brake instead of leaving the crawler moving
+                // under its last in-cab input while the player walks away.
+                machine->set_drive_controls(TrackedVehicleControls{0.0f, 0.0f, 1.0f});
+            }
         }
         if (machine && machine->valid()) machine->before_physics_step(dt);
         physics.step();
@@ -984,7 +990,7 @@ bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& o
             }
             if (menu_button("QUIT", audio, ImVec2(-1.0f, 48.0f))) running = false;
             ImGui::SetCursorPosY(size.y - 48.0f);
-            ImGui::TextDisabled("AETHER OUTPOST   |   EXCAVATION TRAINING");
+            ImGui::TextDisabled("AETHER TERRAIN SANDBOX   |   EXCAVATION");
         }
         ImGui::End();
     } else if (screen == AppScreen::Paused) {

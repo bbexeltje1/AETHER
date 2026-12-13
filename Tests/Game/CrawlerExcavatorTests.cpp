@@ -168,31 +168,44 @@ TEST_CASE("crawler differential steering pivots the chassis on A and D input",
         machine.after_physics_step(dt);
     }
 
-    const Vec3 forward_before =
-        physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
-    const Vec3 right_before = glm::normalize(
-        glm::cross(forward_before, Vec3(0.0f, 1.0f, 0.0f)));
-    machine.set_drive_controls(TrackedVehicleControls{0.0f, 0.9f, 0.0f});
-    for (u32 step = 0; step < 150; ++step) {
-        machine.before_physics_step(dt);
-        physics.step();
-        machine.after_physics_step(dt);
-    }
-    const Vec3 forward_after =
-        physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
-    CHECK(glm::dot(forward_after, right_before) > 0.03f);
+    const auto heading = [&]() {
+        return glm::normalize(
+            physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f));
+    };
+    const auto accumulate_yaw = [&](f32 steering) {
+        Vec3 previous = heading();
+        f32 accumulated = 0.0f;
+        machine.set_drive_controls(TrackedVehicleControls{0.0f, steering, 0.0f});
+        for (u32 step = 0; step < 150; ++step) {
+            machine.before_physics_step(dt);
+            physics.step();
+            machine.after_physics_step(dt);
+            const Vec3 current = heading();
+            // Signed incremental yaw avoids mistaking a correct multi-turn pivot
+            // for a reversed turn when the final heading crosses +/- pi.
+            const f32 sine = glm::dot(glm::cross(previous, current),
+                                      Vec3(0.0f, 1.0f, 0.0f));
+            const f32 cosine = std::clamp(glm::dot(previous, current), -1.0f, 1.0f);
+            accumulated += std::atan2(sine, cosine);
+            previous = current;
+        }
+        return accumulated;
+    };
 
-    const Vec3 left_after = -glm::normalize(
-        glm::cross(forward_after, Vec3(0.0f, 1.0f, 0.0f)));
-    machine.set_drive_controls(TrackedVehicleControls{0.0f, -0.9f, 0.0f});
-    for (u32 step = 0; step < 150; ++step) {
+    const f32 right_yaw = accumulate_yaw(0.9f);
+    CHECK(right_yaw < -0.30f);
+    CHECK(right_yaw > -2.8f);
+
+    machine.set_drive_controls(TrackedVehicleControls{0.0f, 0.0f, 1.0f});
+    for (u32 step = 0; step < 90; ++step) {
         machine.before_physics_step(dt);
         physics.step();
         machine.after_physics_step(dt);
     }
-    const Vec3 forward_left =
-        physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
-    CHECK(glm::dot(forward_left, left_after) > 0.03f);
+
+    const f32 left_yaw = accumulate_yaw(-0.9f);
+    CHECK(left_yaw > 0.30f);
+    CHECK(left_yaw < 2.8f);
 }
 
 TEST_CASE("a loaded bucket can move upward out of soil and emits visible soil clumps",
