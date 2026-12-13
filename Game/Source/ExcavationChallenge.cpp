@@ -43,7 +43,10 @@ constexpr Vec3 kTrench(40.0f, 0.0f, 43.0f);
 constexpr Vec3 kDumpZone(54.0f, 0.0f, 43.0f);
 /// The settlement the soil is being cut for. Kept a drive away from the trench so
 /// the map reads as a place rather than a sandbox.
-constexpr Vec3 kOutpost(96.0f, 0.0f, 92.0f);
+/// The outpost sits on the same axis as the trench and the dump pad, due east of
+/// the spawn. Everything the player needs to see on the first frame - the machine,
+/// the drop zone and the settlement - is then in a single line ahead of them.
+constexpr Vec3 kOutpost(76.0f, 0.0f, 43.0f);
 
 enum class AppScreen { MainMenu, Playing, Paused, Options };
 enum class OptionsTab { Graphics, Audio, Controls };
@@ -190,12 +193,18 @@ struct Challenge {
         // hills a hard-coded y = 0 put the excavator inside a slope and the
         // player underground, and a flat trench cut at the wrong height would
         // either float above the hills or be buried in them.
-        trench_height = terrain.flatten_area(Vec3(kTrench.x, 0.0f, kTrench.z), 22.0f, 15.0f,
+        // Only the working strip is levelled, and it is blended outwards afterwards.
+        // Flattening a large rectangle leaves a squared-off shelf whose edge reads
+        // as a bright straight line across the terrain - it looked like a rendering
+        // fault. A narrow pad plus a wide smoothing pass reads as a graded yard.
+        trench_height = terrain.flatten_area(Vec3(kTrench.x, 0.0f, kTrench.z), 16.0f, 11.0f,
                                              terrain.height_at_world(kTrench.x, kTrench.z));
         terrain.flatten_area(Vec3(kDumpZone.x, 0.0f, kDumpZone.z), 3.5f, 4.0f, trench_height);
         // The dump zone has to be reachable and visible from the trench: drop it
         // onto the same level so the run is a drive, not a climb.
-        terrain.smooth_area(Vec3(kTrench.x, 0.0f, kTrench.z), 28.0f, 0.7f);
+        for (u32 pass = 0; pass < 4; ++pass) {
+            terrain.smooth_area(Vec3(kTrench.x, 0.0f, kTrench.z), 34.0f, 0.55f);
+        }
 
         // An outpost gives the world scale and a reason for the trench: this is
         // the settlement the soil is being cut for. It sits on its own levelled
@@ -207,9 +216,11 @@ struct Challenge {
         // The pad must not touch the trench. When the two levelled areas overlapped,
         // the second flatten cut a 2 m cliff straight through the working area and
         // the boundary showed up as a black scar across the map.
-        terrain.flatten_area(layout.pad_center, 18.0f, 18.0f, layout.pad_height);
-        terrain.smooth_area(layout.pad_center, 40.0f, 0.7f);
-        terrain.flatten_area(layout.pad_center, 14.0f, 14.0f, layout.pad_height);
+        terrain.flatten_area(layout.pad_center, 16.0f, 16.0f, layout.pad_height);
+        for (u32 pass = 0; pass < 4; ++pass) {
+            terrain.smooth_area(layout.pad_center, 36.0f, 0.55f);
+        }
+        terrain.flatten_area(layout.pad_center, 13.0f, 13.0f, layout.pad_height);
         layout.pad_height = terrain.height_at_world(kOutpost.x, kOutpost.z);
         outpost = build_outpost(layout);
         terrain_sync.synchronize_after_edits();
@@ -218,7 +229,7 @@ struct Challenge {
         vehicle.motion = BodyMotion::Dynamic;
         vehicle.layer = CollisionLayer::Vehicle;
         vehicle.transform.position =
-            Vec3(kTrench.x - 10.0f, ground_y(kTrench.x - 10.0f, kTrench.z) + 1.1f, kTrench.z);
+            Vec3(kTrench.x - 6.0f, ground_y(kTrench.x - 6.0f, kTrench.z) + 1.1f, kTrench.z);
         vehicle.shape = CollisionShapeDescription::make_box(Vec3(1.0f, 0.65f, 1.6f));
         vehicle.mass_override_kg = 900.0f;
         vehicle.material.friction = 0.8f;
@@ -259,7 +270,7 @@ struct Challenge {
         tracks = std::make_unique<RoverTerrainInteractor>(terrain);
         CharacterDefinition character;
         character.position =
-            Vec3(kTrench.x - 17.0f, ground_y(kTrench.x - 17.0f, kTrench.z) + 1.2f, kTrench.z);
+            Vec3(kTrench.x - 14.0f, ground_y(kTrench.x - 14.0f, kTrench.z) + 1.2f, kTrench.z);
         character.max_speed = 3.5f;
         player = std::make_unique<PlayerVehicleInteraction>(physics, character, excavator, 3.5f);
         initialize_scene();
@@ -720,7 +731,8 @@ void binding_row(const char* label, SDL_Scancode& binding, RebindAction action,
 bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& options_tab,
                  PlayerSettings& settings, RuntimeAudio& audio, SDL_Window* window,
                  SDL_Renderer* renderer, std::unique_ptr<Challenge>& challenge,
-                 RebindAction& pending_rebind, bool& running) {
+                 RebindAction& pending_rebind, bool& running,
+                 float& camera_yaw, float camera_pitch) {
     bool save_settings = false;
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowBgAlpha(0.97f);
@@ -739,6 +751,13 @@ bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& o
             ImGui::Dummy(ImVec2(0.0f, 34.0f));
             if (menu_button("BEGIN EXCAVATION", audio, ImVec2(-1.0f, 56.0f))) {
                 challenge = std::make_unique<Challenge>();
+                // Point the camera down the level axis on the first frame. Derived
+                // from the layout, so moving the spawn cannot leave the player
+                // staring at a hillside with the whole level off to one side.
+                const Vec3 spawn = challenge->player_position();
+                if (std::abs(kOutpost.x - spawn.x) + std::abs(kOutpost.z - spawn.z) > 1.0f) {
+                    camera_yaw = std::atan2(kOutpost.x - spawn.x, kOutpost.z - spawn.z);
+                }
                 screen = AppScreen::Playing;
             }
             if (menu_button("OPTIONS", audio, ImVec2(-1.0f, 48.0f))) {
@@ -1268,7 +1287,7 @@ int run_gameplay_check() {
 /// so this reproduces the same frame the windowed loop draws - same camera, same
 /// instances, same HUD-free scene - and writes it to disk.
 int run_screenshot(const std::string& path, bool first_person, bool in_vehicle,
-                   f32 yaw, f32 pitch, f32 drive_seconds) {
+                   f32 yaw, f32 pitch, f32 drive_seconds, f32 dig_seconds) {
     Challenge challenge;
     if (in_vehicle) {
         challenge.physics.set_character_position(challenge.player->character(),
@@ -1281,6 +1300,26 @@ int run_screenshot(const std::string& path, bool first_person, bool in_vehicle,
         view.yaw = yaw;
         view.pitch = pitch;
         challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
+    }
+    // Optionally dig: drive slowly with the scoop held, then look at the hole.
+    if (dig_seconds > 0.0f && in_vehicle) {
+        ViewAngles view;
+        view.yaw = yaw;
+        view.pitch = pitch;
+        MoveInput forward_input;
+        forward_input.forward = 0.55f;
+        const Vec3 desired = forward_input.to_world(view);
+        challenge.scoop();
+        const u32 steps = static_cast<u32>(dig_seconds / challenge.physics.fixed_timestep());
+        for (u32 step = 0; step < steps; ++step) {
+            // Keep the hinge driving the whole time, as a player holding SPACE.
+            challenge.scoop();
+            challenge.update(desired, view, challenge.physics.fixed_timestep());
+        }
+        challenge.stop_scooping();
+        std::printf("dug %.1f s: excavated %.3f m3, bucket fill %.0f%%, tracks %u\n", dig_seconds,
+                    challenge.excavated, 100.0f * challenge.bucket_fill(),
+                    challenge.track_segments);
     }
     // Then optionally drive, so wheel tracks and dug soil are in the frame.
     if (drive_seconds > 0.0f && in_vehicle) {
@@ -1366,6 +1405,7 @@ int main(int argc, char** argv) {
     bool screenshot_in_vehicle = false;
     f32 screenshot_yaw = 0.0f;
     f32 screenshot_drive = 0.0f;
+    f32 screenshot_dig = 0.0f;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--gameplay-check") == 0) return run_gameplay_check();
         if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc)
@@ -1378,11 +1418,13 @@ int main(int argc, char** argv) {
             screenshot_yaw = static_cast<f32>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--screenshot-drive") == 0 && i + 1 < argc)
             screenshot_drive = static_cast<f32>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--screenshot-dig") == 0 && i + 1 < argc)
+            screenshot_dig = static_cast<f32>(std::atof(argv[++i]));
     }
     if (!screenshot_path.empty())
         return run_screenshot(screenshot_path, screenshot_first_person,
                               screenshot_in_vehicle, screenshot_yaw, -0.12f,
-                              screenshot_drive);
+                              screenshot_drive, screenshot_dig);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
         return 1;
@@ -1456,7 +1498,7 @@ int main(int argc, char** argv) {
     // spawn layout rather than typed in, so moving the spawn cannot break it.
     //
     // forward = (sin yaw, 0, cos yaw); to look towards +X, yaw = +pi/2.
-    float camera_yaw = static_cast<float>(kPi) * 0.5f;
+    float camera_yaw = static_cast<float>(kPi) * 0.5f; // replaced below from the layout
     float camera_pitch = -0.08f;
     float accumulator = 0.0f;
     Uint64 previous = SDL_GetTicks();
@@ -1566,7 +1608,8 @@ int main(int argc, char** argv) {
         }
 
         settings_changed |= draw_app_ui(screen, options_return, options_tab, settings, audio,
-                                        window, renderer, challenge, pending_rebind, running);
+                                        window, renderer, challenge, pending_rebind, running,
+                                        camera_yaw, camera_pitch);
         if (settings_changed) save_player_settings(settings_path, settings);
         audio.set_gains(settings.master_volume, settings.music_volume, settings.effects_volume);
 
