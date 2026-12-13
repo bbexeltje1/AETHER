@@ -36,6 +36,16 @@ TEST_CASE("Bekker pressure increases with sinkage", "[game][soil]") {
     REQUIRE(deep > shallow);
 }
 
+TEST_CASE("Bekker pressure and inverse sinkage are consistent", "[game][soil]") {
+    const auto sand = soil_material_preset(SoilMaterialId::Sand);
+    const f32 expected_sinkage = 0.045f;
+    const f32 pressure = SoilPhysics::bekker_pressure_pa(
+        sand, 0.42f, expected_sinkage);
+    const f32 recovered = SoilPhysics::bekker_sinkage_for_pressure_m(
+        sand, 0.42f, pressure);
+    REQUIRE(recovered == Approx(expected_sinkage).margin(1e-5f));
+}
+
 TEST_CASE("Bekker pressure responds to contact width", "[game][soil]") {
     const auto loose = soil_material_preset(SoilMaterialId::LooseGround);
     const f32 narrow = SoilPhysics::bekker_pressure_pa(loose, 0.2f, 0.05f);

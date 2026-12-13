@@ -87,6 +87,9 @@ TEST_CASE("Jolt tracked vehicle uses independent left and right belts", "[physic
 
     for (u32 step = 0; step < 180; ++step) physics.step();
     const auto contact_states = tracked.wheel_states();
+    for (const TrackedWheelState& wheel : contact_states) {
+        CHECK(wheel.width == Approx(0.48f));
+    }
     const u32 contacting = static_cast<u32>(std::count_if(
         contact_states.begin(), contact_states.end(),
         [](const TrackedWheelState& wheel) { return wheel.in_contact; }));

@@ -1612,6 +1612,7 @@ struct TrackedVehicle::Impl {
     SurfaceGripProvider surface_grip_provider;
     std::vector<u32> wheel_sides;
     std::vector<f32> wheel_radii;
+    std::vector<f32> wheel_widths;
     f32 fixed_dt = 1.0f / 60.0f;
     WheelBroadPhaseFilter wheel_broad_phase_filter;
     WheelObjectLayerFilter wheel_object_layer_filter;
@@ -1702,6 +1703,7 @@ TrackedVehicle::TrackedVehicle(PhysicsWorld& world,
     }
 
     impl_->wheel_radii.reserve(definition.wheels.size());
+    impl_->wheel_widths.reserve(definition.wheels.size());
     for (const TrackedWheelConfig& wheel : definition.wheels) {
         if (!std::isfinite(wheel.radius) || !std::isfinite(wheel.width) ||
             wheel.radius <= 0.0f || wheel.width <= 0.0f ||
@@ -1733,6 +1735,7 @@ TrackedVehicle::TrackedVehicle(PhysicsWorld& world,
             wheel.attachment + Vec3(0.0f, -wheel.suspension_max_length, 0.0f));
         settings.mWheels.push_back(wheel_settings);
         impl_->wheel_radii.push_back(wheel.radius);
+        impl_->wheel_widths.push_back(wheel.width);
     }
 
     impl_->constraint = new JPH::VehicleConstraint(body_lock.GetBody(), settings);
@@ -1834,6 +1837,7 @@ std::vector<TrackedWheelState> TrackedVehicle::wheel_states() const {
         TrackedWheelState& state = states[index];
         state.track_side = impl_->wheel_sides[index];
         state.radius = impl_->wheel_radii[index];
+        state.width = impl_->wheel_widths[index];
         state.in_contact = wheel->HasContact();
         state.normal_force_newtons = wheel->GetSuspensionLambda() /
                                      std::max(impl_->fixed_dt, 1e-5f);

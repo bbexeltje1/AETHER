@@ -1,11 +1,13 @@
 #pragma once
 
 #include <Aether/Game/Terrain/DigScoopDumpLoop.h>
+#include <Aether/Game/Terrain/SoilPhysics.h>
 #include <Aether/Game/Terrain/TerrainPhysicsSync.h>
 #include <Aether/Physics/TrackedVehicle.h>
 
 #include <array>
 #include <memory>
+#include <unordered_map>
 
 namespace aether::game {
 
@@ -46,6 +48,9 @@ struct CrawlerExcavatorStep {
     f32 bucket_fill_m3 = 0.0f;
     f32 soil_resistance_newtons = 0.0f;
     u32 track_segments = 0;
+    u32 soil_contact_patches = 0;
+    f32 average_soil_sinkage_m = 0.0f;
+    f32 average_soil_shear_stress_pa = 0.0f;
     bool bucket_in_soil = false;
 };
 
@@ -129,6 +134,11 @@ private:
     f32 hydraulic_load_ = 0.0f;
     f32 last_bucket_angle_ = 0.0f;
     std::array<TrackPath, 2> track_paths_{};
+    /// One persistent SCM sample per terrain grid cell touched by a roller.
+    std::unordered_map<u64, SoilState> soil_cells_;
+    /// SCM shear envelope from the previous completed step; consumed by Jolt
+    /// when it combines wheel friction for the next step.
+    std::array<f32, 2> soil_grip_scale_{1.0f, 1.0f};
 };
 
 TrackedVehicleDefinition make_crawler_excavator_definition(BodyId chassis);

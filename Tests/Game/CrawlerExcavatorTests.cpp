@@ -41,10 +41,11 @@ TEST_CASE("Crawler excavator owns a tracked chassis and articulated Jolt arm",
     CHECK(machine.tracked_vehicle().wheel_states().size() == 10);
 
     constexpr f32 dt = 1.0f / 60.0f;
+    CrawlerExcavatorStep soil_step;
     for (u32 step = 0; step < 180; ++step) {
         machine.before_physics_step(dt);
         physics.step();
-        machine.after_physics_step(dt);
+        soil_step = machine.after_physics_step(dt);
     }
     const auto wheels = machine.tracked_vehicle().wheel_states();
     u32 left_contacts = 0;
@@ -56,6 +57,8 @@ TEST_CASE("Crawler excavator owns a tracked chassis and articulated Jolt arm",
     }
     CHECK(left_contacts >= 2);
     CHECK(right_contacts >= 2);
+    CHECK(soil_step.soil_contact_patches >= 4);
+    CHECK(soil_step.average_soil_sinkage_m > 0.0f);
 
     machine.set_drive_controls(TrackedVehicleControls{0.5f, 0.0f, 0.0f});
     const Vec3 start = physics.get_transform(machine.chassis()).position;

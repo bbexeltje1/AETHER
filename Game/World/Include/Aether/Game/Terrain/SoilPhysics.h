@@ -39,6 +39,10 @@ public:
     /// Returns zero for zero sinkage and NaN for invalid inputs/materials.
     static f32 bekker_pressure_pa(const SoilMaterialProperties& material,
                                   f32 contact_width_m, f32 sinkage_m);
+    /// Inverse Bekker law: estimates sinkage from measured normal pressure.
+    static f32 bekker_sinkage_for_pressure_m(const SoilMaterialProperties& material,
+                                             f32 contact_width_m,
+                                             f32 normal_pressure_pa);
 
     /// Mohr-Coulomb shear strength, with saturation-ready moisture weakening.
     static f32 mohr_coulomb_strength_pa(const SoilMaterialProperties& material,

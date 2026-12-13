@@ -61,6 +61,7 @@ struct TrackedWheelState {
     f32 angular_velocity = 0.0f;
     f32 longitudinal_slip = 0.0f;
     f32 radius = 0.0f;
+    f32 width = 0.0f;
 };
 
 /// Jolt-backed crawler drivetrain. It owns the VehicleConstraint and its step

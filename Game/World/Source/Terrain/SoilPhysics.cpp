@@ -49,6 +49,21 @@ f32 SoilPhysics::bekker_pressure_pa(const SoilMaterialProperties& m,
     return std::isfinite(pressure) ? pressure : invalid_value();
 }
 
+f32 SoilPhysics::bekker_sinkage_for_pressure_m(const SoilMaterialProperties& m,
+                                               f32 width, f32 pressure) {
+    if (!is_valid_soil_material(m) || !std::isfinite(width) ||
+        !std::isfinite(pressure) || width <= 0.0f || pressure < 0.0f) {
+        return invalid_value();
+    }
+    if (pressure == 0.0f) return 0.0f;
+    const f32 coefficient =
+        m.bekker_kc_pa_m_power_1_minus_n / width +
+        m.bekker_kphi_pa_per_m_power_n;
+    const f32 sinkage = std::pow(pressure / coefficient,
+                                 1.0f / m.bekker_exponent_n);
+    return std::isfinite(sinkage) ? sinkage : invalid_value();
+}
+
 f32 SoilPhysics::mohr_coulomb_strength_pa(const SoilMaterialProperties& m,
                                           f32 normal_pressure,
                                           f32 moisture) {

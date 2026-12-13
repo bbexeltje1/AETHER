@@ -19,6 +19,18 @@ f32 safe_command(f32 value) {
     return std::isfinite(value) ? std::clamp(value, -1.0f, 1.0f) : 0.0f;
 }
 
+SoilMaterialId soil_material_id(TerrainMaterial material) {
+    switch (material) {
+    case TerrainMaterial::Sand: return SoilMaterialId::Sand;
+    case TerrainMaterial::Compacted: return SoilMaterialId::CompactedSoil;
+    case TerrainMaterial::Rock: return SoilMaterialId::CompactedSoil;
+    case TerrainMaterial::LooseGround:
+    case TerrainMaterial::WetGround:
+    case TerrainMaterial::Water:
+    default: return SoilMaterialId::LooseGround;
+    }
+}
+
 Transform body_transform(const Vec3& position, const Quat& rotation) {
     Transform transform;
     transform.position = position;
@@ -130,7 +142,15 @@ bool CrawlerExcavator::create_assembly(const Vec3& chassis_position) {
     tracked_ = std::make_unique<TrackedVehicle>(
         physics_, make_crawler_excavator_definition(chassis_));
     if (!tracked_->valid()) return false;
-    tracked_->set_surface_grip_provider(make_terrain_surface_grip_provider(terrain_));
+    tracked_->set_surface_grip_provider(
+        [this](const Vec3& position, u32 side) {
+            SurfaceGrip grip = terrain_surface_grip(terrain_, position);
+            const f32 scale = side < soil_grip_scale_.size()
+                ? soil_grip_scale_[side] : 1.0f;
+            grip.longitudinal *= scale;
+            grip.lateral *= scale;
+            return grip;
+        });
 
     // The upper house sits on the chassis top plane. Its lower face meets the
     // undercarriage at the slew bearing without interpenetrating its collision
@@ -353,24 +373,121 @@ CrawlerExcavatorStep CrawlerExcavator::after_physics_step(f32 delta_seconds) {
 
 void CrawlerExcavator::update_track_deformation(CrawlerExcavatorStep& result) {
     const std::vector<TrackedWheelState> wheels = tracked_->wheel_states();
-    for (u32 side = 0; side < 2; ++side) {
-        Vec3 average{0.0f};
-        f32 load = 0.0f;
-        f32 slip = 0.0f;
-        u32 contacts = 0;
-        for (const TrackedWheelState& wheel : wheels) {
-            if (!wheel.in_contact || wheel.track_side != side) continue;
-            average += wheel.contact_position;
-            load += std::max(0.0f, wheel.normal_force_newtons);
-            slip += std::abs(wheel.longitudinal_slip);
-            ++contacts;
-        }
-        TrackPath& path = track_paths_[side];
-        if (contacts == 0) {
-            path.valid = false;
+    std::array<Vec3, 2> side_positions{};
+    std::array<f32, 2> side_sinkage{};
+    std::array<f32, 2> side_reference{};
+    std::array<f32, 2> side_shear_ratio{};
+    std::array<u32, 2> side_contacts{};
+
+    const f32 cell_size = terrain_.settings().cell_size;
+    for (const TrackedWheelState& wheel : wheels) {
+        if (!wheel.in_contact || wheel.track_side >= 2 ||
+            !terrain_.contains(wheel.contact_position.x, wheel.contact_position.z) ||
+            !(wheel.normal_force_newtons > 0.0f) ||
+            !(wheel.width > 0.0f) || !(wheel.radius > 0.0f)) {
             continue;
         }
-        average /= static_cast<f32>(contacts);
+
+        const u32 cell_x = static_cast<u32>(wheel.contact_position.x / cell_size);
+        const u32 cell_z = static_cast<u32>(wheel.contact_position.z / cell_size);
+        const u64 cell_key = (static_cast<u64>(cell_z) << 32u) | cell_x;
+        const TerrainMaterial terrain_material = terrain_.material_at_world(
+            wheel.contact_position.x, wheel.contact_position.z);
+        if (terrain_material == TerrainMaterial::Rock) continue;
+        const SoilMaterialId material_id = soil_material_id(terrain_material);
+        SoilMaterialProperties material = soil_material_preset(material_id);
+        const f32 soil_moisture = terrain_.moisture_at(
+            wheel.contact_position.x, wheel.contact_position.z);
+        const f32 surface_water = terrain_.water_depth_at(
+            wheel.contact_position.x, wheel.contact_position.z);
+        const f32 moisture = std::clamp(
+            std::max(soil_moisture, surface_water / kSaturationDepth), 0.0f, 1.0f);
+
+        auto [sample, inserted] = soil_cells_.try_emplace(
+            cell_key, SoilPhysics::make_state(material_id,
+                terrain_.height_at_world(wheel.contact_position)));
+        if (!inserted && sample->second.material_id != material_id) {
+            sample->second = SoilPhysics::make_state(
+                material_id, terrain_.height_at_world(wheel.contact_position));
+        }
+
+        // Estimate a circular roller contact patch, then iterate pressure and
+        // Bekker sinkage because the patch length grows with penetration.
+        f32 contact_length = 0.22f;
+        f32 sinkage = 0.0f;
+        f32 pressure = 0.0f;
+        for (u32 iteration = 0; iteration < 3; ++iteration) {
+            const f32 area = std::max(0.01f, wheel.width * contact_length);
+            pressure = wheel.normal_force_newtons / area;
+            sinkage = SoilPhysics::bekker_sinkage_for_pressure_m(
+                material, wheel.width, pressure);
+            if (!std::isfinite(sinkage)) {
+                sinkage = 0.0f;
+                break;
+            }
+            sinkage = std::clamp(sinkage, 0.0f, 0.16f);
+            const f32 chord_squared = std::max(
+                0.0f, 2.0f * wheel.radius * sinkage - sinkage * sinkage);
+            contact_length = std::clamp(
+                2.0f * std::sqrt(chord_squared), 0.08f, 0.65f);
+        }
+
+        SoilStepInput input;
+        input.fixed_step_seconds = physics_.fixed_timestep();
+        input.contact_width_m = wheel.width;
+        input.penetration_m = sinkage;
+        input.shear_velocity_m_per_s =
+            std::abs(wheel.longitudinal_slip) *
+            std::max(0.1f, std::abs(wheel.angular_velocity * wheel.radius));
+        input.compaction_effort = std::clamp(
+            wheel.normal_force_newtons / 25000.0f, 0.0f, 1.0f);
+        input.moisture_fraction = moisture;
+        if (!SoilPhysics::step(sample->second, material, input)) continue;
+
+        const f32 shear_cap = SoilPhysics::mohr_coulomb_strength_pa(
+            material, sample->second.normal_pressure_pa, moisture);
+        const f32 shear_ratio = shear_cap > 1.0f
+            ? std::clamp(sample->second.shear_stress_pa / shear_cap, 0.0f, 1.0f)
+            : 0.0f;
+        const u32 side = wheel.track_side;
+        side_positions[side] += wheel.contact_position;
+        side_sinkage[side] += sample->second.plastic_sinkage_m;
+        side_reference[side] += sample->second.initial_surface_m;
+        side_shear_ratio[side] += shear_ratio;
+        ++side_contacts[side];
+        ++result.soil_contact_patches;
+        result.average_soil_sinkage_m += sinkage;
+        result.average_soil_shear_stress_pa += sample->second.shear_stress_pa;
+    }
+
+    if (result.soil_contact_patches > 0) {
+        const f32 count = static_cast<f32>(result.soil_contact_patches);
+        result.average_soil_sinkage_m /= count;
+        result.average_soil_shear_stress_pa /= count;
+    }
+
+    bool terrain_changed = false;
+    for (u32 side = 0; side < 2; ++side) {
+        const u32 contacts = side_contacts[side];
+        if (contacts == 0) {
+            track_paths_[side].valid = false;
+            soil_grip_scale_[side] = 1.0f;
+            continue;
+        }
+
+        const f32 inverse_count = 1.0f / static_cast<f32>(contacts);
+        const Vec3 average = side_positions[side] * inverse_count;
+        const f32 depth = std::clamp(side_sinkage[side] * inverse_count,
+                                     0.0f, 0.12f);
+        const f32 reference = side_reference[side] * inverse_count;
+        const f32 shear_ratio = side_shear_ratio[side] * inverse_count;
+        // Jolt remains the only force solver. The SCM shear law modulates its
+        // existing friction limit for the next step; a small static floor avoids
+        // a zero-grip deadlock before shear displacement has accumulated.
+        soil_grip_scale_[side] = std::clamp(
+            0.20f + 0.80f * shear_ratio, 0.20f, 1.0f);
+
+        TrackPath& path = track_paths_[side];
         if (!path.valid) {
             path.last_position = average;
             path.valid = true;
@@ -380,18 +497,17 @@ void CrawlerExcavator::update_track_deformation(CrawlerExcavatorStep& result) {
             Vec2(path.last_position.x, path.last_position.z),
             Vec2(average.x, average.z));
         if (distance < 0.22f) continue;
-        const f32 average_load = load / static_cast<f32>(contacts);
-        const f32 average_slip = slip / static_cast<f32>(contacts);
-        const f32 depth = std::clamp(
-            0.008f * (average_load / 9000.0f) *
-                (1.0f + 0.45f * std::min(average_slip, 2.0f)),
-            0.002f, 0.035f);
-        const TerrainEditResult rut = terrain_.vehicle_track(
-            path.last_position, average, 0.66f, depth);
-        if (rut.applied) ++result.track_segments;
+        if (depth > 0.0005f) {
+            const TerrainEditResult rut = terrain_.vehicle_track(
+                path.last_position, average, 0.66f, depth, reference);
+            if (rut.applied) {
+                ++result.track_segments;
+                terrain_changed = true;
+            }
+        }
         path.last_position = average;
     }
-    if (result.track_segments > 0) terrain_sync_.synchronize_after_edits();
+    if (terrain_changed) terrain_sync_.synchronize_after_edits();
 }
 
 void CrawlerExcavator::update_bucket_soil(f32 delta_seconds,
