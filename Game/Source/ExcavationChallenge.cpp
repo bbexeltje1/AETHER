@@ -613,12 +613,14 @@ struct Challenge {
 
     void dump() {
         if (!in_vehicle() || !machine || !machine->valid()) return;
-        const Vec3 position = vehicle_position();
-        if (glm::distance(Vec2(position.x, position.z),
-                          Vec2(kDumpZone.x, kDumpZone.z)) > 8.0f) return;
+        const Transform bucket = machine->bucket_transform();
+        const Vec3 dump_position =
+            bucket.position + bucket.rotation * Vec3(0.0f, -0.10f, 0.85f);
         scooping = false;
         machine->set_scoop_active(false);
-        machine->request_dump(Vec3(kDumpZone.x, trench_height, kDumpZone.z));
+        // A sandbox has no delivery pad: release the payload where the bucket
+        // is actually positioned, so dumping is always available to the operator.
+        machine->request_dump(dump_position);
     }
 
     ExcavatorHydraulicControls arm_controls{};
@@ -942,7 +944,7 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
         rect(window_renderer, 20.0f, 144.0f, 268.0f, 16.0f, 12, 16, 18);
         SDL_RenderDebugText(window_renderer, 28.0f, 148.0f,
             challenge.bucket_fill() > 0.02f
-                ? "BUCKET LOADED - drive to the green zone and press Q"
+                ? "BUCKET LOADED - position bucket and press Q to dump"
                 : "LOWER BOOM (K), EXTEND STICK (J), HOLD SPACE TO CURL");
     }
     SDL_RenderDebugText(window_renderer, 28.0f, 91.0f,

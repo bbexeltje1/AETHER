@@ -38,6 +38,7 @@ enum class CollisionLayer : u8 {
     Vehicle = 3,    ///< Rover chassis and wheels.
     Sensor = 4,     ///< Trigger volumes, interaction probes.
     Debris = 5,     ///< Non-blocking clutter.
+    Tool = 6,       ///< Excavation tools cut terrain through gameplay contact, not rigid blocking.
 };
 
 /// Motion class of a body.

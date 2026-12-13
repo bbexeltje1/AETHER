@@ -83,6 +83,13 @@ struct AetherObjectLayerPairFilter final : JPH::ObjectLayerPairFilter {
         // Debris is intentionally non-blocking for the player to keep movement
         // predictable, but it still collides with the world and props.
         if ((a == 4 && b == 2) || (b == 4 && a == 2)) return false;
+        // Excavation tools need to cross the static heightfield boundary. Their
+        // bucket/teeth are resolved by the soil interaction layer; allowing a
+        // rigid terrain contact here prevents the cutting edge from ever entering
+        // the surface and makes the brush-based excavation path unreachable.
+        constexpr JPH::ObjectLayer kToolLayer = 7;
+        if ((a == kToolLayer && b == 0) || (b == kToolLayer && a == 0))
+            return false;
         return true;
     }
 };

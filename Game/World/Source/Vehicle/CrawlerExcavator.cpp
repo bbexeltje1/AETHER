@@ -227,6 +227,7 @@ bool CrawlerExcavator::create_assembly(const Vec3& chassis_position) {
         "crawler_excavator_bucket", bucket_center, bucket_rotation,
         CrawlerExcavatorSpec::kBucketHalfExtents,
         CrawlerExcavatorSpec::kBucketMassKg, 0.92f);
+    bucket.layer = CollisionLayer::Tool;
     bucket_ = physics_.create_body(bucket);
     if (bucket_ == kInvalidBodyId) return false;
     bucket_joint_ = physics_.create_hinged_tool(
@@ -572,7 +573,7 @@ void CrawlerExcavator::update_bucket_soil(f32 delta_seconds,
 
     const f32 bite_depth = std::clamp(
         std::min(depth, edge_speed * delta_seconds * 0.8f), 0.005f, 0.055f);
-    const DigOperationResult bite = payload_->scoop(edge, 0.43f, bite_depth);
+    const DigOperationResult bite = payload_->scoop(edge, 0.52f, bite_depth);
     result.excavated_volume_m3 += bite.transferred_to_bucket;
     result.soil_resistance_newtons = bite.resistive_force_newtons;
     if (bite.transferred_to_bucket > 0.0f) {
@@ -593,7 +594,9 @@ void CrawlerExcavator::reset_track_history() {
 Vec3 CrawlerExcavator::cutting_edge_position() const {
     if (bucket_ == kInvalidBodyId || !physics_.is_valid(bucket_)) return Vec3(0.0f);
     const Transform pose = physics_.get_transform(bucket_);
-    return pose.position + pose.rotation * Vec3(0.0f, -0.27f, CrawlerExcavatorSpec::kBucketHalfExtents.z);
+    // The cutting edge is the row of teeth at the bucket's front lower lip,
+    // not the bucket's centre or its rear face.
+    return pose.position + pose.rotation * Vec3(0.0f, -0.29f, 0.52f);
 }
 
 Transform CrawlerExcavator::bucket_transform() const {
