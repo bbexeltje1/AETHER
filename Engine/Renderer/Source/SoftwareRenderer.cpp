@@ -669,6 +669,14 @@ bool SoftwareRenderer::initialize(const RenderSettings& settings, std::string* e
         return false;
     }
     impl_->settings = settings;
+    // These controls are multiplied into per-pixel colour. A NaN would survive
+    // clamp/compare operations and reach float-to-byte packing, so reject it at
+    // the settings boundary and keep both shadow effects bounded.
+    impl_->settings.shadow_strength = std::isfinite(settings.shadow_strength)
+        ? std::clamp(settings.shadow_strength, 0.0f, 1.0f) : 0.0f;
+    impl_->settings.directional_shadow_strength =
+        std::isfinite(settings.directional_shadow_strength)
+            ? std::clamp(settings.directional_shadow_strength, 0.0f, 1.0f) : 0.0f;
     impl_->visible_items.reserve(1024);
     impl_->debug_lines.reserve(128);
     const u32 scale = std::max(1u, settings.supersample);

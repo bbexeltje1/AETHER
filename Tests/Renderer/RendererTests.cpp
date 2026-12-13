@@ -819,6 +819,46 @@ TEST_CASE("Camera-invisible scene instances still cast directional shadows", "[r
     CHECK(no_shadow_scene.framebuffer().pixels == no_shadow_baseline);
 }
 
+TEST_CASE("Non-finite shadow strengths safely disable their shadow passes",
+          "[render][shadow][settings]") {
+    MeshData box = unit_box_mesh();
+    RenderItem receiver;
+    receiver.mesh = &box;
+    receiver.transform.position = Vec3(0.0f, -0.1f, 0.0f);
+    receiver.transform.scale = Vec3(4.0f, 0.1f, 4.0f);
+    RenderItem visible_prop;
+    visible_prop.mesh = &box;
+    RenderItem hidden_caster;
+    hidden_caster.mesh = &box;
+    hidden_caster.visible = false;
+    hidden_caster.casts_shadow = true;
+    hidden_caster.transform.position = Vec3(0.0f, 1.25f, 0.0f);
+    hidden_caster.transform.scale = Vec3(0.35f);
+    const std::vector<RenderItem> items{receiver, visible_prop, hidden_caster};
+    CameraParams camera;
+    camera.position = Vec3(3.0f, 3.5f, 6.0f);
+    camera.target = Vec3(0.0f);
+    DirectionalLight light;
+    SkyLighting sky;
+    const auto render = [&](const RenderSettings& settings) {
+        SoftwareRenderer renderer;
+        std::string error;
+        REQUIRE(renderer.initialize(settings, &error));
+        renderer.render(camera, items, light, sky, FogSettings{}, camera.position);
+        return renderer.framebuffer().pixels;
+    };
+
+    RenderSettings baseline = small_settings(128, 96);
+    const std::vector<u8> unshadowed = render(baseline);
+    RenderSettings invalid_contact = baseline;
+    invalid_contact.shadow_strength = std::numeric_limits<f32>::quiet_NaN();
+    CHECK(render(invalid_contact) == unshadowed);
+    RenderSettings invalid_directional = baseline;
+    invalid_directional.directional_shadow_strength =
+        std::numeric_limits<f32>::quiet_NaN();
+    CHECK(render(invalid_directional) == unshadowed);
+}
+
 TEST_CASE("Directional shadows attenuate direct sun but preserve ambient fill",
           "[render][shadow]") {
     RenderSettings settings = small_settings(128, 96);
