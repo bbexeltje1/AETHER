@@ -661,3 +661,26 @@ climb delta-v against sqrt(2 g h) and its approach to escape speed, the 200 km L
 budget (climb ~1.98 km/s, orbital ~7.78 km/s), thrust burnout after exactly 60
 powered steps at 120 Hz, a powered ascent that exceeds 25 km and settles, and an
 unpowered copy of the same launch that does not.
+
+---
+
+## ADR-0029 — The lander integrator is verified by energy conservation
+
+**Decision.** The lander suite asserts that, with drag and thrust disabled,
+specific orbital energy `v^2/2 - mu/r` stays constant to better than 1e-5 relative
+over a 400 km fall and changes by less than 1e-7 of the initial value per step. A
+second case asserts a powered stage gains height while its unpowered copy can only
+fall.
+
+**Why.** Trajectory-shaped tests pass for an integrator that slowly pumps energy in
+or leaks it out; the failure only shows up as drift after minutes of play, which no
+short test would catch. Semi-implicit Euler is chosen precisely because it is
+symplectic and therefore energy-stable, so that claim should be measured rather than
+assumed. Measured drift is 9.3e-7 relative over 2 000 steps with a 3e-3 J/kg
+per-step bound, which is what the assertions encode.
+
+**Cost.** None at runtime; the test costs about 20 000 steps.
+
+**Tests.** `[energy]` in `PlanetLanderTests`: bound initial state, total relative
+drift under 1e-5, per-step change under 1e-7 of the initial energy; plus the
+powered/unpowered ascent pair.

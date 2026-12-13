@@ -313,3 +313,71 @@ TEST_CASE("Thrust is ignored once propellant runs out", "[world][lander][ascent]
     REQUIRE(state.propellant_remaining_s == Approx(0.0));
     REQUIRE_FALSE(state.thrusting);
 }
+
+TEST_CASE("Ballistic motion conserves orbital energy under the fixed step",
+          "[world][lander][energy]") {
+    // An integrator can pass every trajectory test and still pump energy into the
+    // system. Semi-implicit Euler is stable here only because it is symplectic, so
+    // this asserts the property directly: with no drag and no thrust, specific
+    // orbital energy must stay constant to well under 0.01% over a long fall.
+    const double mu = aether::world::gravity_parameter(9.81, kRadius);
+    REQUIRE(mu > 0.0);
+    const auto energy = [mu](const PlanetLanderState& state) {
+        return aether::world::specific_orbital_energy(glm::length(state.position_m),
+                                                      glm::length(state.velocity_m_s), mu);
+    };
+
+    const auto sampler = flat_sampler();
+    PlanetLanderSettings settings;
+    settings.drag_area_m2 = 0.0;   // no drag
+    settings.thrust_acceleration_m_s2 = 0.0;
+    settings.surface_gravity_m_s2 = 9.81;
+    PlanetLanderState state = falling_from(400'000.0);
+
+    const double initial = energy(state);
+    REQUIRE(initial < 0.0);       // bound orbit
+    double max_step_change = 0.0;
+    double previous = initial;
+    for (int i = 0; i < 20'000 && !state.resting; ++i) {
+        REQUIRE(step_planet_lander(state, settings, kRadius, vacuum(), 1.0 / 120.0, sampler));
+        const double current = energy(state);
+        if (i > 0) max_step_change = std::max(max_step_change, std::abs(current - previous));
+        previous = current;
+    }
+
+    // Total drift over a 400 km fall is a part-per-million; per step it is bounded.
+    const double relative_drift = std::abs(previous - initial) / std::abs(initial);
+    REQUIRE(relative_drift < 1e-5);
+    REQUIRE(max_step_change < std::abs(initial) * 1e-7);
+}
+
+TEST_CASE("An unpowered ascent cannot gain height, a powered one can",
+          "[world][lander][energy]") {
+    const auto sampler = flat_sampler();
+    const auto atmosphere = vacuum();
+    PlanetLanderSettings unpowered;
+    unpowered.drag_area_m2 = 0.0;
+    PlanetLanderSettings powered = unpowered;
+    powered.thrust_acceleration_m_s2 = 30.0;   // above local gravity
+    powered.propellant_burn_s = 3.0;
+
+    PlanetLanderState coast = falling_from(200.0);
+    PlanetLanderState climb = falling_from(200.0);
+    climb.propellant_remaining_s = powered.propellant_burn_s;
+    climb.thrust_direction = DVec3(0.0, 0.0, 1.0);
+
+    double coast_top = 0.0;
+    double climb_top = 0.0;
+    for (int i = 0; i < 720; ++i) {  // 6 s
+        REQUIRE(step_planet_lander(coast, unpowered, kRadius, atmosphere, 1.0 / 120.0,
+                                   sampler));
+        REQUIRE(step_planet_lander(climb, powered, kRadius, atmosphere, 1.0 / 120.0,
+                                   sampler));
+        coast_top = std::max(coast_top, glm::length(coast.position_m));
+        climb_top = std::max(climb_top, glm::length(climb.position_m));
+    }
+    // The unpowered copy only ever fell.
+    REQUIRE(coast_top <= kRadius + 200.0 + 1e-6);
+    // 3 s at 30 m/s^2 gross against ~9.8 m/s^2 of gravity is a large net climb.
+    REQUIRE(climb_top > kRadius + 200.0 + 50.0);
+}
