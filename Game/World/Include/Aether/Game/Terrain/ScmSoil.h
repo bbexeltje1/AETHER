@@ -12,6 +12,7 @@ namespace aether::game {
 
 /// Persistent state for one deformed SCM grid node. SI units.
 struct ScmNodeState {
+    SoilMaterialId material_id = SoilMaterialId::LooseGround;
     f32 initial_surface_m = 0.0f;
     f32 current_surface_m = 0.0f;
     Vec3 initial_normal{0.0f, 1.0f, 0.0f};
@@ -65,6 +66,9 @@ struct ScmContactPatch {
 /// Geometry queries remain outside this pure core; contact-patch geometry is built here.
 class ScmNodeSolver {
 public:
+    /// Inverse Chrono SCM Bekker law using perimeter/(2*area) patch correction.
+    static f32 bekker_sinkage_for_pressure_m(const SoilMaterialProperties& material,
+                                             f32 patch_oob_m_inv, f32 pressure_pa);
     /// Four-neighbour grouping followed by a 2D convex hull, matching Chrono SCM.
     /// Duplicate hit coordinates are ignored; output order is deterministic.
     static std::vector<ScmContactPatch> build_contact_patches(
@@ -89,6 +93,7 @@ public:
     const ScmNodeState* find(std::int32_t grid_x, std::int32_t grid_z) const;
     ScmNodeState* get_or_create(std::int32_t grid_x, std::int32_t grid_z,
                                 f32 initial_surface_m,
+                                SoilMaterialId material_id = SoilMaterialId::LooseGround,
                                 const Vec3& initial_normal = Vec3{0.0f, 1.0f, 0.0f});
     std::size_t node_count() const { return node_count_; }
     std::size_t tile_count() const { return tiles_.size(); }

@@ -26,6 +26,22 @@ bool finite_node(const ScmNodeState& n) {
 }
 } // namespace
 
+f32 ScmNodeSolver::bekker_sinkage_for_pressure_m(
+    const SoilMaterialProperties& material, f32 patch_oob, f32 pressure) {
+    if (!is_valid_soil_material(material) || !std::isfinite(patch_oob) ||
+        !std::isfinite(pressure) || patch_oob < 0.0f || pressure < 0.0f)
+        return std::numeric_limits<f32>::quiet_NaN();
+    if (pressure == 0.0f) return 0.0f;
+    const f32 coefficient = patch_oob * material.bekker_kc_pa_m_power_1_minus_n +
+                            material.bekker_kphi_pa_per_m_power_n;
+    if (!std::isfinite(coefficient) || coefficient <= 0.0f)
+        return std::numeric_limits<f32>::quiet_NaN();
+    const f32 sinkage = std::pow(pressure / coefficient,
+                                 1.0f / material.bekker_exponent_n);
+    return std::isfinite(sinkage) ? sinkage :
+        std::numeric_limits<f32>::quiet_NaN();
+}
+
 bool ScmNodeSolver::step(ScmNodeState& node, const SoilMaterialProperties& material,
                          const ScmContactInput& in, const Vec3& node_position_world,
                          ScmContactResult& result) {
@@ -292,7 +308,8 @@ const ScmNodeState* ScmSoilGrid::find(std::int32_t x, std::int32_t z) const {
     return it->second.occupied.test(index) ? &it->second.nodes[index] : nullptr;
 }
 ScmNodeState* ScmSoilGrid::get_or_create(std::int32_t x, std::int32_t z,
-                                         f32 initial_surface, const Vec3& initial_normal) {
+                                         f32 initial_surface, SoilMaterialId material_id,
+                                         const Vec3& initial_normal) {
     if (!is_valid() || !std::isfinite(initial_surface) || !finite_vec3(initial_normal))
         return nullptr;
     const f32 len_sq = glm::dot(initial_normal, initial_normal);
@@ -302,12 +319,15 @@ ScmNodeState* ScmSoilGrid::get_or_create(std::int32_t x, std::int32_t z,
     const auto index = local_index(x, z, tx, tz);
     if (!tile.occupied.test(index)) {
         ScmNodeState node;
+        node.material_id = material_id;
         node.initial_surface_m = initial_surface;
         node.current_surface_m = initial_surface;
         node.initial_normal = initial_normal / std::sqrt(len_sq);
         tile.nodes[index] = node;
         tile.occupied.set(index);
         ++node_count_;
+    } else {
+        tile.nodes[index].material_id = material_id;
     }
     return &tile.nodes[index];
 }
