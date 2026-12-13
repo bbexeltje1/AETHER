@@ -24,6 +24,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace aether::render {
 
@@ -82,6 +83,26 @@ Vec3 from_softgpu(const softgpu::VsOut<9>& value, usize offset) {
     return Vec3(value.attr[offset], value.attr[offset + 1], value.attr[offset + 2]);
 }
 
+// softgpu's exact upstream clipper uses float additions and subtractions for
+// plane distances and intersections. Keep each input component to a quarter of
+// FLT_MAX so all pairwise clip arithmetic remains finite without changing that
+// vendored implementation.
+constexpr f32 kMaxSoftgpuClipInput = std::numeric_limits<f32>::max() * 0.25f;
+
+bool safe_for_softgpu_clip(f32 value) {
+    return std::isfinite(value) && std::abs(value) <= kMaxSoftgpuClipInput;
+}
+
+bool safe_for_softgpu_clip(const Vec3& value) {
+    return safe_for_softgpu_clip(value.x) && safe_for_softgpu_clip(value.y) &&
+           safe_for_softgpu_clip(value.z);
+}
+
+bool safe_for_softgpu_clip(const Vec4& value) {
+    return safe_for_softgpu_clip(value.x) && safe_for_softgpu_clip(value.y) &&
+           safe_for_softgpu_clip(value.z) && safe_for_softgpu_clip(value.w);
+}
+
 /// Pack AETHER's complete varying set into the exact upstream softgpu vertex
 /// output, then unpack its exact clip_triangle result for the software pass.
 usize clip_camera_triangle(const std::array<ClipVertex, 3>& input,
@@ -89,9 +110,11 @@ usize clip_camera_triangle(const std::array<ClipVertex, 3>& input,
     softgpu::VsOut<9> upstream_input[3]{};
     softgpu::VsOut<9> upstream_output[softgpu::kMaxClipVerts]{};
     for (usize i = 0; i < input.size(); ++i) {
+        if (!safe_for_softgpu_clip(input[i].clip)) return 0;
         upstream_input[i].pos = to_softgpu(input[i].clip);
         const Vec3 attrs[] = {input[i].world, input[i].normal, input[i].color};
         for (usize group = 0; group < 3; ++group) {
+            if (!safe_for_softgpu_clip(attrs[group])) return 0;
             upstream_input[i].attr[group * 3] = attrs[group].x;
             upstream_input[i].attr[group * 3 + 1] = attrs[group].y;
             upstream_input[i].attr[group * 3 + 2] = attrs[group].z;
@@ -112,7 +135,10 @@ usize clip_shadow_triangle(const std::array<Vec4, 3>& input,
                            std::array<Vec4, kMaxClipVertices>& output) {
     softgpu::VsOut<0> upstream_input[3]{};
     softgpu::VsOut<0> upstream_output[softgpu::kMaxClipVerts]{};
-    for (usize i = 0; i < input.size(); ++i) upstream_input[i].pos = to_softgpu(input[i]);
+    for (usize i = 0; i < input.size(); ++i) {
+        if (!safe_for_softgpu_clip(input[i])) return 0;
+        upstream_input[i].pos = to_softgpu(input[i]);
+    }
     const int clipped_count = softgpu::clip_triangle<0>(upstream_input, upstream_output);
     for (int i = 0; i < clipped_count; ++i)
         output[static_cast<usize>(i)] = from_softgpu(upstream_output[i].pos);

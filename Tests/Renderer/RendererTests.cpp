@@ -274,6 +274,32 @@ TEST_CASE("Vendored softgpu clip_triangle passes its upstream clipping checks",
     }
 }
 
+TEST_CASE("Camera rasterizer rejects finite clip coordinates unsafe for upstream float math",
+          "[render][clipping][robustness]") {
+    MeshData mesh;
+    mesh.vertices.resize(3);
+    mesh.vertices[0].position = Vec3(2.0e38f, 0.0f, -2.0e38f);
+    mesh.vertices[1].position = Vec3(-3.0e38f, 0.0f, -1.0e38f);
+    mesh.vertices[2].position = Vec3(0.1f, 0.1f, -2.0f);
+    mesh.indices = {0, 1, 2};
+
+    SoftwareRenderer renderer;
+    std::string error;
+    REQUIRE(renderer.initialize(small_settings(64, 64), &error));
+    CameraParams camera;
+    camera.position = Vec3(0.0f);
+    camera.target = Vec3(0.0f, 0.0f, -1.0f);
+    camera.vertical_fov_degrees = 90.0f;
+    camera.aspect_ratio = 1.0f;
+    RenderItem item;
+    item.mesh = &mesh;  // no bounds: intentionally exercise the malformed-data guard
+    const DirectionalLight light;
+    const SkyLighting sky;
+    renderer.render(camera, {item}, light, sky, FogSettings{}, camera.position);
+    CHECK(renderer.stats().triangles_rasterized == 0);
+    CHECK(renderer.stats().pixels_shaded == 0);
+}
+
 TEST_CASE("Camera rasterizer clips triangles crossing the eye plane",
           "[render][clipping]") {
     SoftwareRenderer renderer;
