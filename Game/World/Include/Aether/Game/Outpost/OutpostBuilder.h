@@ -98,6 +98,25 @@ struct OutpostLayoutSettings {
     u32 scattered_debris = 8;
     /// Rover parked on the pad.
     bool spawn_rover = true;
+
+    /// Optional terrain height lookup, used to sit scattered props on the ground
+    /// instead of at `pad_height`.
+    ///
+    /// Everything else in the layout sits on the levelled pad, where one height is
+    /// correct by construction. The scatter ring reaches 34 m out, well past the
+    /// 14 m pad, and the dunes outside it rise and fall by metres - placing those
+    /// props at `pad_height` left roughly half of them floating in the air (visible
+    /// in `--render`, and they are only decorative, so nothing else noticed). The
+    /// builder takes a callback rather than the terrain itself to keep this module
+    /// free of a dependency on the terrain implementation.
+    f32 (*ground_height)(f32 x, f32 z, void* user) = nullptr;
+    void* ground_height_user = nullptr;
+
+    /// Height a scatter prop should stand on, falling back to the pad height when
+    /// no terrain lookup was supplied.
+    f32 scatter_ground_height(f32 x, f32 z) const {
+        return ground_height != nullptr ? ground_height(x, z, ground_height_user) : pad_height;
+    }
 };
 
 /// The complete outpost: placements plus the power network they belong to.

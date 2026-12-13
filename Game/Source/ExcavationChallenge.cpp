@@ -57,14 +57,28 @@ enum class RebindAction { None, Forward, Backward, Left, Right, Interact, Scoop,
 
 enum class OptionsReturn { MainMenu, Paused };
 
+/// Internal scene resolution. The software renderer draws into this and SDL blits
+/// it to the window, so it is the ceiling on visible detail no matter how large
+/// the window is. 1280x720 is the target for this phase; `--render-timing`
+/// reports what it costs.
+constexpr int kRenderWidth = 1280;
+constexpr int kRenderHeight = 720;
+
 struct PlayerSettings {
     float field_of_view = 70.0f;
     float mouse_sensitivity = 0.0025f;
     float master_volume = 0.8f;
     float music_volume = 0.55f;
     float effects_volume = 0.75f;
-    int width = 1120;
-    int height = 760;
+    int width = 1280;
+    int height = 720;
+    /// Internal scene resolution. The software renderer draws into this and SDL
+    /// blits the result to the window, so it is the ceiling on visible detail no
+    /// matter how large the window is. 1280x720 is the target; the lower preset is
+    /// for weak CPUs, because this renderer is purely pixel bound.
+    int render_width = kRenderWidth;
+    int render_height = kRenderHeight;
+    bool scaled_render = true;
     bool vsync = true;
     bool fullscreen = false;
     SDL_Scancode forward = SDL_SCANCODE_W;
@@ -90,6 +104,11 @@ PlayerSettings load_player_settings(const std::filesystem::path& path) {
     settings.effects_volume = std::clamp(config.get_f32("audio.effects", settings.effects_volume), 0.0f, 1.0f);
     settings.width = config.get_i32("video.width", settings.width);
     settings.height = config.get_i32("video.height", settings.height);
+    settings.render_width = std::clamp(config.get_i32("video.render_width", settings.render_width),
+                                       320, 3840);
+    settings.render_height = std::clamp(config.get_i32("video.render_height", settings.render_height),
+                                        180, 2160);
+    settings.scaled_render = config.get_bool("video.scaled_render", settings.scaled_render);
     settings.vsync = config.get_bool("video.vsync", settings.vsync);
     settings.fullscreen = config.get_bool("video.fullscreen", settings.fullscreen);
     settings.forward = static_cast<SDL_Scancode>(config.get_i32("controls.forward", settings.forward));
@@ -109,6 +128,9 @@ void save_player_settings(const std::filesystem::path& path, const PlayerSetting
     config.set_f64("video.fov", settings.field_of_view);
     config.set_f64("video.width", settings.width);
     config.set_f64("video.height", settings.height);
+    config.set_f64("video.render_width", settings.render_width);
+    config.set_f64("video.render_height", settings.render_height);
+    config.set_bool("video.scaled_render", settings.scaled_render);
     config.set_bool("video.vsync", settings.vsync);
     config.set_bool("video.fullscreen", settings.fullscreen);
     config.set_f64("input.mouse_sensitivity", settings.mouse_sensitivity);
@@ -193,8 +215,10 @@ struct Challenge {
         return terrain.contains(x, z) ? terrain.height_at_world(x, z) : trench_height;
     }
 
-    Challenge() : physics(make_physics_settings()), terrain(make_settings()),
-                  terrain_sync(terrain, physics) {
+    explicit Challenge(int render_width = kRenderWidth, int render_height = kRenderHeight)
+        : physics(make_physics_settings()), terrain(make_settings()),
+          terrain_sync(terrain, physics),
+          scene_width(std::max(64, render_width)), scene_height(std::max(64, render_height)) {
         terrain.generate_procedural();
         // The working area is levelled rather than assumed flat. With generated
         // hills a hard-coded y = 0 put the excavator inside a slope and the
@@ -229,6 +253,13 @@ struct Challenge {
         }
         terrain.flatten_area(layout.pad_center, 13.0f, 13.0f, layout.pad_height);
         layout.pad_height = terrain.height_at_world(kOutpost.x, kOutpost.z);
+        // Scattered props stand on the real ground. Without this the rock and debris
+        // ring (which reaches 34 m out, past the levelled pad) was placed at pad
+        // height and half of it floated above the dunes.
+        layout.ground_height = [](f32 x, f32 z, void* user) {
+            return static_cast<Terrain*>(user)->height_at_world(x, z);
+        };
+        layout.ground_height_user = &terrain;
         outpost = build_outpost(layout);
         // Give the settlement real collision before anything is spawned into it.
         //
@@ -312,8 +343,8 @@ struct Challenge {
 
     void initialize_scene() {
         RenderSettings settings;
-        settings.width = 800;
-        settings.height = 450;
+        settings.width = static_cast<u32>(scene_width);
+        settings.height = static_cast<u32>(scene_height);
         settings.supersample = 1;
         settings.exposure = 1.05f;
         std::string error;
@@ -484,7 +515,8 @@ struct Challenge {
                 camera.position.y = std::max(camera.position.y, floor);
             }
         }
-        camera.aspect_ratio = 800.0f / 450.0f;
+        camera.aspect_ratio = static_cast<f32>(scene_width) /
+                              static_cast<f32>(scene_height);
         camera.near_plane = 0.05f;
         camera.far_plane = 180.0f;
         return camera;
@@ -681,6 +713,11 @@ struct Challenge {
     /// Set while soil is being worked; cleared when the world has settled.
     f32 slumping_radius = kSlumpRadius;
     u32 slump_chunks_moved = 0;
+
+    /// Internal scene resolution. The software renderer is purely pixel bound, so
+    /// this is the single knob that trades image detail for frame time.
+    int scene_width = kRenderWidth;
+    int scene_height = kRenderHeight;
 
     void update(const Vec3& desired_velocity, const ViewAngles& view, float dt) {
         if (in_vehicle()) {
@@ -891,7 +928,8 @@ bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& o
             ImGui::TextWrapped("A remote outpost. A harsh world. Make the landing zone livable.");
             ImGui::Dummy(ImVec2(0.0f, 34.0f));
             if (menu_button("BEGIN EXCAVATION", audio, ImVec2(-1.0f, 56.0f))) {
-                challenge = std::make_unique<Challenge>();
+                challenge = std::make_unique<Challenge>(settings.render_width,
+                                                        settings.render_height);
                 // Point the camera down the level axis on the first frame. Derived
                 // from the layout, so moving the spawn cannot leave the player
                 // staring at a hillside with the whole level off to one side.
@@ -1468,8 +1506,9 @@ int run_gameplay_check() {
 /// so this reproduces the same frame the windowed loop draws - same camera, same
 /// instances, same HUD-free scene - and writes it to disk.
 int run_screenshot(const std::string& path, bool first_person, bool in_vehicle,
-                   f32 yaw, f32 pitch, f32 drive_seconds, f32 dig_seconds) {
-    Challenge challenge;
+                   f32 yaw, f32 pitch, f32 drive_seconds, f32 dig_seconds,
+                   int render_width = kRenderWidth, int render_height = kRenderHeight) {
+    Challenge challenge(render_width, render_height);
     if (in_vehicle) {
         challenge.physics.set_character_position(challenge.player->character(),
                                                 challenge.vehicle_position());
@@ -1587,6 +1626,8 @@ int main(int argc, char** argv) {
     f32 screenshot_yaw = 0.0f;
     f32 screenshot_drive = 0.0f;
     f32 screenshot_dig = 0.0f;
+    int render_width = kRenderWidth;
+    int render_height = kRenderHeight;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--gameplay-check") == 0) return run_gameplay_check();
         if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc)
@@ -1601,11 +1642,17 @@ int main(int argc, char** argv) {
             screenshot_drive = static_cast<f32>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--screenshot-dig") == 0 && i + 1 < argc)
             screenshot_dig = static_cast<f32>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--render-size") == 0 && i + 2 < argc) {
+            // Same clamp as `video.render_width/height`, so a benchmark cannot
+            // ask for a target the renderer would reject.
+            render_width = std::clamp(std::atoi(argv[++i]), 320, 3840);
+            render_height = std::clamp(std::atoi(argv[++i]), 180, 2160);
+        }
     }
     if (!screenshot_path.empty())
         return run_screenshot(screenshot_path, screenshot_first_person,
                               screenshot_in_vehicle, screenshot_yaw, -0.12f,
-                              screenshot_drive, screenshot_dig);
+                              screenshot_drive, screenshot_dig, render_width, render_height);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
         return 1;
@@ -1634,10 +1681,12 @@ int main(int argc, char** argv) {
     SDL_SetRenderVSync(renderer, settings.vsync ? 1 : 0);
     if (settings.fullscreen) SDL_SetWindowFullscreen(window, true);
 
-    constexpr int kRenderWidth = 800;
-    constexpr int kRenderHeight = 450;
+    // The scene is rendered at `render_width x render_height` and stretched over the
+    // window, so this is the resolution that costs frame time; the window size only
+    // sets how large it is displayed. Both default to 1280x720 and are editable as
+    // `video.render_*` in settings.json.
     SDL_Texture* frame_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
-        SDL_TEXTUREACCESS_STREAMING, kRenderWidth, kRenderHeight);
+        SDL_TEXTUREACCESS_STREAMING, settings.render_width, settings.render_height);
     if (frame_texture == nullptr) {
         std::fprintf(stderr, "SDL frame texture failed: %s\n", SDL_GetError());
         SDL_DestroyRenderer(renderer);

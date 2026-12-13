@@ -299,18 +299,21 @@ Outpost build_outpost(const OutpostLayoutSettings& settings) {
     }
 
     // -- scattered props -----------------------------------------------------
+    // Scattered props follow the terrain, not the pad: the ring reaches 34 m out
+    // and the dunes there are metres above or below the levelled pad.
     const auto random_pad_position = [&](f32 radius) {
         const f32 angle = rng.range(0.0f, 6.2831853f);
         const f32 distance = rng.range(radius * 0.45f, radius);
-        return Vec3(pad.x + std::cos(angle) * distance, ground,
-                    pad.z + std::sin(angle) * distance);
+        const f32 x = pad.x + std::cos(angle) * distance;
+        const f32 z = pad.z + std::sin(angle) * distance;
+        return Vec3(x, settings.scatter_ground_height(x, z), z);
     };
 
     for (u32 i = 0; i < settings.scattered_crates; ++i) {
         Transform transform;
         const Vec3 position = random_pad_position(20.0f);
         const f32 size = rng.range(0.4f, 0.75f);
-        transform.position = Vec3(position.x, ground + size, position.z);
+        transform.position = Vec3(position.x, position.y + size, position.z);
         transform.rotation =
             glm::angleAxis(rng.range(0.0f, 6.2831853f), Vec3(0.0f, 1.0f, 0.0f));
         place(PropKind::Crate, transform, box_collision(Vec3(size)), Vec4(0.72f, 0.62f, 0.38f, 1.0f),
@@ -319,7 +322,7 @@ Outpost build_outpost(const OutpostLayoutSettings& settings) {
     for (u32 i = 0; i < 2; ++i) {
         Transform transform;
         const Vec3 position = random_pad_position(24.0f);
-        transform.position = Vec3(position.x, ground, position.z);
+        transform.position = Vec3(position.x, position.y, position.z);
         transform.rotation = glm::angleAxis(rng.range(0.0f, 3.14f), Vec3(0.0f, 1.0f, 0.0f));
         place(PropKind::Container, transform, box_collision(Vec3(1.2f, 1.2f, 3.0f)),
               i == 0 ? Vec4(0.55f, 0.62f, 0.52f, 1.0f) : Vec4(0.62f, 0.48f, 0.40f, 1.0f),
@@ -329,7 +332,7 @@ Outpost build_outpost(const OutpostLayoutSettings& settings) {
         Transform transform;
         const Vec3 position = random_pad_position(34.0f);
         const f32 size = rng.range(0.3f, 1.4f);
-        transform.position = Vec3(position.x, ground + size * 0.3f, position.z);
+        transform.position = Vec3(position.x, position.y + size * 0.3f, position.z);
         transform.rotation =
             glm::angleAxis(rng.range(0.0f, 6.2831853f), Vec3(0.0f, 1.0f, 0.0f));
         PropCollision collision;
@@ -341,7 +344,7 @@ Outpost build_outpost(const OutpostLayoutSettings& settings) {
     for (u32 i = 0; i < settings.scattered_debris; ++i) {
         Transform transform;
         const Vec3 position = random_pad_position(28.0f);
-        transform.position = Vec3(position.x, ground + 0.02f, position.z);
+        transform.position = Vec3(position.x, position.y + 0.02f, position.z);
         transform.rotation =
             glm::angleAxis(rng.range(0.0f, 6.2831853f), Vec3(0.0f, 1.0f, 0.0f));
         PropCollision collision;
@@ -349,6 +352,26 @@ Outpost build_outpost(const OutpostLayoutSettings& settings) {
         collision.half_extents = Vec3(0.2f);
         place(PropKind::Debris, transform, collision, Vec4(0.42f, 0.38f, 0.34f, 1.0f),
               kInvalidNode, "debris_" + std::to_string(i));
+    }
+
+    // Everything in the layout except the scatter ring sits on the levelled pad,
+    // where a single height is correct by construction. The ring reaches 34 m out,
+    // so it follows the terrain through `ground_height`; count how much of it would
+    // have been misplaced if the caller did not supply one, because the failure is
+    // silent (props floating above the dunes) and only shows up in a rendered frame.
+    u32 outside_pad = 0;
+    for (const OutpostPlacement& placement : outpost.placements) {
+        if (placement.kind != PropKind::Rock && placement.kind != PropKind::Debris &&
+            placement.kind != PropKind::Crate) {
+            continue;
+        }
+        const Vec3& p = placement.transform.position;
+        if (std::abs(p.x - pad.x) > 14.0f || std::abs(p.z - pad.z) > 14.0f) ++outside_pad;
+    }
+    if (settings.ground_height == nullptr && outside_pad > 0) {
+        AETHER_WARN("outpost") << outside_pad << " scattered props are outside the levelled "
+                               << "pad and no ground_height lookup was supplied; they sit at "
+                               << "pad height and may float or sink";
     }
 
     AETHER_INFO("outpost") << "built " << outpost.placements.size() << " placements, "

@@ -38,6 +38,52 @@ usize count_kind(const Outpost& outpost, PropKind kind) {
 
 }  // namespace
 
+TEST_CASE("Scattered props follow the terrain instead of the pad height",
+          "[game][outpost][layout]") {
+    // The scatter ring reaches 34 m out while the pad is levelled to 13-20 m, so
+    // placing props at pad height left roughly half of them floating above (or
+    // buried in) the dunes. Every numeric check still passed - the layout was
+    // valid - and the fault only showed up in a rendered frame, so pin it here.
+    OutpostLayoutSettings layout = small_layout();
+    layout.scattered_rocks = 12;
+    layout.scattered_crates = 8;
+    layout.scattered_debris = 8;
+
+    // A dune profile that rises with distance from the pad: anything placed at pad
+    // height instead of on the ground ends up far below the dune top.
+    const auto dune = [](f32 x, f32 z, void* user) {
+        const f32 radius = std::sqrt(x * x + z * z);
+        return *static_cast<const f32*>(user) + radius * 0.25f;
+    };
+    f32 base = 0.0f;
+    OutpostLayoutSettings on_terrain = layout;
+    on_terrain.ground_height = dune;
+    on_terrain.ground_height_user = &base;
+
+    const Outpost flat = build_outpost(layout);
+    const Outpost grounded = build_outpost(on_terrain);
+    REQUIRE(flat.placements.size() == grounded.placements.size());
+
+    const auto is_scatter = [](PropKind kind) {
+        return kind == PropKind::Rock || kind == PropKind::Debris || kind == PropKind::Crate;
+    };
+
+    // Without a lookup the props are all at pad height, whatever the terrain says.
+    for (const OutpostPlacement& placement : flat.placements) {
+        if (!is_scatter(placement.kind)) continue;
+        REQUIRE(std::abs(placement.transform.position.y) < 1.5f);
+    }
+
+    // With one, each prop is on its own dune height. Rocks are sunk slightly and
+    // crates raised by their half-size, so the tolerance covers the offsets.
+    for (const OutpostPlacement& placement : grounded.placements) {
+        if (!is_scatter(placement.kind)) continue;
+        const Vec3& p = placement.transform.position;
+        const f32 radius = std::sqrt(p.x * p.x + p.z * p.z);
+        REQUIRE(p.y == Approx(radius * 0.25f).margin(1.5f));
+    }
+}
+
 TEST_CASE("Prop kinds round trip through their names", "[game][outpost]") {
     for (int i = 0; i <= static_cast<int>(PropKind::LandingPad); ++i) {
         const auto kind = static_cast<PropKind>(i);

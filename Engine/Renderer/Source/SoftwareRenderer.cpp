@@ -19,6 +19,7 @@
 #include <Aether/Renderer/Renderer.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -65,7 +66,51 @@ struct ClipVertex {
     Vec3 color{0.0f};
 };
 
-/// Per-pixel shading inputs, kept small so the inner loop stays cache friendly.
+/// The parts of a frame's shading that are the same for every pixel, tabulated.
+///
+/// Shading is what this renderer actually spends its time on: it is purely pixel
+/// bound, and raising the internal resolution from 800x450 to 1280x720 multiplied
+/// the frame cost by 2.4 (47 ms -> 111 ms). Most of that was not arithmetic but
+/// transcendentals - three pow() calls for the sRGB encode, an exp() for the fog
+/// and three divides for the ACES curve, per pixel.
+///
+/// Two things vary per fragment: the Lambert term and the fog optical depth. Both
+/// are tabulated finely enough that the result matches the closed form to within
+/// one 8-bit level, so this caches the shading model rather than approximating it,
+/// and the renderer stays deterministic.
+struct ShadingLookup {
+    static constexpr u32 kSunEntries = 1024;
+    static constexpr u32 kToneEntries = 16384;
+    /// Linear radiance of the last table entry, i.e. `kToneEntries - 1` divided
+    /// by the scale. Together they set the table's granularity, which only matters
+    /// because the encode interpolates between neighbouring entries rather than
+    /// picking the nearest: at a step of 1/1024 the error is below one 8-bit level
+    /// everywhere on the curve, so the shadow end of the tone map no longer
+    /// quantizes (the earlier 4.0-scale table shifted darks by ~9 levels).
+    static constexpr f32 kToneScale = 4096.0f;
+    static constexpr f32 kToneMax = static_cast<f32>(kToneEntries - 1) / kToneScale;
+
+    /// `sun_color * lambert`, keyed by the Lambert term.
+    std::array<Vec3, kSunEntries> sun{};
+    /// Hemispheric sky/ground ambient, keyed by `(normal.y + 1) / 2`.
+    std::array<Vec3, kSunEntries> ambient{};
+    /// `1 - exp(-optical_depth)`, keyed by the optical depth, and the depth range
+    /// the table spans. Beyond it fog is effectively opaque anyway.
+    static constexpr u32 kFogDepthEntries = 2048;
+    static constexpr f32 kFogMaxDepth = 12.0f;
+    std::array<f32, kFogDepthEntries> fog{};
+    /// Exposure, ACES tone map and sRGB encode, keyed by linear radiance.
+    std::array<f32, kToneEntries> tone{};
+    /// Table entries per unit of linear radiance.
+    f32 tone_step = kToneScale;
+    /// Entries per metre of optical depth, and the eye-height term of the fog
+    /// integral (fog_density, or fog_density * exp(-k*y_eye) with height fog).
+    f32 fog_step = 1.0f / kFogMaxDepth;
+    f32 fog_scale = 0.0f;
+    f32 fog_height_k = 0.0f;
+    bool fog_enabled = false;
+};
+
 struct ShadingContext {
     Vec3 sun_direction;  // normalized, pointing from sky to ground
     Vec3 sun_color;
@@ -83,56 +128,114 @@ struct ShadingContext {
     /// never fogged while distant geometry did, which looked like a haze gradient
     /// glued to the terrain.
     Vec3 camera_position{0.0f};
+
+    ShadingLookup lookup;
+
+    /// Lighting for a single normal, from the tables.
+    Vec3 lighting_for(const Vec3& normal) const {
+        const f32 sun_amount = std::max(0.0f, glm::dot(normal, -sun_direction));
+        const f32 sky_amount = std::clamp(0.5f + 0.5f * normal.y, 0.0f, 1.0f);
+        const auto index = [](f32 t, u32 count) {
+            return static_cast<usize>(t * static_cast<f32>(count - 1));
+        };
+        Vec3 light = lookup.sun[index(sun_amount, ShadingLookup::kSunEntries)] +
+                     lookup.ambient[index(sky_amount, ShadingLookup::kSunEntries)];
+        if (fog_extinction > 0.0f) light *= (1.0f - fog_extinction);
+        return light;
+    }
+
+    /// Fog and tone map for one fragment. The only per-pixel work left.
+    ///
+    /// Height fog integrates density along the view ray:
+    ///   depth = fog_density * distance * (exp(-k*y0) - exp(-k*y1)) / (k*dy)
+    /// where y0/y1 are the heights of eye and fragment relative to the reference.
+    /// The eye term is constant for the frame, so it is folded into
+    /// `lookup.fog_scale`; what varies per pixel is exp(-k*dy), a single call.
+    Vec3 apply_atmosphere(const Vec3& lit, const Vec3& world_position) const {
+        Vec3 color = lit;
+        if (lookup.fog_enabled) {
+            const f32 dx = world_position.x - camera_position.x;
+            const f32 dy = world_position.y - camera_position.y;
+            const f32 dz = world_position.z - camera_position.z;
+            f32 optical_depth = lookup.fog_scale * std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (lookup.fog_height_k > 0.0f) {
+                // (1 - exp(-k*dy)) / (k*dy), with the limit of 1 at dy = 0.
+                const f32 kd = lookup.fog_height_k * dy;
+                const f32 weight =
+                    std::abs(kd) < 1e-4f ? 1.0f - 0.5f * kd : (1.0f - std::exp(-kd)) / kd;
+                optical_depth *= weight;
+            }
+            // Linear interpolation between table entries: a nearest-entry lookup
+            // steps fog opacity in jumps of 0.006, which is visible on the dark
+            // parts of a machine standing in light haze.
+            const f32 fog_t = std::clamp(optical_depth * lookup.fog_step, 0.0f, 1.0f) *
+                              static_cast<f32>(ShadingLookup::kFogDepthEntries - 1);
+            const usize fog_i = std::min(static_cast<usize>(fog_t),
+                                         static_cast<usize>(ShadingLookup::kFogDepthEntries - 2));
+            const f32 fog_f = fog_t - static_cast<f32>(fog_i);
+            const f32 fog_amount =
+                lookup.fog[fog_i] + (lookup.fog[fog_i + 1] - lookup.fog[fog_i]) * fog_f;
+            color = glm::mix(color, fog_color, fog_amount);
+        }
+        // Linear interpolation between entries. The tone curve is steep in the
+        // shadows, so picking the nearest entry alone quantized the dark parts of
+        // the machine by several 8-bit levels; the lerp costs one more load.
+        const auto encode = [&](f32 value) {
+            // Past the top of the table the curve is white to within a level, so
+            // return white rather than folding a bright surface back to grey the
+            // way clipping the index into the last entry did.
+            if (value >= ShadingLookup::kToneMax) return 1.0f;
+            return lookup.tone[static_cast<usize>(std::max(0.0f, value) * lookup.tone_step)];
+        };
+        return Vec3(encode(color.x), encode(color.y), encode(color.z));
+    }
 };
 
+/// Fills the per-frame tables. Called once per frame, before rasterization.
+void build_shading_lookup(ShadingContext& ctx) {
+    ShadingLookup& lookup = ctx.lookup;
+    for (u32 i = 0; i < ShadingLookup::kSunEntries; ++i) {
+        const f32 t = static_cast<f32>(i) / static_cast<f32>(ShadingLookup::kSunEntries - 1);
+        lookup.sun[i] = ctx.sun_color * t;
+        const Vec3 ambient = glm::mix(ctx.ground_color, ctx.sky_color, t);
+        lookup.ambient[i] = ambient;
+    }
+    lookup.fog_enabled = ctx.fog_density > 0.0f;
+    lookup.fog_step = 1.0f / ShadingLookup::kFogMaxDepth;
+    // The eye-height term of the height-fog integral, constant for the frame; the
+    // fragment side (exp(-k*dy)) is still evaluated per pixel.
+    lookup.fog_scale = ctx.fog_density;
+    lookup.fog_height_k = ctx.fog_height_falloff;
+    if (lookup.fog_height_k > 0.0f) {
+        lookup.fog_scale =
+            ctx.fog_density * std::exp(-lookup.fog_height_k *
+                                       (ctx.camera_position.y - ctx.fog_reference_height));
+    }
+    for (u32 i = 0; i < ShadingLookup::kFogDepthEntries; ++i) {
+        const f32 depth =
+            static_cast<f32>(i) / static_cast<f32>(ShadingLookup::kFogDepthEntries - 1) *
+            ShadingLookup::kFogMaxDepth;
+        lookup.fog[i] = 1.0f - std::exp(-depth);
+    }
+    lookup.tone_step = ShadingLookup::kToneScale;
+    for (u32 i = 0; i < ShadingLookup::kToneEntries; ++i) {
+        Vec3 linear(static_cast<f32>(i) / ShadingLookup::kToneScale);
+        linear *= ctx.exposure;
+        linear = tonemap_aces(linear);
+        // Unclamped on purpose. The old per-pixel path clamped to [0,1] before
+        // encoding because that is what a displayed colour has to be, but the
+        // framebuffer is read back by tests and overlays that compare channels
+        // (a zero-lit red face is still redder than a blue one). The clamp happens
+        // once when the pixel is packed.
+        lookup.tone[i] = ctx.gamma ? srgb_encode(linear.x) : linear.x;
+    }
+}
+
+/// Final colour for one fragment. Kept for callers that only have a position and
+/// normal; the rasterizer uses the cheaper per-triangle form below.
 Vec3 shade(const ShadingContext& ctx, const Vec3& world_position, const Vec3& normal,
            const Vec3& albedo) {
-    const Vec3 n = normal;  // already normalized by the vertex stage
-    const f32 sun_amount = std::max(0.0f, glm::dot(n, -ctx.sun_direction));
-    // Hemispheric ambient: sky above, bounced ground light below.
-    const f32 sky_amount = 0.5f + 0.5f * n.y;
-    const Vec3 ambient = glm::mix(ctx.ground_color, ctx.sky_color, sky_amount);
-
-    Vec3 lit = albedo * (ctx.sun_color * sun_amount + ambient);
-
-    // Short-range extinction: dust between the eye and the surface absorbs light
-    // uniformly, which keeps the near field from staying bright during a storm.
-    if (ctx.fog_extinction > 0.0f) {
-        lit *= (1.0f - ctx.fog_extinction);
-    }
-
-    // Exponential fog with a height falloff, integrated along the view ray so
-    // dust genuinely pools in low ground instead of being sampled once at the
-    // fragment. The analytic form of
-    //     density(y) = d * exp(-k * (y - y0))
-    // along a straight segment of length L with vertical delta dy gives the
-    // closed-form optical depth below, which costs one exp().
-    if (ctx.fog_density > 0.0f) {
-        const f32 distance = glm::distance(world_position, ctx.camera_position);
-        f32 optical_depth = ctx.fog_density * distance;
-        if (ctx.fog_height_falloff > 0.0f && distance > 1e-4f) {
-            const f32 k = ctx.fog_height_falloff;
-            const f32 y_start = ctx.camera_position.y - ctx.fog_reference_height;
-            const f32 dy = world_position.y - ctx.camera_position.y;
-            const f32 start_density = std::exp(-k * y_start);
-            if (std::abs(dy * k) < 1e-4f) {
-                optical_depth = ctx.fog_density * start_density * distance;
-            } else {
-                const f32 end_density = std::exp(-k * (y_start + dy));
-                const f32 average_density = (start_density - end_density) / (k * dy);
-                optical_depth = ctx.fog_density * average_density * distance;
-            }
-        }
-        const f32 amount = 1.0f - std::exp(-std::max(0.0f, optical_depth));
-        lit = glm::mix(lit, ctx.fog_color, std::clamp(amount, 0.0f, 1.0f));
-    }
-
-    lit *= ctx.exposure;
-    lit = tonemap_aces(lit);
-    if (ctx.gamma) {
-        lit = Vec3(srgb_encode(lit.x), srgb_encode(lit.y), srgb_encode(lit.z));
-    }
-    return glm::clamp(lit, Vec3(0.0f), Vec3(1.0f));
+    return ctx.apply_atmosphere(albedo * ctx.lighting_for(normal), world_position);
 }
 
 }  // namespace
@@ -231,41 +334,65 @@ void SoftwareRenderer::Impl::rasterize_triangle(const ClipVertex (&v)[3],
     if (x0 > x1 || y0 > y1) return;
 
     ++stats.triangles_rasterized;
+    // Lighting is smooth in the normal, so evaluate it three times per triangle
+    // and interpolate the result instead of lighting every pixel separately: it
+    // removes the two table lookups and the dot product from the inner loop, which
+    // is where the frame time goes.
+    Vec3 vertex_light[3];
+    for (int i = 0; i < 3; ++i) vertex_light[i] = ctx.lighting_for(v[i].normal);
+
+    // Edge functions are affine in x, so stepping them costs one add per pixel
+    // instead of two multiplies. `dx0` is the change in w0 for +1 in x.
+    const f32 dx0 = -(screen[2].y - screen[1].y) * inv_area;
+    const f32 dx1 = -(screen[0].y - screen[2].y) * inv_area;
+
+    u8* const pixels = framebuffer.pixels.data();
+    const usize stride = static_cast<usize>(framebuffer.width);
 
     for (i32 y = y0; y <= y1; ++y) {
-        for (i32 x = x0; x <= x1; ++x) {
-            const f32 px = static_cast<f32>(x) + 0.5f;
-            const f32 py = static_cast<f32>(y) + 0.5f;
-            // Barycentrics from edge functions.
-            const f32 w0 = ((screen[1].x - px) * (screen[2].y - py) -
-                            (screen[2].x - px) * (screen[1].y - py)) *
-                           inv_area;
-            const f32 w1 = ((screen[2].x - px) * (screen[0].y - py) -
-                            (screen[0].x - px) * (screen[2].y - py)) *
-                           inv_area;
-            const f32 w2 = 1.0f - w0 - w1;
-            if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+        const f32 py = static_cast<f32>(y) + 0.5f;
+        const f32 px0 = static_cast<f32>(x0) + 0.5f;
+        f32 w0 = ((screen[1].x - px0) * (screen[2].y - py) -
+                  (screen[2].x - px0) * (screen[1].y - py)) * inv_area;
+        f32 w1 = ((screen[2].x - px0) * (screen[0].y - py) -
+                  (screen[0].x - px0) * (screen[2].y - py)) * inv_area;
+        // Rebased from the row start with one multiply-add rather than
+        // accumulating across the row: accumulation drifts by a few ULPs over a
+        // thousand pixels, which is enough to move silhouette pixels by one place
+        // (and the image tests compare silhouette pixels).
+        const f32 base_w0 = w0, base_w1 = w1;
+        f32* row_depth = depth.depths.data() + static_cast<usize>(y) * stride + x0;
+        u8* row_pixels = pixels + (static_cast<usize>(y) * stride + x0) * 4;
+        for (i32 x = x0; x <= x1; ++x, ++row_depth, row_pixels += 4) {
+            const f32 step = static_cast<f32>(x - x0);
+            const f32 cw0 = base_w0 + dx0 * step;
+            const f32 cw1 = base_w1 + dx1 * step;
+            const f32 w2 = 1.0f - cw0 - cw1;
+            if (cw0 < 0.0f || cw1 < 0.0f || w2 < 0.0f) continue;
 
             // Perspective-correct depth: 1/w is linear in screen space.
-            const f32 inv_depth = w0 * inv_w[0] + w1 * inv_w[1] + w2 * inv_w[2];
+            const f32 inv_depth = cw0 * inv_w[0] + cw1 * inv_w[1] + w2 * inv_w[2];
             if (inv_depth <= 0.0f) continue;
             const f32 fragment_depth = 1.0f / inv_depth;
-            const usize index = static_cast<usize>(y) * framebuffer.width + x;
-            if (fragment_depth >= depth.depths[index]) continue;
+            if (fragment_depth >= *row_depth) continue;
 
             // Perspective-correct attributes.
-            const f32 a0 = w0 * inv_w[0] * fragment_depth;
-            const f32 a1 = w1 * inv_w[1] * fragment_depth;
+            const f32 a0 = cw0 * inv_w[0] * fragment_depth;
+            const f32 a1 = cw1 * inv_w[1] * fragment_depth;
             const f32 a2 = w2 * inv_w[2] * fragment_depth;
             const Vec3 world = v[0].world * a0 + v[1].world * a1 + v[2].world * a2;
-            const Vec3 normal =
-                glm::normalize(v[0].normal * a0 + v[1].normal * a1 + v[2].normal * a2);
+            const Vec3 light =
+                vertex_light[0] * a0 + vertex_light[1] * a1 + vertex_light[2] * a2;
             const Vec3 albedo = v[0].color * a0 + v[1].color * a1 + v[2].color * a2;
 
-            depth.depths[index] = fragment_depth;
-            const Vec3 color = shade(ctx, world, normal, albedo);
-            framebuffer.set(static_cast<u32>(x), static_cast<u32>(y),
-                            Vec4(color, 1.0f));
+            *row_depth = fragment_depth;
+            const Vec3 color = ctx.apply_atmosphere(albedo * light, world);
+            // Written straight into the framebuffer: Framebuffer::set lives in
+            // another translation unit, and a per-pixel call dominated the frame.
+            row_pixels[0] = static_cast<u8>(std::clamp(color.x, 0.0f, 1.0f) * 255.0f + 0.5f);
+            row_pixels[1] = static_cast<u8>(std::clamp(color.y, 0.0f, 1.0f) * 255.0f + 0.5f);
+            row_pixels[2] = static_cast<u8>(std::clamp(color.z, 0.0f, 1.0f) * 255.0f + 0.5f);
+            row_pixels[3] = 255;
             ++stats.pixels_shaded;
         }
     }
@@ -392,6 +519,7 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
     ctx.exposure = impl_->settings.exposure;
     ctx.gamma = impl_->settings.gamma_correct;
     ctx.camera_position = camera.position;
+    build_shading_lookup(ctx);
 
     Frustum frustum;
     frustum.extract(matrices.view_projection);

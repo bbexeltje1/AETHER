@@ -316,6 +316,10 @@ struct WorldBundle {
         layout.pad_height = terrain.flatten_area(layout.pad_center, 26.0f, 26.0f, 0.0f);
         terrain.smooth_area(layout.pad_center, 52.0f, 0.7f);
         terrain.flatten_area(layout.pad_center, 20.0f, 20.0f, layout.pad_height);
+        layout.ground_height = [](f32 x, f32 z, void* user) {
+            return static_cast<Terrain*>(user)->height_at_world(x, z);
+        };
+        layout.ground_height_user = &terrain;
         outpost = build_outpost(layout);
     }
 };

@@ -43,10 +43,23 @@ exist anywhere** — nothing consumes them.
 
 ## 3. Renderers: two incompatible paths
 
-**CPU (what gaming uses).** `Engine/Renderer/Source/SoftwareRenderer.cpp` (505 lines), driven by
-`SceneRenderer.cpp` (190). Types `SceneInstance`, `TerrainDraw`, `CameraParams`, `MeshHandle` live in
-`Engine/Renderer/Include/Aether/Renderer/SceneRenderer.h`. The game renders 800x450 and blits it to an
-SDL texture (`ExcavationChallenge.cpp:327`). Measured: **41-50 ms/frame (~20-24 fps ceiling)**.
+**CPU (what gaming uses).** `Engine/Renderer/Source/SoftwareRenderer.cpp`, driven by
+`SceneRenderer.cpp`. Types `SceneInstance`, `TerrainDraw`, `CameraParams`, `MeshHandle` live in
+`Engine/Renderer/Include/Aether/Renderer/SceneRenderer.h`. The game renders an internal
+1280x720 scene (`kRenderWidth/Height`, overridable through `video.render_width/height` in
+`settings.json` or `--render-size W H`) and blits it to an SDL texture scaled over the window.
+
+**Measured (this machine, terrain + 58 instances):**
+
+| Resolution | Before | Now |
+|---|---|---|
+| 800x450 | 46.8 ms | **26 ms** |
+| 1280x720 | 110.9 ms | **60 ms** |
+
+The gain is from tabulating the shading model once per frame (Lambert sun, hemispheric ambient, fog
+optical depth, exposure + ACES + sRGB) and interpolating lighting across each triangle instead of
+recomputing it per pixel. Rasterization is still 100% of frame time and still purely pixel bound, so
+resolution is the remaining dial; a Vulkan backend is the only way past it.
 
 **Vulkan (prototype).** `Engine/Renderer/Source/Vulkan/VulkanBootstrap.cpp` (1051 lines). Its entry point
 is `run_vulkan_window(...)` in `VulkanBootstrap.h`, and its entire vocabulary is terrain:

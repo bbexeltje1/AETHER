@@ -116,6 +116,16 @@ toggles third-person follow and first-person views; mouse motion looks around. T
 first-person view hides the player body (or excavator shell while seated), while the
 third-person camera follows the active actor and shortens against raycast obstacles.
 The renderer reports its per-frame scene render time in the HUD. This is a functional
-prototype path; the CPU software renderer is deliberately retained for compatibility
-and should be profiled before raising resolution or draw distance. Terrain and
-payload transfer still use AETHER's existing systems.
+prototype path; the CPU software renderer is deliberately retained for compatibility.
+It is purely pixel bound, so the internal resolution is the dial that matters: the
+scene renders at 1280x720 by default (**~60 ms/frame** on the development machine,
+down from 111 ms before the shading model was tabulated per frame) and stays well
+under that at 800x450 (**~26 ms**). Both are configurable - `video.render_width` /
+`video.render_height` in `settings.json`, or `--render-size W H` for the headless
+screenshot path - and the window size only changes how the finished frame is scaled.
+Terrain and payload transfer still use AETHER's existing systems.
+
+`AetherExcavationChallenge --screenshot PATH [--render-size 1280 720]
+[--screenshot-in-vehicle] [--screenshot-dig SECONDS] [--screenshot-yaw RADIANS]`
+writes the frame the windowed loop draws, which is how the scene is checked visually
+in an environment without a display.
