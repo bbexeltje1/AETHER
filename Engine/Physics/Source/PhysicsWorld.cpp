@@ -1674,6 +1674,11 @@ TrackedVehicle::TrackedVehicle(PhysicsWorld& world,
         std::max(definition.engine_min_rpm + 50.0f, definition.engine_max_rpm * 0.42f);
     controller_settings->mTransmission.mClutchStrength = 14.0f;
 
+    // VehicleConstraint owns the selected controller through this Ref. Without
+    // assigning the tracked settings, Jolt constructs its default controller,
+    // while AETHER later treats it as TrackedVehicleController (undefined behavior).
+    settings.mController = controller_settings;
+
     auto configure_track = [&](JPH::ETrackSide side,
                                const std::vector<u32>& wheel_indices,
                                u32 driven_wheel) -> bool {
