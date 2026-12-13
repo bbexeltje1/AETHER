@@ -8,6 +8,8 @@
 #include <Aether/Game/Terrain/ScmSoil.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <utility>
 
 namespace aether::game {
 namespace {
@@ -143,6 +145,115 @@ bool ScmNodeSolver::step(ScmNodeState& node, const SoilMaterialProperties& mater
     result.force_world = force;
     result.torque_about_com_world = torque;
     return true;
+}
+
+
+std::vector<ScmContactPatch> ScmNodeSolver::build_contact_patches(
+    const std::vector<ScmGridCoord>& hit_nodes, f32 spacing) {
+    std::vector<ScmContactPatch> patches;
+    if (hit_nodes.empty() || !std::isfinite(spacing) || spacing <= 0.0f)
+        return patches;
+
+    std::vector<ScmGridCoord> coords = hit_nodes;
+    const auto coord_less = [](const ScmGridCoord& a, const ScmGridCoord& b) {
+        return a.z < b.z || (a.z == b.z && a.x < b.x);
+    };
+    std::sort(coords.begin(), coords.end(), coord_less);
+    coords.erase(std::unique(coords.begin(), coords.end()), coords.end());
+
+    const auto key = [](std::int32_t x, std::int32_t z) {
+        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+               static_cast<std::uint32_t>(z);
+    };
+    std::unordered_map<std::uint64_t, std::size_t> lookup;
+    lookup.reserve(coords.size());
+    for (std::size_t i = 0; i < coords.size(); ++i)
+        lookup.emplace(key(coords[i].x, coords[i].z), i);
+
+    std::vector<std::uint8_t> visited(coords.size(), 0);
+    std::vector<std::size_t> queue;
+    queue.reserve(coords.size());
+
+    struct Point { double x; double z; };
+    const auto cross = [](const Point& a, const Point& b, const Point& c) {
+        return (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+    };
+
+    for (std::size_t seed = 0; seed < coords.size(); ++seed) {
+        if (visited[seed]) continue;
+        ScmContactPatch patch;
+        queue.clear();
+        queue.push_back(seed);
+        visited[seed] = 1;
+
+        for (std::size_t head = 0; head < queue.size(); ++head) {
+            const ScmGridCoord current = coords[queue[head]];
+            patch.nodes.push_back(current);
+            constexpr std::int32_t offsets[4][2] = {
+                {-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+            for (const auto& offset : offsets) {
+                const std::int64_t nx = static_cast<std::int64_t>(current.x) + offset[0];
+                const std::int64_t nz = static_cast<std::int64_t>(current.z) + offset[1];
+                if (nx < std::numeric_limits<std::int32_t>::min() ||
+                    nx > std::numeric_limits<std::int32_t>::max() ||
+                    nz < std::numeric_limits<std::int32_t>::min() ||
+                    nz > std::numeric_limits<std::int32_t>::max())
+                    continue;
+                const auto it = lookup.find(key(static_cast<std::int32_t>(nx),
+                                                 static_cast<std::int32_t>(nz)));
+                if (it == lookup.end() || visited[it->second]) continue;
+                visited[it->second] = 1;
+                queue.push_back(it->second);
+            }
+        }
+
+        std::vector<Point> points;
+        points.reserve(patch.nodes.size());
+        for (const ScmGridCoord& node : patch.nodes)
+            points.push_back({static_cast<double>(node.x) * spacing,
+                              static_cast<double>(node.z) * spacing});
+        std::sort(points.begin(), points.end(), [](const Point& a, const Point& b) {
+            return a.x < b.x || (a.x == b.x && a.z < b.z);
+        });
+
+        std::vector<Point> hull(points.size() * 2);
+        std::size_t hull_size = 0;
+        for (const Point& point : points) {
+            while (hull_size >= 2 &&
+                   cross(hull[hull_size - 2], hull[hull_size - 1], point) <= 0.0)
+                --hull_size;
+            hull[hull_size++] = point;
+        }
+        const std::size_t upper_start = hull_size + 1;
+        for (std::size_t i = points.size(); i > 1; --i) {
+            const Point& point = points[i - 2];
+            while (hull_size >= upper_start &&
+                   cross(hull[hull_size - 2], hull[hull_size - 1], point) <= 0.0)
+                --hull_size;
+            hull[hull_size++] = point;
+        }
+        if (hull_size > 1) --hull_size;
+
+        double twice_area = 0.0;
+        double perimeter = 0.0;
+        if (hull_size >= 2) {
+            for (std::size_t i = 0; i < hull_size; ++i) {
+                const Point& a = hull[i];
+                const Point& b = hull[(i + 1) % hull_size];
+                twice_area += a.x * b.z - b.x * a.z;
+                const double dx = b.x - a.x;
+                const double dz = b.z - a.z;
+                perimeter += std::sqrt(dx * dx + dz * dz);
+            }
+        }
+        const double area = std::abs(twice_area) * 0.5;
+        patch.area_m2 = static_cast<f32>(area);
+        patch.perimeter_m = static_cast<f32>(perimeter);
+        if (area >= 1.0e-6)
+            patch.oob_m_inv = static_cast<f32>(perimeter / (2.0 * area));
+        patches.push_back(std::move(patch));
+    }
+    return patches;
 }
 
 ScmSoilGrid::ScmSoilGrid(f32 spacing) : grid_spacing_m_(spacing) {
