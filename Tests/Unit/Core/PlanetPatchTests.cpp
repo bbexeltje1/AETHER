@@ -376,3 +376,65 @@ TEST_CASE("Geomorph carries a parent-scale normal so lighting does not pop",
     }
     REQUIRE(differing > patch.vertices.size() / 2);
 }
+
+TEST_CASE("The geomorph normal blend stays unit length and outward at every weight",
+          "[world][terrain][lod][morph]") {
+    // CPU replica of the blend in PlanetTerrain.vert: mix(local_normal,
+    // parent_normal, weight) then normalise. The shader itself cannot be executed in
+    // this environment (no Vulkan ICD), so this pins the arithmetic it performs on
+    // exactly the data the CPU produces. A NaN here would render as a black or
+    // garbage pixel that is very hard to attribute on a real GPU.
+    PlanetTerrainSettings settings;
+    settings.radius_m = 6'371'000.0;
+    settings.relief_m = 8'848.0;
+    settings.seed = 0x60E5ULL;
+    const auto key = ChunkKey::make(0x60E5ULL, CubeFace::PositiveZ, 5, 11, 7);
+    REQUIRE(key);
+    PlanetPatch patch;
+    REQUIRE(PlanetPatchBuilder::build(settings, *key, 16, patch));
+
+    const auto blend = [](const aether::DVec3& detail, const aether::DVec3& parent,
+                          double weight) {
+        const aether::DVec3 mixed = detail + (parent - detail) * weight;
+        const double length_squared = glm::dot(mixed, mixed);
+        // The shader's guard: fall back rather than normalise a collapsed vector.
+        return length_squared > 1e-12 ? mixed / std::sqrt(length_squared)
+                                      : glm::normalize(detail);
+    };
+
+    aether::usize checked = 0;
+    for (const double weight : {0.0, 0.25, 0.5, 0.75, 1.0}) {
+        for (const auto& vertex : patch.vertices) {
+            if (vertex.water > 0.5f) continue;  // ocean normals are radial by design
+            const aether::DVec3 morphed =
+                blend(vertex.normal, vertex.parent_normal, weight);
+            REQUIRE(std::isfinite(morphed.x));
+            REQUIRE(std::isfinite(morphed.y));
+            REQUIRE(std::isfinite(morphed.z));
+            REQUIRE(std::abs(glm::length(morphed) - 1.0) < 1e-9);
+            // Never flips to the far hemisphere mid-transition.
+            REQUIRE(glm::dot(morphed, glm::normalize(vertex.direction)) > 0.5);
+            ++checked;
+        }
+    }
+    REQUIRE(checked > 1000);
+
+    // Ends match their sources exactly, so weight 0 and weight 1 are the two LODs.
+    for (const auto& vertex : patch.vertices) {
+        if (vertex.water > 0.5f) continue;
+        const aether::DVec3 detail =
+            blend(vertex.normal, vertex.parent_normal, 0.0);
+        const aether::DVec3 parent =
+            blend(vertex.normal, vertex.parent_normal, 1.0);
+        REQUIRE(glm::dot(detail, glm::normalize(vertex.normal)) > 1.0 - 1e-9);
+        REQUIRE(glm::dot(parent, glm::normalize(vertex.parent_normal)) > 1.0 - 1e-9);
+    }
+
+    // Degenerate input: opposing normals collapse the blend, and the guard must
+    // return a usable normal instead of NaN.
+    const aether::DVec3 fallback = blend(aether::DVec3(0.0, 0.0, 1.0),
+                                        aether::DVec3(0.0, 0.0, -1.0), 0.5);
+    REQUIRE(std::isfinite(fallback.x));
+    REQUIRE(std::isfinite(fallback.y));
+    REQUIRE(std::isfinite(fallback.z));
+}

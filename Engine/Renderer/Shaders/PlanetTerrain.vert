@@ -47,7 +47,17 @@ void main() {
     // Blend the shading normal the same way the geometry is blended. Positions alone
     // morph, so without this the lighting pops at an LOD transition: the shape slides
     // smoothly while the normals snap between two sampling scales.
-    const vec3 morphed_normal = normalize(mix(local_normal, parent_normal, morph_weight));
+    //
+    // The two normals are both outward-facing, so they cannot cancel; normalising the
+    // blend is therefore safe. A degenerate vertex would still produce NaN here and
+    // render as a black or garbage pixel, so fall back to the detail normal whenever
+    // the blend collapses. This guard has never been exercised on screen - there is no
+    // Vulkan ICD in the verification environment - but it costs one dot product.
+    const vec3 blended_normal = mix(local_normal, parent_normal, morph_weight);
+    const float blended_length_squared = dot(blended_normal, blended_normal);
+    const vec3 morphed_normal = blended_length_squared > 1.0e-12
+        ? blended_normal * inversesqrt(blended_length_squared)
+        : normalize(local_normal);
     world_normal = normalize(rotate_by_quaternion(frame.body_rotation_xyzw, morphed_normal));
     direction = normalize(rotate_by_quaternion(frame.body_rotation_xyzw, terrain_direction));
     normalized_height = terrain_height_normalized;

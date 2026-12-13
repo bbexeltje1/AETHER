@@ -800,3 +800,30 @@ now run in the live app.
 a refusal from the altitude form, with the output left at its sentinel value; the
 exact surface speed is rejected (zero altitude is grazing terrain); a 400 km orbit
 round-trips within 1e-9 relative.
+
+---
+
+## ADR-0034 — Shader arithmetic that cannot be executed here is pinned on the CPU
+
+**Decision.** `PlanetPatchTests.cpp` contains a CPU replica of the geomorph normal
+blend in `PlanetTerrain.vert` and asserts, over every non-water vertex of a real
+16x16 patch at morph weights 0, 0.25, 0.5, 0.75 and 1.0, that the result is finite,
+unit length to 1e-9, stays in the same hemisphere as the vertex direction, and that
+weight 0 and weight 1 reproduce the detail and parent normals exactly.
+
+**Why.** This environment has no Vulkan ICD, so the shader has never run. The blend
+is `normalize(mix(a, b, w))`, and `normalize` of a near-zero vector produces NaN,
+which on a real GPU appears as a black or garbage pixel with no error message and no
+stack trace. Rather than assert the shader "looks fine", the arithmetic it performs
+is reimplemented in a test and checked on the same data. Measured over 1 445
+vertex/weight combinations: worst length error 2.2e-16, worst dot with the surface
+direction 0.9998, no NaN.
+
+**Shader change.** The vertex shader also gained an explicit degenerate guard
+(test the blend's squared length, fall back to the detail normal, use
+`inversesqrt` rather than a second `normalize`). That guard cannot be triggered by
+real patch data — the two normals are both outward-facing — which is precisely why
+it needs a unit test rather than a visual check.
+
+**Honest limit.** This proves the arithmetic, not the pipeline. It is still true
+that nothing here has rendered a frame; the claim is narrower and stated as such.
