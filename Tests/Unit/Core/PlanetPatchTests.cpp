@@ -173,3 +173,25 @@ TEST_CASE("Invalid biome settings reject a patch without touching output",
     REQUIRE_FALSE(PlanetPatchBuilder::build(geometry, *key, 8, output, true, &invalid));
     REQUIRE(output.resolution == 33);
 }
+
+TEST_CASE("Adjacent square patches share analytic edge normals",
+          "[world][terrain][normals]") {
+    PlanetTerrainSettings settings;
+    settings.seed = 0x5EED51DEULL;
+    const auto left_key = ChunkKey::make(1, CubeFace::PositiveZ, 2, 1, 1);
+    const auto right_key = ChunkKey::make(1, CubeFace::PositiveZ, 2, 2, 1);
+    REQUIRE(left_key);
+    REQUIRE(right_key);
+    PlanetPatch left;
+    PlanetPatch right;
+    REQUIRE(PlanetPatchBuilder::build(settings, *left_key, 16, left));
+    REQUIRE(PlanetPatchBuilder::build(settings, *right_key, 16, right));
+    for (aether::u32 row = 0; row <= 16; ++row) {
+        const auto& a = left.vertices[row * 17 + 16].normal;
+        const auto& b = right.vertices[row * 17].normal;
+        REQUIRE(a.x == b.x);
+        REQUIRE(a.y == b.y);
+        REQUIRE(a.z == b.z);
+        REQUIRE(std::abs(glm::length(a) - 1.0) < 1e-12);
+    }
+}

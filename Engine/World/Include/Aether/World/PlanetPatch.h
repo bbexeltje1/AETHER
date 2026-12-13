@@ -108,7 +108,34 @@ public:
                 append_outward_triangle(patch, a, d, c);
             }
         }
-        calculate_vertex_normals(patch);
+        // Analytic normals from the same surface function are continuous across
+        // patch and cube-face boundaries. Triangle-area normals only see one
+        // patch and create a visible lighting seam at shared edges.
+        const f64 tile_count_f = static_cast<f64>(u64{1} << key.level);
+        const f64 cell_angle = 1.7 / (tile_count_f * static_cast<f64>(resolution));
+        const f64 normal_epsilon = std::max(1e-7, cell_angle * 0.5);
+        const f64 normal_radius = biome != nullptr ? biome->settings().radius_m
+                                                   : settings.radius_m;
+        const auto height_at = [&](const DVec3& direction, f64& height) -> bool {
+            if (biome != nullptr) {
+                PlanetTerrainBiomeSample sample;
+                if (!biome->sample_surface(direction, sample)) return false;
+                height = sample.height_m;
+                return true;
+            }
+            return terrain.sample_height(direction, height);
+        };
+        bool analytic_ok = true;
+        for (PlanetPatchVertex& vertex : patch.vertices) {
+            DVec3 normal;
+            if (!analytic_normal(vertex.direction, normal_radius, normal_epsilon,
+                                 height_at, normal)) {
+                analytic_ok = false;
+                break;
+            }
+            vertex.normal = normal;
+        }
+        if (!analytic_ok) calculate_vertex_normals(patch);
         if (add_skirts) {
             PlanetTerrainSettings skirt_settings = settings;
             if (biome != nullptr) {
@@ -122,6 +149,45 @@ public:
     }
 
 private:
+    /// Central-difference normal of the radial height field at `direction`.
+    /// Sampling the same deterministic function on both sides of an edge makes
+    /// the result independent of which patch owns the vertex.
+    template <typename HeightFn>
+    static bool analytic_normal(const DVec3& direction, f64 radius, f64 epsilon,
+                                HeightFn&& height_at, DVec3& out_normal) {
+        const DVec3 up = glm::normalize(direction);
+        if (!std::isfinite(up.x) || !std::isfinite(up.y) || !std::isfinite(up.z) ||
+            !(radius > 0.0) || !(epsilon > 0.0)) {
+            return false;
+        }
+        const DVec3 reference = std::abs(up.y) < 0.95 ? DVec3(0.0, 1.0, 0.0)
+                                                       : DVec3(1.0, 0.0, 0.0);
+        const DVec3 east = glm::normalize(glm::cross(reference, up));
+        const DVec3 north = glm::normalize(glm::cross(up, east));
+        const DVec3 east_direction = glm::normalize(up + east * epsilon);
+        const DVec3 west_direction = glm::normalize(up - east * epsilon);
+        const DVec3 north_direction = glm::normalize(up + north * epsilon);
+        const DVec3 south_direction = glm::normalize(up - north * epsilon);
+
+        f64 h_east = 0.0;
+        f64 h_west = 0.0;
+        f64 h_north = 0.0;
+        f64 h_south = 0.0;
+        if (!height_at(east_direction, h_east) || !height_at(west_direction, h_west) ||
+            !height_at(north_direction, h_north) || !height_at(south_direction, h_south)) {
+            return false;
+        }
+        const f64 scale = 2.0 * epsilon * radius;
+        const f64 dh_de = (h_east - h_west) / scale;
+        const f64 dh_dn = (h_north - h_south) / scale;
+        if (!std::isfinite(dh_de) || !std::isfinite(dh_dn)) return false;
+        const DVec3 normal = up - east * dh_de - north * dh_dn;
+        const f64 length = glm::length(normal);
+        if (!(length > 1e-12) || !std::isfinite(length)) return false;
+        out_normal = normal / length;
+        return true;
+    }
+
     static void append_skirts(PlanetPatch& patch, const PlanetTerrainSettings& settings) {
         const u32 resolution = patch.resolution;
         const u32 side = resolution + 1;

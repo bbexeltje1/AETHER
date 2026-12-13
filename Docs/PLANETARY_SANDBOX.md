@@ -47,7 +47,7 @@ The renderer must progress from a verified SDL3/Vulkan window and minimal mesh t
 ### Current implementation status
 
 - **Gate 1 — Implemented, runtime verification pending:** an optional `AetherPlanetaryGame` target creates an SDL3 window, Vulkan instance/device/swapchain, VMA allocator, volk loader, and Dear ImGui overlay. Shaders compile through a CMake/glslang target. The target is opt-in (`AETHER_BUILD_PLANETARY_APP=ON`) so headless builds keep working. Real GPU/driver evidence still has to be recorded on Windows and Linux.
-- **Gate 2 — Foundation complete:** `WorldPosition`, `FloatingOrigin`, `DVec3`/`DQuat`/`DTransform`, `LocalFrame`, `CelestialSystem`, stable body/chunk ids, deterministic noise, a bounded prioritized chunk queue, and a cancellation-aware planet streamer exist with 119 core test cases. `PhysicsWorld::shift_world` rebases Jolt bodies and hinge anchors without activating sleeping bodies. The general worker queue is still FIFO internally; the streaming queue on top of it is bounded and prioritized.
+- **Gate 2 — Foundation complete:** `WorldPosition`, `FloatingOrigin`, `DVec3`/`DQuat`/`DTransform`, `LocalFrame`, `CelestialSystem`, stable body/chunk ids, deterministic noise, a bounded prioritized chunk queue, and a cancellation-aware planet streamer exist with 120 core test cases. `PhysicsWorld::shift_world` rebases Jolt bodies and hinge anchors without activating sleeping bodies. The general worker queue is still FIFO internally; the streaming queue on top of it is bounded and prioritized.
 - **Gate 3 — First GPU slice implemented:** deterministic cube-sphere patches render with camera-relative transforms, per-body double-precision positions and quaternion rotation, view-dependent LOD with optional frustum/horizon culling and hysteresis, a procedural star/sun sky, dynamic sun direction, and separate planet/moon patch caches. Patches also carry sampled biome albedo/roughness/water, so climate and material transitions are visible without texture assets. The render pass still has no depth attachment, so terrain is painter-sorted far-to-near; atmosphere, clouds, shadows, and GPU-driven vegetation are not implemented.
 - **Gates 4–8 — Not started:** no hybrid editable volumes, spacecraft loop, new mining/building game systems, or planetary persistence have been implemented.
 
@@ -134,6 +134,10 @@ The current code path, from authoritative state to pixels, is:
 8. `PhysicsWorld::shift_world` and `LocalFrame` are the local-physics bridge. A
    moon trip reuses the same `relative_position` + rebase path; it does not load a
    new scene.
+
+**Cost note:** analytic normals need four extra height samples per vertex. A
+level-0 64x64 patch with skirts builds in 5.8 ms on one core; higher LODs have far
+fewer vertices, so the startup root set remains around 70 ms.
 
 **Known limits in this slice:** the sandbox render pass has no depth attachment
 (painter order only), terrain generation is CPU-side, and planetary atmosphere/

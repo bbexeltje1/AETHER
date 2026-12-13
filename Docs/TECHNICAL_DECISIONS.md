@@ -331,3 +331,26 @@ hard-coded into the renderer.
 
 **Tests.** `CelestialCameraTests` cover identity, translation, body spin,
 round-trip, forward-vector rotation and invalid-input preservation.
+
+---
+
+## ADR-0019 — Terrain normals come from the height field, not patch triangles
+
+**Decision.** `PlanetPatchBuilder` central-differences the same deterministic
+surface function used for positions, in a per-vertex east/north tangent basis, and
+normalizes the resulting normal. Triangle-area normals remain only as a fallback
+if a sample is invalid.
+
+**Why.** Mesh normals only see one patch. A vertex on a shared edge therefore gets
+different lighting from its neighbour patch, and cube-face seams show the same
+discontinuity. Because both patches evaluate the same directions and epsilon, the
+analytic normal is bit-identical across a seam without a neighbour cache or a
+second pass.
+
+**Cost.** Four extra height samples per vertex (5.8 ms for a 64x64 patch with
+skirts; higher LODs are much cheaper). Normals across different LOD levels still
+differ because epsilon follows cell size; a geomorph or shared normal cache would
+be needed to hide that transition.
+
+**Tests.** `PlanetPatchTests` asserts exactly equal normals along a shared edge. 
+
