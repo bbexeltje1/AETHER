@@ -38,7 +38,8 @@ TEST_CASE("Procedural character rig keeps articulated body visible in first pers
     CHECK_FALSE(first_person[2].visible);
     CHECK(first_person[2].casts_shadow);
     CHECK(std::all_of(first_person.begin(), first_person.end(), [](const SceneInstance& instance) {
-        return instance.mesh != kInvalidMesh && instance.transform.is_finite_transform();
+        return instance.mesh != kInvalidMesh && instance.transform.is_finite_transform() &&
+               instance.casts_shadow;
     }));
     CharacterCamera first_person_camera;
     const CameraParams body_camera = first_person_camera.update(
@@ -63,6 +64,9 @@ TEST_CASE("Procedural character rig keeps articulated body visible in first pers
     third_person.reserve(CharacterRig::kPartCount);
     rig.append_instances(third_person, false);
     CHECK(third_person.size() == CharacterRig::kPartCount);
+    CHECK(std::all_of(third_person.begin(), third_person.end(), [](const SceneInstance& instance) {
+        return instance.visible && instance.casts_shadow;
+    }));
     CharacterCamera third_person_camera;
     const CameraParams orbit = third_person_camera.update(
         physics, state.position, CharacterCameraMode::ThirdPerson, 0.0f, 0.0f,

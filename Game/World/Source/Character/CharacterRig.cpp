@@ -198,6 +198,7 @@ void CharacterRig::append_instances(std::vector<render::SceneInstance>& out,
         instance.mesh = mesh_;
         instance.transform = model[i];
         instance.tint = pose_[i].tint;
+        instance.casts_shadow = true;
         if (first_person && i == 2) {
             instance.visible = false;
             instance.casts_shadow = true;
