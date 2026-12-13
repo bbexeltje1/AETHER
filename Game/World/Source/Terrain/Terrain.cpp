@@ -1055,11 +1055,20 @@ u32 Terrain::relax_field(f32 centre_x, f32 centre_z, f32 radius, u32 iterations)
     // there while the rest of it slumped - and a heap entirely inside one chunk
     // slumped while the identical heap on a seam did not.
     //
-    // Working in global coordinates against a snapshot also makes the result
-    // independent of chunk iteration order, which the per-chunk version was not:
+    // Working in global coordinates against a snapshot also makes one iteration
+    // independent of chunk visitation order, which the per-chunk version was not:
     // it read the live array, so a cell relaxed from the west saw its eastern
     // neighbour's pre- or post-relaxation height depending on visit order.
-    const std::vector<f32> snapshot = gather_heights();
+    //
+    // The snapshot is taken once per *iteration*, not once per call. Taking it
+    // outside the loop made every iteration after the first compute its excess
+    // from the original heights while writing onto terrain that had already
+    // moved, so the same delta was applied again and again instead of relaxing
+    // the slope that was actually there. The visible result was a talus solver
+    // that stopped dead at about 46 degrees no matter what the material was:
+    // `relax_region(c, r, 20)` left a heap at 2.30 m where twenty separate
+    // `relax_region(c, r, 1)` calls brought it to 1.93 m.
+    std::vector<f32> snapshot;
     const u32 side = settings_.chunk_resolution + 1;
     const u32 columns = settings_.chunk_count_x;
     const u32 rows = settings_.chunk_count_z;
@@ -1071,49 +1080,6 @@ u32 Terrain::relax_field(f32 centre_x, f32 centre_z, f32 radius, u32 iterations)
     // dividing steps_x by the resolution otherwise yields chunk_count_x, one past
     // the end. The old code never had to get this right because it skipped
     // borders entirely.
-    auto split = [&](i64 gx, i64 gz, usize& chunk_index, u32& local_x, u32& local_z) {
-        const u32 cx = std::min<u32>(static_cast<u32>(gx) / resolution, columns - 1);
-        const u32 cz = std::min<u32>(static_cast<u32>(gz) / resolution, rows - 1);
-        chunk_index = static_cast<usize>(cz) * columns + cx;
-        local_x = static_cast<u32>(gx) - cx * resolution;
-        local_z = static_cast<u32>(gz) - cz * resolution;
-    };
-    auto read = [&](i64 gx, i64 gz) -> f32 {
-        usize chunk_index = 0;
-        u32 lx = 0;
-        u32 lz = 0;
-        split(gx, gz, chunk_index, lx, lz);
-        lx = std::min(lx, resolution);
-        lz = std::min(lz, resolution);
-        return snapshot[chunk_index * side * side + static_cast<usize>(lz) * side + lx];
-    };
-    // Material decides the repose angle: rock barely moves, sand cascades. The
-    // material grid is per cell, so a corner vertex reuses the last cell rather
-    // than reading past it.
-    auto repose_step = [&](i64 gx, i64 gz) -> f32 {
-        usize chunk_index = 0;
-        u32 lx = 0;
-        u32 lz = 0;
-        split(gx, gz, chunk_index, lx, lz);
-        lx = std::min(lx, resolution - 1);
-        lz = std::min(lz, resolution - 1);
-        const TerrainChunk& chunk = chunks_[chunk_index];
-        const TerrainMaterial material = chunk.material_at(lx, lz);
-        f32 max_talus =
-            glm::radians(material_properties(material).max_talus_angle_degrees);
-        // Wet ground will not stand as steep as the same material dry, so a cut
-        // face that reaches damp sand slumps shallower than one in dry sand. This
-        // is the feedback the water layer has on the slump pass: the saturated
-        // angle of repose, reached through the material, not a separate rule.
-        if (chunk.water_at(lx, lz) > kMinWaterDepth ||
-            chunk.moisture_at(lx, lz) > 0.5f) {
-            max_talus = std::min(max_talus,
-                                 glm::radians(material_properties(TerrainMaterial::WetGround)
-                                                  .max_talus_angle_degrees));
-        }
-        return std::tan(std::min(max_talus, glm::radians(89.0f))) * cell;
-    };
-
     // Vertex window. One vertex of margin on each side so a moving edge vertex can
     // still see its neighbour outside the region.
     u32 gx0 = 0;
@@ -1142,6 +1108,72 @@ u32 Terrain::relax_field(f32 centre_x, f32 centre_z, f32 radius, u32 iterations)
                             static_cast<u32>(std::ceil(std::max(0.0f, max_z) * inv)) + 1);
     }
 
+    // Snapshot and delta both cover the active window plus one vertex of margin.
+    // They used to cover (and gather_heights() used to copy) the entire world:
+    // 67k floats every pass, which was 7.0 ms of a 7.1 ms slump pass at any radius.
+    const u32 win_x0 = gx0 > 0 ? gx0 - 1 : 0;
+    const u32 win_z0 = gz0 > 0 ? gz0 - 1 : 0;
+    const u32 win_x1 = std::min<u32>(steps_x, gx1 + 1);
+    const u32 win_z1 = std::min<u32>(steps_z, gz1 + 1);
+    const u32 win_w = win_x1 - win_x0 + 1;
+    const u32 win_h = win_z1 - win_z0 + 1;
+
+    auto split = [&](i64 gx, i64 gz, usize& chunk_index, u32& local_x, u32& local_z) {
+        const u32 cx = std::min<u32>(static_cast<u32>(gx) / resolution, columns - 1);
+        const u32 cz = std::min<u32>(static_cast<u32>(gz) / resolution, rows - 1);
+        chunk_index = static_cast<usize>(cz) * columns + cx;
+        local_x = static_cast<u32>(gx) - cx * resolution;
+        local_z = static_cast<u32>(gz) - cz * resolution;
+    };
+    // The snapshot only covers the active window plus one vertex of margin (the
+    // pass never reads further than a neighbour step). Copying the whole world -
+    // 64 chunks of 33x33 vertices, 67k floats - cost 7.0 ms of the 7.1 ms a
+    // 10 m slump pass took, and the pass runs five times a second while soil is
+    // moving. Outside the window the live value is correct anyway: nothing in
+    // the pass touches it.
+    auto read = [&](i64 gx, i64 gz) -> f32 {
+        usize chunk_index = 0;
+        u32 lx = 0;
+        u32 lz = 0;
+        split(gx, gz, chunk_index, lx, lz);
+        lx = std::min(lx, resolution);
+        lz = std::min(lz, resolution);
+        if (!snapshot.empty() && gx >= static_cast<i64>(win_x0) &&
+            gx <= static_cast<i64>(win_x1) && gz >= static_cast<i64>(win_z0) &&
+            gz <= static_cast<i64>(win_z1)) {
+            return snapshot[static_cast<usize>(gz - win_z0) * win_w +
+                            static_cast<usize>(gx - win_x0)];
+        }
+        return chunks_[chunk_index].height_at(lx, lz);
+    };
+    // Material decides the repose angle: rock barely moves, sand cascades. The
+    // material grid is per cell, so a corner vertex reuses the last cell rather
+    // than reading past it.
+    auto repose_step = [&](i64 gx, i64 gz) -> f32 {
+        usize chunk_index = 0;
+        u32 lx = 0;
+        u32 lz = 0;
+        split(gx, gz, chunk_index, lx, lz);
+        lx = std::min(lx, resolution - 1);
+        lz = std::min(lz, resolution - 1);
+        const TerrainChunk& chunk = chunks_[chunk_index];
+        const TerrainMaterial material = chunk.material_at(lx, lz);
+        f32 max_talus =
+            glm::radians(material_properties(material).max_talus_angle_degrees);
+        // Wet ground will not stand as steep as the same material dry, so a cut
+        // face that reaches damp sand slumps shallower than one in dry sand. This
+        // is the feedback the water layer has on the slump pass: the saturated
+        // angle of repose, reached through the material, not a separate rule.
+        if (chunk.water_at(lx, lz) > kMinWaterDepth ||
+            chunk.moisture_at(lx, lz) > 0.5f) {
+            max_talus = std::min(max_talus,
+                                 glm::radians(material_properties(TerrainMaterial::WetGround)
+                                                  .max_talus_angle_degrees));
+        }
+        return std::tan(std::min(max_talus, glm::radians(89.0f))) * cell;
+    };
+
+
     // Every chunk keeps its own copy of the vertices on its border, and the renderer
     // and heightfield both read that copy. Writing only the one chunk `split`
     // happens to pick leaves the other side of every seam holding the pre-relaxation
@@ -1162,16 +1194,37 @@ u32 Terrain::relax_field(f32 centre_x, f32 centre_z, f32 radius, u32 iterations)
         }
     };
 
-    std::vector<f32> delta(static_cast<usize>(steps_x + 1) * (steps_z + 1), 0.0f);
+    std::vector<f32> delta(static_cast<usize>(win_w) * win_h, 0.0f);
     std::vector<u8> moved(static_cast<usize>(columns) * rows, 0);
+    // delta is windowed, so every index into it is relative to win_x0/win_z0.
+    // Indexing it with the global stride wrote past the end of the vector.
+    auto delta_index = [&](i64 gx, i64 gz) {
+        return static_cast<usize>(gz - static_cast<i64>(win_z0)) * win_w +
+               static_cast<usize>(gx - static_cast<i64>(win_x0));
+    };
     constexpr i32 dx[4] = {-1, 1, 0, 0};
     constexpr i32 dz[4] = {0, 0, -1, 1};
 
     for (u32 iteration = 0; iteration < iterations; ++iteration) {
+        // Each iteration sees the world as the previous one left it. Only the
+        // active window is copied; the pass cannot read outside it.
+        snapshot.resize(static_cast<usize>(win_w) * win_h);
+        for (u32 gz = win_z0; gz <= win_z1; ++gz) {
+            for (u32 gx = win_x0; gx <= win_x1; ++gx) {
+                usize chunk_index = 0;
+                u32 lx = 0;
+                u32 lz = 0;
+                split(gx, gz, chunk_index, lx, lz);
+                lx = std::min(lx, resolution);
+                lz = std::min(lz, resolution);
+                snapshot[static_cast<usize>(gz - win_z0) * win_w + (gx - win_x0)] =
+                    chunks_[chunk_index].height_at(lx, lz);
+            }
+        }
         std::fill(delta.begin(), delta.end(), 0.0f);
         for (u32 gz = gz0; gz <= gz1; ++gz) {
             for (u32 gx = gx0; gx <= gx1; ++gx) {
-                const usize index = static_cast<usize>(gz) * (steps_x + 1) + gx;
+                const usize index = delta_index(gx, gz);
                 const f32 self = read(gx, gz);
                 const f32 allowed_step = repose_step(gx, gz);
                 for (u32 n = 0; n < 4; ++n) {
@@ -1191,23 +1244,22 @@ u32 Terrain::relax_field(f32 centre_x, f32 centre_z, f32 radius, u32 iterations)
                     const f32 transfer = excess * 0.0625f;
                     const f32 sign = difference > 0.0f ? 1.0f : -1.0f;
                     delta[index] -= sign * transfer;
-                    const usize neighbour =
-                        static_cast<usize>(nz) * (steps_x + 1) + static_cast<usize>(nx);
-                    delta[neighbour] += sign * transfer;
+                    delta[delta_index(nx, nz)] += sign * transfer;
                 }
             }
         }
 
         for (u32 gz = gz0; gz <= gz1; ++gz) {
             for (u32 gx = gx0; gx <= gx1; ++gx) {
-                const f32 change = delta[static_cast<usize>(gz) * (steps_x + 1) + gx];
+                const f32 change = delta[delta_index(gx, gz)];
                 if (std::abs(change) <= 1e-6f) continue;
                 const f32 before = read(gx, gz);
                 const f32 after =
                     std::clamp(before + change, settings_.min_height, settings_.max_height);
                 if (after == before) continue;
-                // Read `before` from the snapshot, but write over the live value:
-                // a previous iteration may already have moved this vertex.
+                // `before` and the deltas both come from this iteration's
+                // snapshot, so the pass is order-independent, and the write lands
+                // on the live vertex the next iteration will snapshot.
                 write_vertex(gx, gz, after);
                 usize chunk_index = 0;
                 u32 lx = 0;
