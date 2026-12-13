@@ -194,6 +194,21 @@ TEST_CASE("crawler differential steering pivots the chassis on A and D input",
     };
 
     const f32 right_yaw = accumulate_yaw(0.9f);
+    const auto report_track_motion = [&]() {
+        f32 left = 0.0f, right = 0.0f;
+        u32 left_count = 0, right_count = 0;
+        for (const TrackedWheelState& wheel : machine.tracked_vehicle().wheel_states()) {
+            if (!wheel.in_contact) continue;
+            if (wheel.track_side == 0) { left += wheel.angular_velocity; ++left_count; }
+            else { right += wheel.angular_velocity; ++right_count; }
+        }
+        const BodyState chassis_state = physics.get_state(machine.chassis());
+        std::printf("pivot diagnostic: left %.3f rad/s, right %.3f rad/s, yaw %.3f rad/s, rpm %.0f\n",
+                    left_count ? left / static_cast<f32>(left_count) : 0.0f,
+                    right_count ? right / static_cast<f32>(right_count) : 0.0f,
+                    chassis_state.angular_velocity.y, machine.engine_rpm());
+    };
+    report_track_motion();
     CHECK(right_yaw < -0.30f);
     CHECK(right_yaw > -2.8f);
 

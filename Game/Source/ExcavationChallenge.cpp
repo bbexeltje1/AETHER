@@ -1218,7 +1218,7 @@ int run_gameplay_check() {
           "A counter-rotates tracks and turns the crawler to driver-left");
 
     // Keep the chassis parked while the hydraulic actuators are measured.
-    challenge.set_tank_drive_input(TrackedVehicleControls{0.0f, 0.0f, 1.0f});
+    challenge.set_tank_drive_input(TrackedVehicleControls{0.0f, 0.0f, 0.25f});
     ExcavatorHydraulicControls arm;
     arm.boom = 0.65f;
     arm.swing = 0.55f;

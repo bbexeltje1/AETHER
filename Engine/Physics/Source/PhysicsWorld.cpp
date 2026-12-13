@@ -1861,7 +1861,7 @@ void TrackedVehicle::set_controls(const TrackedVehicleControls& controls) {
         // requires a nonzero drive input for the engine to deliver torque. Use
         // a moderate engine command: 0.85 spun the crawler through several turns
         // during a short key hold, making the controls far too sensitive.
-        forward = 0.35f;
+        forward = 0.85f;
         left_ratio = steering > 0.0f ? -1.0f : 1.0f;
         right_ratio = -left_ratio;
     }
