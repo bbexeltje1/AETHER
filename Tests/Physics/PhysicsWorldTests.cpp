@@ -162,6 +162,9 @@ TEST_CASE("Virtual character rejects non-finite movement settings", "[physics][c
     definition.jump_speed = std::numeric_limits<f32>::quiet_NaN();
     CHECK(world.create_character(definition) == kInvalidCharacterId);
     definition = CharacterDefinition{};
+    definition.jump_speed = -1.0f;
+    CHECK(world.create_character(definition) == kInvalidCharacterId);
+    definition = CharacterDefinition{};
     definition.ground_acceleration = std::numeric_limits<f32>::infinity();
     CHECK(world.create_character(definition) == kInvalidCharacterId);
     definition = CharacterDefinition{};
