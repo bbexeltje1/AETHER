@@ -168,6 +168,8 @@ TEST_CASE("Vulkan terrain vertex layout matches the pipeline descriptor",
     const aether::u32 roughness_offset = offset_of(&VulkanTerrainVertex::roughness);
     const aether::u32 water_offset = offset_of(&VulkanTerrainVertex::water);
     const aether::u32 morph_offset = offset_of(&VulkanTerrainVertex::morph_offset_m);
+    const aether::u32 parent_normal_offset =
+        offset_of(&VulkanTerrainVertex::parent_normal);
 
     REQUIRE(position_offset == 0);
     REQUIRE(normal_offset == 12);
@@ -177,13 +179,14 @@ TEST_CASE("Vulkan terrain vertex layout matches the pipeline descriptor",
     REQUIRE(roughness_offset == 56);
     REQUIRE(water_offset == 60);
     REQUIRE(morph_offset == 64);
-    REQUIRE(sizeof(VulkanTerrainVertex) == 76); // 64 + 12, no trailing padding
+    REQUIRE(parent_normal_offset == 76);
+    REQUIRE(sizeof(VulkanTerrainVertex) == 88); // 76 + 12, no trailing padding
 
     // Every attribute must be 4-byte aligned (VK_FORMAT_R32* requirement) and lie
     // inside the vertex stride the pipeline declares.
     for (const aether::u32 attribute : {position_offset, normal_offset, direction_offset,
                                         height_offset, albedo_offset, roughness_offset,
-                                        water_offset, morph_offset}) {
+                                        water_offset, morph_offset, parent_normal_offset}) {
         REQUIRE(attribute % 4 == 0);
         REQUIRE(attribute < sizeof(VulkanTerrainVertex));
         (void)attribute;

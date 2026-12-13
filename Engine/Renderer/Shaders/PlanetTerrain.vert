@@ -8,6 +8,8 @@ layout(location = 4) in vec4 terrain_albedo;
 layout(location = 5) in float terrain_roughness;
 layout(location = 6) in float terrain_water;
 layout(location = 7) in vec3 morph_offset_m;
+// Surface normal at the parent LOD's coarser sampling scale, for shading blend.
+layout(location = 8) in vec3 parent_normal;
 
 layout(location = 0) out vec3 world_normal;
 layout(location = 1) out vec3 direction;
@@ -42,7 +44,11 @@ void main() {
     vec3 rotated_local = rotate_by_quaternion(frame.body_rotation_xyzw, morphed_local);
     relative_position = frame.patch_origin_relative_m.xyz + rotated_local;
     gl_Position = frame.view_projection * vec4(relative_position, 1.0);
-    world_normal = normalize(rotate_by_quaternion(frame.body_rotation_xyzw, local_normal));
+    // Blend the shading normal the same way the geometry is blended. Positions alone
+    // morph, so without this the lighting pops at an LOD transition: the shape slides
+    // smoothly while the normals snap between two sampling scales.
+    const vec3 morphed_normal = normalize(mix(local_normal, parent_normal, morph_weight));
+    world_normal = normalize(rotate_by_quaternion(frame.body_rotation_xyzw, morphed_normal));
     direction = normalize(rotate_by_quaternion(frame.body_rotation_xyzw, terrain_direction));
     normalized_height = terrain_height_normalized;
     albedo = terrain_albedo;

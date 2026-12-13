@@ -29,6 +29,10 @@ struct VulkanTerrainVertex {
     /// space. The vertex shader applies `morph_weight * morph_offset_m`; keeping
     /// the target in the vertex avoids a second height evaluation on the GPU.
     std::array<float, 3> morph_offset_m{};
+    /// Surface normal at the parent LOD's coarser sampling scale, in body space.
+    /// The fragment shader lerps `normal` toward this by the morph weight so a LOD
+    /// transition changes geometry without popping the lighting.
+    std::array<float, 3> parent_normal{0.0f, 0.0f, 1.0f};
 };
 
 /// Resolved double-precision transform of one celestial body for this frame.

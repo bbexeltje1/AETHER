@@ -345,3 +345,34 @@ TEST_CASE("Morphed vertices land exactly on the coarser mesh's surface",
     }
     REQUIRE(checked == 17 * 17);
 }
+
+TEST_CASE("Geomorph carries a parent-scale normal so lighting does not pop",
+          "[world][terrain][lod][morph]") {
+    PlanetTerrainSettings settings;
+    settings.radius_m = 6'371'000.0;
+    settings.relief_m = 8'848.0;
+    settings.seed = 0x60E5ULL;
+    const auto key = ChunkKey::make(0x60E5ULL, CubeFace::PositiveZ, 5, 11, 7);
+    REQUIRE(key);
+
+    PlanetPatch patch;
+    REQUIRE(PlanetPatchBuilder::build(settings, *key, 16, patch));
+    REQUIRE(patch.morphable);
+    for (const auto& vertex : patch.vertices) {
+        // Real unit normals on both sides, not a default-constructed placeholder.
+        REQUIRE(std::abs(glm::length(vertex.normal) - 1.0) < 1e-9);
+        REQUIRE(std::abs(glm::length(vertex.parent_normal) - 1.0) < 1e-9);
+        // Both must be outward-facing hemispheres, or shading would invert.
+        REQUIRE(glm::dot(vertex.normal, glm::normalize(vertex.direction)) > 0.0);
+        REQUIRE(glm::dot(vertex.parent_normal, glm::normalize(vertex.direction)) > 0.0);
+    }
+
+    // The parent-scale normal must actually differ somewhere: if it were identical
+    // to the detail normal the geomorph would be positional-only and lighting would
+    // still pop at the transition.
+    aether::usize differing = 0;
+    for (const auto& vertex : patch.vertices) {
+        if (glm::length(vertex.parent_normal - vertex.normal) > 1e-6) ++differing;
+    }
+    REQUIRE(differing > patch.vertices.size() / 2);
+}

@@ -105,7 +105,12 @@ aether::render::VulkanTerrainPatch make_gpu_patch(
             // cancels: the morph vector is translation-invariant.
             {static_cast<float>(vertex.morph_offset_m.x),
              static_cast<float>(vertex.morph_offset_m.y),
-             static_cast<float>(vertex.morph_offset_m.z)}});
+             static_cast<float>(vertex.morph_offset_m.z)},
+            // Parent-scale normal, so shading blends with the geometry during an
+            // LOD transition instead of popping.
+            {static_cast<float>(vertex.parent_normal.x),
+             static_cast<float>(vertex.parent_normal.y),
+             static_cast<float>(vertex.parent_normal.z)}});
     }
     gpu.indices = patch.indices;
     return gpu;

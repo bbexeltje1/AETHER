@@ -684,3 +684,31 @@ per-step bound, which is what the assertions encode.
 **Tests.** `[energy]` in `PlanetLanderTests`: bound initial state, total relative
 drift under 1e-5, per-step change under 1e-7 of the initial energy; plus the
 powered/unpowered ascent pair.
+
+---
+
+## ADR-0030 — Geomorphing blends normals, not only positions
+
+**Decision.** `PlanetPatchVertex` gains `parent_normal`, the surface normal sampled
+at the parent LOD's coarser scale (`parent_normal_epsilon = 2 * cell_angle`, twice
+the detail normal's own epsilon). It is exposed as Vulkan vertex attribute 8, which
+takes the vertex stride from 76 to 88 bytes and the attribute count from 8 to 9.
+`PlanetTerrain.vert` shades with `normalize(mix(local_normal, parent_normal,
+morph_weight))` after rotation.
+
+**Why.** ADR-0022 morphs vertex *positions* toward the parent surface and left
+normals alone. The geometry therefore slides smoothly between LODs while the
+lighting snaps between two different sampling scales — visible as a pop at exactly
+the moment the geomorph exists to hide. Blending the normal along the same weight
+curve removes it, and it costs one extra analytic height-field normal per vertex on
+the CPU (no extra GPU work beyond one `mix`).
+
+**Cost.** 12 bytes per vertex (88-byte stride) and one more CPU normal evaluation
+per vertex at patch build time. Patches are built off the frame path and cached, so
+the frame cost is unchanged.
+
+**Tests.** `Tests/Unit/Core/PlanetPatchTests.cpp` (tag `[morph]`) checks both normals
+are unit length and outward-facing for a 16x16 patch, and that the parent normal
+differs from the detail normal on more than half the vertices so the blend is not a
+no-op. `Tests/Renderer/PlanetaryProjectionTests.cpp` pins the offset (76) and the
+88-byte stride against the pipeline descriptor, which is what caught this change.

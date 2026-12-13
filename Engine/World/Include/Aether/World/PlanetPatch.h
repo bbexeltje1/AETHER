@@ -33,6 +33,10 @@ struct PlanetPatchVertex {
     /// geometry coincides with the parent's. Zero when the patch is not
     /// morphable (see `PlanetPatch::morphable`).
     DVec3 morph_offset_m{0.0};
+    /// Surface normal sampled at the parent LOD's (coarser) scale. The shader
+    /// blends `normal` toward this by the morph weight, so an LOD transition does
+    /// not change the lighting. Equals `normal` when the patch is not morphable.
+    DVec3 parent_normal{0.0, 1.0, 0.0};
 };
 
 struct PlanetPatch {
@@ -133,6 +137,8 @@ public:
         const f64 tile_count_f = static_cast<f64>(u64{1} << key.level);
         const f64 cell_angle = 1.7 / (tile_count_f * static_cast<f64>(resolution));
         const f64 normal_epsilon = std::max(1e-7, cell_angle * 0.5);
+        // Two cells: the coarser mesh's own sampling scale.
+        const f64 parent_normal_epsilon = std::max(1e-7, cell_angle * 2.0);
         const f64 normal_radius = biome != nullptr ? biome->settings().radius_m
                                                    : settings.radius_m;
         const auto height_at = [&](const DVec3& direction, f64& height) -> bool {
@@ -153,12 +159,27 @@ public:
                 break;
             }
             vertex.normal = normal;
+            // Parent-scale normal for the geomorph. The parent mesh spans several
+            // of this patch's cells, so its curvature is what geometry-only normals
+            // miss; sampling with a coarser epsilon gives the normal the parent's
+            // surface would have at the same direction.
+            DVec3 parent_normal;
+            if (!analytic_normal(vertex.direction, normal_radius, parent_normal_epsilon,
+                                 height_at, parent_normal)) {
+                analytic_ok = false;
+                break;
+            }
+            vertex.parent_normal = parent_normal;
         }
         if (!analytic_ok) calculate_vertex_normals(patch);
         for (PlanetPatchVertex& vertex : patch.vertices) {
             // A flat sea-level surface has a radial normal; seabed normals would
             // make the ocean look like blue terrain.
             if (vertex.water > 0.5f) vertex.normal = glm::normalize(vertex.direction);
+            // A fallback normal has no analytic parent counterpart; blending toward a
+            // stale value would be arbitrary, so it mirrors the detail normal.
+            if (!analytic_ok) vertex.parent_normal = vertex.normal;
+            if (vertex.water > 0.5f) vertex.parent_normal = vertex.normal;
         }
         // Geomorph targets. A child patch and its parent sample the same surface
         // function at exactly the same directions on the even grid lines (parent

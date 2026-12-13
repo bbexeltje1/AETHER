@@ -681,7 +681,7 @@ static bool CreateTerrainPipeline(VkRenderPass render_pass)
     binding.binding = 0;
     binding.stride = sizeof(aether::render::VulkanTerrainVertex);
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    VkVertexInputAttributeDescription attributes[8]{};
+    VkVertexInputAttributeDescription attributes[9]{};
     attributes[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT,
                      static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, position_local_m))};
     attributes[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,
@@ -698,11 +698,13 @@ static bool CreateTerrainPipeline(VkRenderPass render_pass)
                      static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, water))};
     attributes[7] = {7, 0, VK_FORMAT_R32G32B32_SFLOAT,
                      static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, morph_offset_m))};
+    attributes[8] = {8, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                     static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, parent_normal))};
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     vertex_input.vertexBindingDescriptionCount = 1;
     vertex_input.pVertexBindingDescriptions = &binding;
-    vertex_input.vertexAttributeDescriptionCount = 8;
+    vertex_input.vertexAttributeDescriptionCount = 9;
     vertex_input.pVertexAttributeDescriptions = attributes;
 
     VkPipelineInputAssemblyStateCreateInfo assembly{};
