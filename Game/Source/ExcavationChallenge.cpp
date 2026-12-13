@@ -1168,19 +1168,55 @@ int run_gameplay_check() {
     check(resting_wheels.size() == 10, "five support rollers exist on each track");
     check(contacting >= 6, "crawler support rollers find the terrain");
 
-    const Vec3 start = challenge.vehicle_position();
-    MoveInput forward;
-    forward.forward = 1.0f;
-    const Vec3 desired = forward.to_world(view);
+    const Transform drive_start = challenge.physics.get_transform(challenge.excavator);
+    const Vec3 drive_forward = glm::normalize(
+        drive_start.rotation * Vec3(0.0f, 0.0f, 1.0f));
+    // Exercise the same direct W/S track command used by the in-cab keyboard,
+    // rather than the older camera-target fallback.
+    challenge.set_tank_drive_input(TrackedVehicleControls{1.0f, 0.0f, 0.0f});
     for (u32 step = 0; step < 180; ++step)
-        challenge.update(desired, view, challenge.physics.fixed_timestep());
-    const Vec3 finish = challenge.vehicle_position();
-    const f32 travel = glm::distance(Vec2(start.x, start.z), Vec2(finish.x, finish.z));
-    std::printf("      crawler travel: %.2f m, terrain track segments: %u\n",
+        challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
+    const Vec3 drive_finish = challenge.vehicle_position();
+    const f32 travel = glm::dot(drive_finish - drive_start.position, drive_forward);
+    std::printf("      crawler forward travel: %.2f m, terrain track segments: %u\n",
                 travel, challenge.track_segments);
-    check(travel > 0.25f, "the tracked drivetrain moves the chassis");
+    check(travel > 0.25f, "the direct W/S track command moves the crawler forward");
     check(challenge.track_segments > 0, "the two tracks deform the terrain");
 
+    // Verify the actual A/D differential command turns both ways at a usable rate.
+    const auto signed_pivot_yaw = [&](f32 steering) {
+        Vec3 previous = glm::normalize(
+            challenge.physics.get_transform(challenge.excavator).rotation *
+            Vec3(0.0f, 0.0f, 1.0f));
+        f32 accumulated = 0.0f;
+        challenge.set_tank_drive_input(TrackedVehicleControls{0.0f, steering, 0.0f});
+        for (u32 step = 0; step < 120; ++step) {
+            challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
+            const Vec3 current = glm::normalize(
+                challenge.physics.get_transform(challenge.excavator).rotation *
+                Vec3(0.0f, 0.0f, 1.0f));
+            accumulated += std::atan2(
+                glm::dot(glm::cross(previous, current), Vec3(0.0f, 1.0f, 0.0f)),
+                std::clamp(glm::dot(previous, current), -1.0f, 1.0f));
+            previous = current;
+        }
+        return accumulated;
+    };
+    challenge.set_tank_drive_input(TrackedVehicleControls{0.0f, 0.0f, 1.0f});
+    for (u32 step = 0; step < 90; ++step)
+        challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
+    const f32 right_pivot = signed_pivot_yaw(0.65f);
+    check(right_pivot < -0.20f && right_pivot > -2.8f,
+          "D counter-rotates tracks and turns the crawler to driver-right");
+    challenge.set_tank_drive_input(TrackedVehicleControls{0.0f, 0.0f, 1.0f});
+    for (u32 step = 0; step < 90; ++step)
+        challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
+    const f32 left_pivot = signed_pivot_yaw(-0.65f);
+    check(left_pivot > 0.20f && left_pivot < 2.8f,
+          "A counter-rotates tracks and turns the crawler to driver-left");
+
+    // Keep the chassis parked while the hydraulic actuators are measured.
+    challenge.set_tank_drive_input(TrackedVehicleControls{0.0f, 0.0f, 1.0f});
     ExcavatorHydraulicControls arm;
     arm.boom = 0.65f;
     arm.swing = 0.55f;
@@ -1189,6 +1225,7 @@ int run_gameplay_check() {
     const f32 swing_before = challenge.machine->swing_angle();
     for (u32 step = 0; step < 180; ++step)
         challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
+    challenge.clear_tank_drive_input();
     const f32 boom_change = std::abs(challenge.machine->boom_angle() - boom_before);
     const f32 swing_change = std::abs(challenge.machine->swing_angle() - swing_before);
     std::printf("      boom change: %.3f rad, upper swing change: %.3f rad, hydraulic load: %.2f\n",
