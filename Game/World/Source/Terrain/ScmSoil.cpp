@@ -38,9 +38,8 @@ bool ScmNodeSolver::step(ScmNodeState& node, const SoilMaterialProperties& mater
         !std::isfinite(in.node_area_m2) || in.node_area_m2 <= 0.0f ||
         !std::isfinite(in.damping_pa_s_per_m) || in.damping_pa_s_per_m < 0.0f ||
         !std::isfinite(in.moisture_fraction) || in.moisture_fraction < 0.0f ||
-        in.moisture_fraction > 1.0f || node.plastic_sinkage_m < 0.0f ||
-        node.shear_displacement_m < 0.0f || node.yield_pressure_pa < 0.0f ||
-        node.normal_pressure_pa < 0.0f || node.shear_stress_pa < 0.0f)
+        in.moisture_fraction > 1.0f || node.shear_displacement_m < 0.0f ||
+        node.yield_pressure_pa < 0.0f)
         return false;
 
     const f32 normal_len_sq = glm::dot(node.initial_normal, node.initial_normal);
@@ -54,8 +53,12 @@ bool ScmNodeSolver::step(ScmNodeState& node, const SoilMaterialProperties& mater
     if (!std::isfinite(penetration)) return false;
 
     ScmNodeState next = node;
+    // These are per-step outputs in Chrono SCM; shear displacement, plastic
+    // sinkage, and yield pressure are the persistent history variables.
+    next.normal_pressure_pa = 0.0f;
+    next.shear_stress_pa = 0.0f;
+    next.plastic_flow_m_per_s = 0.0f;
     if (penetration < 0.0f) {
-        next.normal_pressure_pa = 0.0f;
         node = next;
         return true;
     }
@@ -65,7 +68,6 @@ bool ScmNodeSolver::step(ScmNodeState& node, const SoilMaterialProperties& mater
                 (penetration - next.plastic_sinkage_m);
     if (!std::isfinite(sigma)) return false;
     if (sigma < 0.0f) {
-        next.normal_pressure_pa = 0.0f;
         node = next;
         return true;
     }

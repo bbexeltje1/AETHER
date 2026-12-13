@@ -62,7 +62,7 @@ struct ScmContactPatch {
 };
 
 /// AETHER-owned adaptation of Chrono SCM's per-node elastic/plastic contact update.
-/// Geometry queries and contact-patch construction remain outside this pure core.
+/// Geometry queries remain outside this pure core; contact-patch geometry is built here.
 class ScmNodeSolver {
 public:
     /// Four-neighbour grouping followed by a 2D convex hull, matching Chrono SCM.

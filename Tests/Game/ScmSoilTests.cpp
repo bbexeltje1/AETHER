@@ -140,14 +140,58 @@ TEST_CASE("SCM node solver rejects invalid input without mutating state", "[game
     REQUIRE(node.shear_displacement_m == before.shear_displacement_m);
 }
 
+
+TEST_CASE("SCM per-node response matches the pinned Chrono contact equations",
+          "[game][soil][scm]") {
+    auto material = soil_material_preset(SoilMaterialId::Sand);
+    material.bekker_kc_pa_m_power_1_minus_n = 0.0f;
+    material.bekker_kphi_pa_per_m_power_n = 100000.0f;
+    material.bekker_exponent_n = 1.0f;
+    material.cohesion_pa = 1000.0f;
+    material.internal_friction_angle_rad = 0.5f;
+    material.janosi_hanamoto_k_m = 0.1f;
+    material.elastic_stiffness_pa_per_m = 100000.0f;
+    material.yield_pressure_pa = 1.0f;
+
+    ScmNodeState node;
+    node.yield_pressure_pa = 1.0f;
+    ScmContactInput input;
+    input.fixed_step_seconds = 0.01f;
+    input.patch_oob_m_inv = 2.0f;
+    input.node_area_m2 = 0.02f;
+    input.damping_pa_s_per_m = 1000.0f;
+    input.hit_point_world = Vec3{0.0f, -0.2f, 0.0f};
+    input.contact_velocity_world = Vec3{2.0f, -1.0f, 0.0f};
+    input.body_com_world = Vec3{0.0f, 1.0f, 0.0f};
+
+    ScmContactResult result;
+    REQUIRE(ScmNodeSolver::step(node, material, input,
+                                Vec3{1.0f, 0.0f, 0.0f}, result));
+    REQUIRE(result.active);
+    REQUIRE(result.penetration_m == Approx(0.2f));
+    REQUIRE(node.yield_pressure_pa == Approx(20000.0f));
+    REQUIRE(result.normal_pressure_pa == Approx(21000.0f));
+    REQUIRE(result.shear_stress_pa == Approx(2260.854f).margin(0.02f));
+    REQUIRE(result.force_world.x == Approx(-45.2171f).margin(0.02f));
+    REQUIRE(result.force_world.y == Approx(420.0f));
+    REQUIRE(result.torque_about_com_world.z == Approx(374.7829f).margin(0.03f));
+}
+
 TEST_CASE("SCM node solver applies unilateral contact and unloads", "[game][soil][scm]") {
     const auto material = soil_material_preset(SoilMaterialId::Sand);
     ScmNodeState node;
     node.yield_pressure_pa = 1.0e9f;
+    node.normal_pressure_pa = 123.0f;
+    node.shear_stress_pa = 456.0f;
+    node.plastic_flow_m_per_s = 0.5f;
+    node.plastic_sinkage_m = 0.01f;
     ScmContactInput input;
     input.hit_point_world = Vec3{0.0f, 0.02f, 0.0f};
     ScmContactResult result;
     REQUIRE(ScmNodeSolver::step(node, material, input, Vec3{0.0f}, result));
     REQUIRE_FALSE(result.active);
     REQUIRE(node.normal_pressure_pa == 0.0f);
+    REQUIRE(node.shear_stress_pa == 0.0f);
+    REQUIRE(node.plastic_flow_m_per_s == 0.0f);
+    REQUIRE(node.plastic_sinkage_m == Approx(0.01f));
 }
