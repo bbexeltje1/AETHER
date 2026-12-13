@@ -3,6 +3,7 @@
 #include <Aether/Physics/PhysicsWorld.h>
 
 #include <array>
+#include <vector>
 #include <functional>
 #include <memory>
 
@@ -34,8 +35,29 @@ struct VehicleAntiRollBarConfig {
     f32 stiffness = 1000.0f; ///< N/m. 0 disables it.
 };
 
+/// One driven axle. Jolt calls these differentials; a four-wheel-drive machine
+/// simply lists both axles, and a torque bias is expressed through the ratio.
+struct VehicleDifferentialConfig {
+    int left_wheel = 0;
+    int right_wheel = 1;
+    f32 differential_ratio = 3.42f;
+    /// Share of the engine torque that reaches this axle, 0..1.
+    f32 engine_torque_ratio = 1.0f;
+};
+
 struct VehicleDefinition {
     BodyId chassis = kInvalidBodyId;
+    /// Engine torque at the crank, in N*m.
+    ///
+    /// This used to be a hard-coded 420 N*m inside PhysicsWorld::Vehicle, which is
+    /// a hatchback figure: on a 900 kg machine in loose ground (friction 0.62) it
+    /// could barely start moving, and the only driven axle was the rear one. A
+    /// working machine needs roughly an order of magnitude more, and needs it on
+    /// every wheel that is on the ground.
+    f32 engine_max_torque_nm = 420.0f;
+    /// Axles that receive engine torque. Empty means the historical single rear
+    /// axle, so a definition that does not set this keeps the old behaviour.
+    std::vector<VehicleDifferentialConfig> differentials;
     std::array<VehicleWheelConfig, 4> wheels{{
         {{-0.82f, -0.28f,  1.15f}, 0.34f, 0.22f, 0.12f, 0.48f, 1.8f, 0.65f, 1.0f, 1.0f, 1800.0f, 0.0f, 0.55f},
         {{ 0.82f, -0.28f,  1.15f}, 0.34f, 0.22f, 0.12f, 0.48f, 1.8f, 0.65f, 1.0f, 1.0f, 1800.0f, 0.0f, 0.55f},
@@ -89,21 +111,14 @@ struct VehicleWheelState {
     f32 lateral_slip = 0.0f;
     f32 longitudinal_friction = 0.0f;
     f32 lateral_friction = 0.0f;
-    /// Jolt's raw suspension constraint impulse. Its units are the solver's, not
-    /// Newtons, and it varies with the timestep, so it is NOT a wheel load: passing
-    /// it to gameplay and dividing by dt produced an 8000 N "load" on a 900 kg
-    /// machine at rest. Kept because physics debugging uses it; use
-    /// `normal_force_newtons` for anything that means "how hard is this wheel
-    /// pressing".
+    /// Jolt's raw suspension constraint impulse (`GetSuspensionLambda()`). It is
+    /// not a force; divide by the timestep to get one (see
+    /// `normal_force_newtons`). Kept for physics debugging.
     f32 normal_impulse = 0.0f;
-    /// The wheel's actual load on the ground, in Newtons, for gameplay that needs
-    /// "how hard is this wheel pressing": wheel ruts, traction feedback.
-    ///
-    /// Jolt's suspension lambda is a per-unit-mass impulse coefficient, so the
-    /// force is lambda / dt * mass. Dividing by dt alone (which a rover demo did)
-    /// reports 8000 N on a 900 kg machine at rest. For a two-axle vehicle at rest
-    /// the four values sum to roughly mass * gravity, which is the invariant to
-    /// check if this ever looks wrong again.
+    /// The wheel's load on the ground in Newtons: lambda / dt. At rest the four
+    /// values sum to mass * gravity, which is what
+    /// Tests/Physics/VehicleHandlingTests pins. `normal_impulse` scaled by the
+    /// chassis mass as well - so a 4.2 t machine reported 172 MN of wheel load.
     f32 normal_force_newtons = 0.0f;
     f32 longitudinal_impulse = 0.0f;
     Vec3 contact_longitudinal{0.0f};

@@ -8,6 +8,9 @@
 
 #include <Aether/Core/Controls.h>
 #include <Aether/Physics/PhysicsWorld.h>
+#include <array>
+
+#include <Aether/Game/Vehicle/ExcavatorSpec.h>
 #include <Aether/Physics/Vehicle.h>
 
 #include <catch2/catch_approx.hpp>
@@ -19,13 +22,16 @@
 
 using Catch::Approx;
 using namespace aether;
+using namespace aether::game;
 
 namespace {
 
 constexpr f32 kFixedStep = 1.0f / 60.0f;
 
-/// A flat static floor and a vehicle identical in size and mass to the one the
-/// game creates. Kept local so this suite does not depend on the game executable.
+/// A flat static floor and the real excavator. The machine's extents, mass,
+/// suspension geometry, torque and drivetrain come from ExcavatorSpec, the same
+/// header Game/Source/ExcavationChallenge.cpp builds the body from, so this
+/// fixture cannot drift away from the machine the game spawns.
 struct Rig {
     static PhysicsWorldSettings make_settings() {
         PhysicsWorldSettings settings;
@@ -53,17 +59,16 @@ struct Rig {
         body.debug_name = "test_excavator_chassis";
         body.motion = BodyMotion::Dynamic;
         body.layer = CollisionLayer::Vehicle;
-        body.transform.position = Vec3(0.0f, 1.1f, 0.0f);
-        body.shape = CollisionShapeDescription::make_box(Vec3(1.0f, 0.65f, 1.6f));
-        body.mass_override_kg = 900.0f;
+        body.transform.position =
+            Vec3(0.0f, ExcavatorSpec::kAxleDrop() + 0.05f, 0.0f);
+        body.shape = CollisionShapeDescription::make_box(ExcavatorSpec::kChassisHalfExtents);
+        body.mass_override_kg = ExcavatorSpec::kMassKg;
         body.material.friction = 0.8f;
-        body.material.linear_damping = 0.25f;
-        body.material.angular_damping = 0.9f;
+        body.material.linear_damping = 0.06f;
+        body.material.angular_damping = 0.35f;
         chassis = physics.create_body(body);
 
-        VehicleDefinition definition;
-        definition.chassis = chassis;
-        vehicle = std::make_unique<Vehicle>(physics, definition);
+        vehicle = std::make_unique<Vehicle>(physics, make_excavator_definition(chassis));
     }
 
     void settle(u32 steps = 120) {
@@ -87,6 +92,64 @@ struct Rig {
 };
 
 } // namespace
+
+TEST_CASE("wheel loads sum to the machine's weight at rest", "[vehicle][m1]") {
+    // The header has always claimed this invariant; nothing asserted it, so the
+    // conversion from Jolt's suspension lambda silently gained a factor of the
+    // chassis mass and reported 172 MN of wheel load on a 4.2 t machine. Gameplay
+    // consumes this number to size wheel ruts, so it has to be Newtons.
+    Rig rig;
+    REQUIRE(rig.vehicle->valid());
+    rig.settle(240);
+
+    f32 total = 0.0f;
+    for (const VehicleWheelState& wheel : rig.vehicle->wheel_states()) {
+        REQUIRE(wheel.in_contact);
+        REQUIRE(wheel.normal_force_newtons > 0.0f);
+        total += wheel.normal_force_newtons;
+    }
+    const f32 weight = ExcavatorSpec::kMassKg * 9.81f;
+    // 5% covers the solver's residual suspension compression at rest.
+    CHECK(total == Approx(weight).epsilon(0.05f));
+}
+
+TEST_CASE("the excavator is driven on both axles", "[vehicle][m1]") {
+    // It used to be a rear-drive hatchback: a single 3.42:1 differential to
+    // wheels 2 and 3 and a 420 N*m engine, which bogged down in 0.62-friction
+    // ground. Both axles now receive torque.
+    const VehicleDefinition definition = make_excavator_definition(kInvalidBodyId);
+    REQUIRE(definition.differentials.size() == 2u);
+    CHECK(definition.engine_max_torque_nm > 2000.0f);
+    f32 total_ratio = 0.0f;
+    bool front_driven = false;
+    bool rear_driven = false;
+    for (const VehicleDifferentialConfig& differential : definition.differentials) {
+        REQUIRE(differential.engine_torque_ratio > 0.0f);
+        total_ratio += differential.engine_torque_ratio;
+        if (differential.left_wheel == 0 && differential.right_wheel == 1) front_driven = true;
+        if (differential.left_wheel == 2 && differential.right_wheel == 3) rear_driven = true;
+    }
+    CHECK(front_driven);
+    CHECK(rear_driven);
+    CHECK(total_ratio == Approx(1.0f).epsilon(0.01f));
+}
+
+TEST_CASE("the drawn wheels sit where the suspension puts them", "[vehicle][m1]") {
+    // The render mesh used to place its wheels at z +/- 0.95 with a 0.35 m radius
+    // while the suspension used z +/- 1.15 and 0.34 m, which is why the wheels
+    // were drawn buried in the ground. Both now read ExcavatorSpec.
+    const std::array<VehicleWheelConfig, 4> wheels = ExcavatorSpec::wheels();
+    for (const VehicleWheelConfig& wheel : wheels) {
+        CHECK(wheel.radius == Approx(ExcavatorSpec::kWheelRadius));
+        CHECK(wheel.attachment.y == Approx(ExcavatorSpec::kAttachmentY));
+        CHECK(std::abs(wheel.attachment.x) == Approx(ExcavatorSpec::kHalfTrack));
+        CHECK(std::abs(wheel.attachment.z) == Approx(ExcavatorSpec::kWheelbase));
+    }
+    // The chassis box must reach far enough down to meet the axle, or the hull
+    // appears to hover above its own wheels.
+    CHECK(ExcavatorSpec::kChassisHalfExtents.y + ExcavatorSpec::kAttachmentY <=
+          ExcavatorSpec::kWheelRadius);
+}
 
 TEST_CASE("the excavator settles onto its wheels instead of sinking or floating",
           "[vehicle][m1]") {
@@ -135,15 +198,28 @@ TEST_CASE("steering right turns the machine to the driver's right", "[vehicle][m
     REQUIRE(rig.vehicle->valid());
     rig.settle(180);
 
+    // Accumulate the turn rather than reading the final heading. The machine turns
+    // at roughly 0.6 rad/s, so four seconds now laps a full circle and the final
+    // nose direction wraps back around to the start - a heading check would call a
+    // correct right turn a left one. Summing the signed yaw over a shorter window
+    // is speed-independent.
     VehicleControls controls;
     controls.throttle = 1.0f;
     controls.steering = 1.0f; // Jolt: +1 is a right turn
-    rig.drive(controls, 240);
-
-    const Transform transform = rig.chassis_transform();
-    const Vec3 nose = glm::normalize(transform.rotation * Vec3(0.0f, 0.0f, 1.0f));
-    // Turning right from +Z heads towards -X in this right-handed Y-up world.
-    CHECK(nose.x < -0.05f);
+    Vec3 previous = glm::normalize(rig.chassis_transform().rotation * Vec3(0.0f, 0.0f, 1.0f));
+    f32 swept = 0.0f;
+    for (u32 step = 0; step < 100; ++step) {
+        rig.vehicle->set_controls(controls);
+        rig.physics.step();
+        const Vec3 nose =
+            glm::normalize(rig.chassis_transform().rotation * Vec3(0.0f, 0.0f, 1.0f));
+        // Positive sweep is a turn to the driver's left (see the yaw convention in
+        // Vehicle.h), so a right turn accumulates a negative angle.
+        swept += std::atan2(previous.z * nose.x - previous.x * nose.z,
+                            glm::dot(previous, nose));
+        previous = nose;
+    }
+    CHECK(swept < -0.25f);
 }
 
 TEST_CASE("the excavator resists rolling over in a hard turn", "[vehicle][m1]") {
@@ -240,14 +316,14 @@ TEST_CASE("anti-roll bars reduce lean once the roll limiter is out of the way",
         body.debug_name = "chassis";
         body.motion = BodyMotion::Dynamic;
         body.layer = CollisionLayer::Vehicle;
-        body.transform.position = Vec3(0.0f, 1.1f, 0.0f);
-        body.shape = CollisionShapeDescription::make_box(Vec3(1.0f, 0.65f, 1.6f));
-        body.mass_override_kg = 900.0f;
+        body.transform.position =
+            Vec3(0.0f, ExcavatorSpec::kAxleDrop() + 0.05f, 0.0f);
+        body.shape = CollisionShapeDescription::make_box(ExcavatorSpec::kChassisHalfExtents);
+        body.mass_override_kg = ExcavatorSpec::kMassKg;
         body.material.friction = 0.8f;
         const BodyId chassis = physics.create_body(body);
 
-        VehicleDefinition definition;
-        definition.chassis = chassis;
+        VehicleDefinition definition = make_excavator_definition(chassis);
         for (VehicleAntiRollBarConfig& bar : definition.anti_roll_bars) {
             bar.stiffness = bar_stiffness;
         }

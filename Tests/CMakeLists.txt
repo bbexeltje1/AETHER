@@ -68,6 +68,12 @@ aether_add_test_suite(AetherTests_Physics
     Physics/PhysicsInteractionTests.cpp
     Physics/VehicleHandlingTests.cpp
 )
+# The excavator spec lives in the game layer, and the handling tests drive the
+# same machine the game spawns - so the fixture cannot drift from the game's
+# mass, extents, suspension geometry or torque.
+target_link_libraries(AetherTests_Physics PRIVATE AetherGameWorld)
+target_include_directories(AetherTests_Physics PRIVATE
+    ${PROJECT_SOURCE_DIR}/Game/World/Include)
 
 # ---------------------------------------------------------------------------
 # Game: gameplay systems that ship with AETHER: OUTPOST

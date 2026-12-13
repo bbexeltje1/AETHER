@@ -616,6 +616,10 @@ BodyId PhysicsWorld::create_body(const BodyDefinition& definition) {
             mass = shape_volume(definition.shape) * definition.material.density;
         }
         mass = std::max(mass, 0.01f);
+        // The centre of mass is the shape's centroid: this Jolt version's
+        // MassProperties carries only mass and inertia, with no offset field, so
+        // stability has to come from geometry (track width, spring rate,
+        // anti-roll bars) rather than from lowering the roll centre.
         settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
         settings.mMassPropertiesOverride.mMass = mass;
     }
@@ -1336,17 +1340,32 @@ Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
     settings.mMaxPitchRollAngle = std::clamp(definition.max_pitch_roll_angle_radians,
                                              0.0f, JPH::JPH_PI);
     auto controller_settings = new JPH::WheeledVehicleControllerSettings();
-    controller_settings->mEngine.mMaxTorque = 420.0f;
+    // Torque and drivetrain come from the definition. They used to be literals
+    // here, which meant every vehicle in the project was a 420 N*m rear-wheel
+    // drive hatchback no matter what the caller asked for.
+    controller_settings->mEngine.mMaxTorque = std::max(0.0f, definition.engine_max_torque_nm);
     controller_settings->mEngine.mNormalizedTorque.Clear();
     controller_settings->mEngine.mNormalizedTorque.AddPoint(0.0f, 0.65f);
     controller_settings->mEngine.mNormalizedTorque.AddPoint(0.45f, 1.0f);
     controller_settings->mEngine.mNormalizedTorque.AddPoint(1.0f, 0.72f);
-    JPH::VehicleDifferentialSettings rear_diff;
-    rear_diff.mLeftWheel = 2;
-    rear_diff.mRightWheel = 3;
-    rear_diff.mDifferentialRatio = 3.42f;
-    rear_diff.mEngineTorqueRatio = 1.0f;
-    controller_settings->mDifferentials.push_back(rear_diff);
+    if (definition.differentials.empty()) {
+        // Historical default: one driven rear axle.
+        JPH::VehicleDifferentialSettings rear_diff;
+        rear_diff.mLeftWheel = 2;
+        rear_diff.mRightWheel = 3;
+        rear_diff.mDifferentialRatio = 3.42f;
+        rear_diff.mEngineTorqueRatio = 1.0f;
+        controller_settings->mDifferentials.push_back(rear_diff);
+    } else {
+        for (const VehicleDifferentialConfig& differential : definition.differentials) {
+            JPH::VehicleDifferentialSettings jolt_diff;
+            jolt_diff.mLeftWheel = differential.left_wheel;
+            jolt_diff.mRightWheel = differential.right_wheel;
+            jolt_diff.mDifferentialRatio = std::max(0.01f, differential.differential_ratio);
+            jolt_diff.mEngineTorqueRatio = std::clamp(differential.engine_torque_ratio, 0.0f, 1.0f);
+            controller_settings->mDifferentials.push_back(jolt_diff);
+        }
+    }
     settings.mController = controller_settings;
 
     for (const VehicleWheelConfig& wheel : definition.wheels) {
@@ -1477,10 +1496,17 @@ std::array<VehicleWheelState, 4> Vehicle::wheel_states() const {
         states[i].longitudinal_friction = wheel->mCombinedLongitudinalFriction;
         states[i].lateral_friction = wheel->mCombinedLateralFriction;
         states[i].normal_impulse = wheel->GetSuspensionLambda();
-        // Jolt's lambda is a per-unit-mass impulse coefficient: force = lambda/dt *
-        // mass, where the mass is the chassis the suspension pushes against.
-        states[i].normal_force_newtons = states[i].normal_impulse * impl_->chassis_mass /
-                                         impl_->fixed_dt;
+        // Jolt's GetSuspensionLambda() is an already-mass-scaled impulse
+        // coefficient: divided by dt it is the wheel load in Newtons, and the four
+        // values sum to mass * gravity at rest. Verified at 900 kg and at the
+        // excavator's 4.2 t by Tests/Physics/VehicleHandlingTests.
+        //
+        // The old expression also multiplied by the chassis mass, so it reported
+        // 172 MN of wheel load on the 4.2 t machine instead of 41 kN - a factor of
+        // 4175 - while gameplay code consumed it to size wheel ruts. The header
+        // documented the "sums to mass * gravity" invariant but nothing asserted
+        // it, which is why it survived.
+        states[i].normal_force_newtons = states[i].normal_impulse / impl_->fixed_dt;
         states[i].longitudinal_impulse = wheel->GetLongitudinalLambda();
         if (wheel->HasContact()) {
             states[i].contact_longitudinal = from_jolt(wheel->GetContactLongitudinal());

@@ -1,4 +1,5 @@
 #include <Aether/Game/Environment/WorldSimulation.h>
+#include <Aether/Game/Vehicle/ExcavatorSpec.h>
 #include <Aether/Game/Vehicle/RoverTerrainInteractor.h>
 #include <Aether/Game/Outpost/OutpostBuilder.h>
 #include <Aether/Game/Outpost/OutpostColliders.h>
@@ -22,6 +23,7 @@
 #include <backends/imgui_impl_sdlrenderer3.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -145,6 +147,7 @@ struct Challenge {
     MeshHandle excavator_mesh = kInvalidMesh;
     MeshHandle person_mesh = kInvalidMesh;
     MeshHandle bucket_mesh = kInvalidMesh;
+    MeshHandle arm_mesh = kInvalidMesh;
     /// The outpost the player is digging for. Without it the world was an empty
     /// plane with two objects on it, which is why the playable game looked so
     /// much worse than the offline render of the same terrain.
@@ -246,13 +249,21 @@ struct Challenge {
         vehicle.debug_name = "excavation_rover_chassis";
         vehicle.motion = BodyMotion::Dynamic;
         vehicle.layer = CollisionLayer::Vehicle;
+        // One description of the machine, shared with the renderer and the tests
+        // (Aether/Game/Vehicle/ExcavatorSpec.h). Chassis box, mass, suspension
+        // geometry, torque and drivetrain all come from there.
         vehicle.transform.position =
-            Vec3(kTrench.x - 6.0f, ground_y(kTrench.x - 6.0f, kTrench.z) + 1.1f, kTrench.z);
-        vehicle.shape = CollisionShapeDescription::make_box(Vec3(1.0f, 0.65f, 1.6f));
-        vehicle.mass_override_kg = 900.0f;
+            Vec3(kTrench.x - 6.0f,
+                 ground_y(kTrench.x - 6.0f, kTrench.z) + ExcavatorSpec::kAxleDrop() + 0.05f,
+                 kTrench.z);
+        vehicle.shape = CollisionShapeDescription::make_box(ExcavatorSpec::kChassisHalfExtents);
+        vehicle.mass_override_kg = ExcavatorSpec::kMassKg;
         vehicle.material.friction = 0.8f;
-        vehicle.material.linear_damping = 0.25f;
-        vehicle.material.angular_damping = 0.9f;
+        // A four-tonne machine should not be damped like a hatchback: linear
+        // damping 0.25 killed rolling resistance only after the fact, and the 0.9
+        // angular damping made it feel like it was moving through syrup.
+        vehicle.material.linear_damping = 0.06f;
+        vehicle.material.angular_damping = 0.35f;
         excavator = physics.create_body(vehicle);
         // The bucket hangs off the chassis on a motorised hinge, with the hinge
         // axis across the machine so it curls towards itself like a backhoe. The
@@ -273,18 +284,23 @@ struct Challenge {
         //            accelerates, which was strong enough to mask the steering.
         DiggingToolMount mount;
         mount.anchor_body = excavator;
-        mount.local_anchor = Vec3(0.0f, -0.05f, 1.45f);
+        // Measured against ExcavatorSpec, same as the hull: the anchor sits just
+        // outside the front face of the chassis box and the bucket hangs a bucket
+        // depth further forward. Overlapping the two collision shapes wedges the
+        // hinge solid at any torque, so these cannot be eyeballed independently of
+        // the box extents - when the hull grew from 1.6 m to 1.6 m half-depth the
+        // old anchor at z=1.45 ended up inside it.
+        mount.local_anchor = ExcavatorArmSpec::kHinge;
         mount.local_axis = Vec3(1.0f, 0.0f, 0.0f);
-        mount.local_bucket_rest = Vec3(0.0f, -0.10f, 2.60f);
+        mount.local_bucket_rest = ExcavatorArmSpec::kBucketRest;
         bucket = std::make_unique<JoltDiggingTool>(physics, terrain, terrain_sync, mount, 0.5f);
         // A hinge motor runs continuously in Jolt and reacts against the chassis.
         // Left driving the bucket at rest it applies a steady yaw torque, which
         // reads as the machine veering on its own. The real tool holds position
         // until commanded, so park the motor here; scoop() and dump() wind it.
-        bucket->command_hinge(0.0f, 1400.0f);
-        VehicleDefinition vehicle_definition;
-        vehicle_definition.chassis = excavator;
-        excavator_vehicle = std::make_unique<Vehicle>(physics, vehicle_definition);
+        bucket->command_hinge(0.0f, ExcavatorArmSpec::kHingeTorqueNm);
+        excavator_vehicle =
+            std::make_unique<Vehicle>(physics, make_excavator_definition(excavator));
         tracks = std::make_unique<RoverTerrainInteractor>(terrain);
         CharacterDefinition character;
         character.position =
@@ -313,23 +329,34 @@ struct Challenge {
             terrain_draws.push_back(TerrainDraw{scene.add_mesh(terrain.rebuild_chunk(i)), origin,
                                                   chunk.world_bounds(terrain.settings().cell_size)});
         }
+        // The hull is built from the same half extents as the collision box, so
+        // the body you see is the body that collides. The wheels are placed from
+        // ExcavatorSpec too: their offsets used to be z +/- 0.95 here against the
+        // suspension's z +/- 1.15, which is why the wheels were drawn buried.
         MeshBuilder machine;
-        machine.add_box(Vec3(1.0f, 0.55f, 1.5f), Transform{}, kDefaultMaterial,
-                        Vec4(0.22f, 0.43f, 0.55f, 1.0f));
-        machine.add_box(Vec3(0.73f, 0.44f, 0.62f),
-                        Transform{Vec3(0.0f, 0.77f, -0.22f)}, kDefaultMaterial,
-                        Vec4(0.43f, 0.63f, 0.69f, 1.0f));
-        machine.add_box(Vec3(0.46f, 0.12f, 0.66f),
-                        Transform{Vec3(0.0f, 0.15f, 2.0f)}, kDefaultMaterial,
-                        Vec4(0.82f, 0.58f, 0.18f, 1.0f));
-        for (const f32 x : {-0.9f, 0.9f}) {
-            for (const f32 z : {-0.95f, 0.95f}) {
-                Transform wheel;
-                wheel.position = Vec3(x, -0.36f, z);
-                wheel.rotation = glm::angleAxis(glm::radians(90.0f), Vec3(0.0f, 0.0f, 1.0f));
-                machine.add_cylinder(0.35f, 0.35f, 0.16f, 12, wheel, kDefaultMaterial,
-                                     Vec4(0.10f, 0.12f, 0.13f, 1.0f));
-            }
+        machine.add_box(ExcavatorSpec::kChassisHalfExtents, Transform{}, kDefaultMaterial,
+                        Vec4(0.24f, 0.45f, 0.56f, 1.0f));
+        // Cab, set back over the rear axle so the machine reads as a machine.
+        machine.add_box(Vec3(0.62f, 0.52f, 0.58f),
+                        Transform{Vec3(0.0f, ExcavatorSpec::kChassisHalfExtents.y + 0.52f, -0.55f)},
+                        kDefaultMaterial, Vec4(0.46f, 0.66f, 0.72f, 1.0f));
+        // Rear counterweight, opposite the bucket.
+        machine.add_box(Vec3(0.86f, 0.34f, 0.30f),
+                        Transform{Vec3(0.0f, 0.10f, -ExcavatorSpec::kChassisHalfExtents.z - 0.28f)},
+                        kDefaultMaterial, Vec4(0.30f, 0.32f, 0.34f, 1.0f));
+        // Orange boom arms reaching forward to the bucket hinge.
+        for (const f32 x : {-0.55f, 0.55f}) {
+            machine.add_box(Vec3(0.13f, 0.13f, 0.62f),
+                            Transform{Vec3(x, 0.12f, ExcavatorSpec::kChassisHalfExtents.z + 0.55f)},
+                            kDefaultMaterial, Vec4(0.82f, 0.58f, 0.18f, 1.0f));
+        }
+        const std::array<VehicleWheelConfig, 4> wheels = ExcavatorSpec::wheels();
+        for (const VehicleWheelConfig& wheel_config : wheels) {
+            Transform wheel;
+            wheel.position = wheel_config.attachment;
+            wheel.rotation = glm::angleAxis(glm::radians(90.0f), Vec3(0.0f, 0.0f, 1.0f));
+            machine.add_cylinder(wheel_config.radius, wheel_config.radius, wheel_config.width,
+                                 14, wheel, kDefaultMaterial, Vec4(0.10f, 0.12f, 0.13f, 1.0f));
         }
         excavator_mesh = scene.add_mesh(machine.build());
 
@@ -337,13 +364,25 @@ struct Challenge {
         // and drags instead of being welded to the chassis. Sized to match the
         // collision box the tool creates (0.62 x 0.28 x 0.78 half extents).
         MeshBuilder scoop;
-        scoop.add_box(Vec3(0.62f, 0.28f, 0.78f), Transform{}, kDefaultMaterial,
+        scoop.add_box(ExcavatorArmSpec::kBucketHalfExtents, Transform{}, kDefaultMaterial,
                       Vec4(0.78f, 0.52f, 0.16f, 1.0f));
         // A lip along the cutting edge, so the bucket reads as a bucket.
         scoop.add_box(Vec3(0.62f, 0.07f, 0.10f),
-                      Transform{Vec3(0.0f, -0.20f, 0.78f)}, kDefaultMaterial,
+                      Transform{ExcavatorArmSpec::kLipLocal}, kDefaultMaterial,
                       Vec4(0.55f, 0.36f, 0.11f, 1.0f));
         bucket_mesh = scene.add_mesh(scoop.build());
+
+        // A slim arm from the hinge back to the bucket, in bucket-local space. The
+        // bucket is drawn from the simulated hinge pose, so without this it orbits
+        // the hull at the end of nothing and reads as a floating box. The offset is
+        // almost pure -Z, so an axis-aligned box along Z is an honest
+        // approximation and cannot drift out of alignment.
+        MeshBuilder arm;
+        const Vec3 arm_from = ExcavatorArmSpec::kHinge - ExcavatorArmSpec::kBucketRest;
+        arm.add_box(Vec3(0.09f, 0.09f, std::abs(arm_from.z) * 0.5f),
+                    Transform{arm_from * 0.5f}, kDefaultMaterial,
+                    Vec4(0.66f, 0.47f, 0.16f, 1.0f));
+        arm_mesh = scene.add_mesh(arm.build());
 
         MeshBuilder person;
         const Vec4 suit(0.72f, 0.62f, 0.44f, 1.0f);
@@ -442,10 +481,19 @@ struct Challenge {
             instances.push_back(vehicle);
         }
         if (bucket && bucket->valid() && bucket_mesh != kInvalidMesh) {
+            const Transform bucket_pose = bucket->bucket_transform();
             SceneInstance scoop;
             scoop.mesh = bucket_mesh;
-            scoop.transform = bucket->bucket_transform();
+            scoop.transform = bucket_pose;
             instances.push_back(scoop);
+            // Same pose: the arm is a rigid extension of the bucket back to the
+            // hinge, so it follows the curl exactly.
+            if (arm_mesh != kInvalidMesh) {
+                SceneInstance arm;
+                arm.mesh = arm_mesh;
+                arm.transform = bucket_pose;
+                instances.push_back(arm);
+            }
         }
         if (!in_vehicle() && !first_person && person_mesh != kInvalidMesh) {
             SceneInstance human;
@@ -530,7 +578,7 @@ struct Challenge {
         if (!in_vehicle() || !bucket || !bucket->valid()) return;
         // Enough torque to raise the bucket's own weight and bite: at 1 m of
         // leverage a 55 kg bucket needs ~540 N*m just to hold itself up.
-        bucket->command_hinge(-1.3f, 1400.0f);
+        bucket->command_hinge(-1.3f, ExcavatorArmSpec::kHingeTorqueNm);
         scooping = true;
     }
 
@@ -545,15 +593,31 @@ struct Challenge {
         const Vec3 position = vehicle_position();
         if (glm::distance(Vec2(position.x, position.z), Vec2(kDumpZone.x, kDumpZone.z)) > 8.0f)
             return;
-        bucket->command_hinge(1.3f, 1400.0f);
+        bucket->command_hinge(1.3f, ExcavatorArmSpec::kHingeTorqueNm);
         scooping = false;
     }
 
     /// Called every fixed step. Advances the bucket, applies the cut when the
     /// hinge is being driven, and accounts for soil that leaves the bucket.
+    /// Curl beyond which the bucket would tip its load back out over its own lip.
+    ///
+    /// The tool spills once the hinge passes the soil's angle of repose while the
+    /// scoop is not cutting. Holding SPACE used to drive the curl straight through
+    /// that angle, so a full bucket emptied itself mid-lift and the machine could
+    /// not carry anything to the dump zone. Stopping the curl at a working angle
+    /// keeps the load where physics put it.
+    static constexpr f32 kMaxScoopCurl = 0.80f;
+
     void update_bucket(f32 dt) {
         if (!bucket || !bucket->valid()) return;
         const bool cutting = scooping && bucket_in_soil();
+        if (scooping) {
+            // Only drive the hinge while there is room to curl; past this the
+            // bucket holds its position and keeps its payload.
+            const f32 curl = bucket->hinge_angle();
+            if (curl <= -kMaxScoopCurl) bucket->command_hinge(0.0f, ExcavatorArmSpec::kHingeTorqueNm);
+            else bucket->command_hinge(-1.3f, ExcavatorArmSpec::kHingeTorqueNm);
+        }
         const ExcavationStepResult step = bucket->update(dt, cutting);
         excavated += step.excavated_volume;
         deposited += step.volume_settled;
@@ -1005,27 +1069,40 @@ int run_gameplay_check() {
         MoveInput input;
         input.forward = 1.0f;
         input.lateral = lateral;
-        const Transform start_transform = probe.physics.get_transform(probe.excavator);
-        const Vec3 start_nose = glm::normalize(
-            start_transform.rotation * Vec3(0.0f, 0.0f, 1.0f));
-        for (u32 step = 0; step < 240; ++step) {
+        // Accumulate the signed yaw step by step rather than comparing two
+        // headings. The machine now covers a lot of ground in two seconds, and a
+        // single start/end comparison either wraps past pi on a fast turn or gets
+        // thrown by the hull bouncing up a trench wall. Summing the per-step sweep
+        // is monotonic in what we actually care about: which way it turned.
+        // Let the machine settle onto its wheels first. It spawns a fraction above
+        // the ground and drops; measuring during that drop mixed suspension
+        // rebound into the turn direction. This check is about which way a steering
+        // input turns the machine, not about the drop.
+        for (u32 step = 0; step < 45; ++step) {
+            probe.update(Vec3(0.0f), probe_view, probe.physics.fixed_timestep());
+        }
+        Vec3 previous = glm::normalize(
+            probe.physics.get_transform(probe.excavator).rotation * Vec3(0.0f, 0.0f, 1.0f));
+        f32 swept = 0.0f;
+        for (u32 step = 0; step < 110; ++step) {
             probe.update(input.to_world(probe_view), probe_view,
                          probe.physics.fixed_timestep());
+            const Vec3 nose = glm::normalize(
+                probe.physics.get_transform(probe.excavator).rotation * Vec3(0.0f, 0.0f, 1.0f));
+            // Positive is a turn to the player's left, per the yaw convention in
+            // Aether/Physics/Vehicle.h.
+            swept += std::atan2(previous.z * nose.x - previous.x * nose.z,
+                                glm::dot(previous, nose));
+            previous = nose;
         }
-        const Transform end_transform = probe.physics.get_transform(probe.excavator);
-        const Vec3 end_nose = glm::normalize(
-            end_transform.rotation * Vec3(0.0f, 0.0f, 1.0f));
-        // Signed yaw about +Y, positive for a turn to the player's left.
-        const f32 cross_y = start_nose.z * end_nose.x - start_nose.x * end_nose.z;
-        const f32 angle = std::atan2(cross_y, glm::dot(start_nose, end_nose));
-        std::printf("      lateral=%+.0f: turned %+.3f rad\n", lateral, angle);
-        return angle;
+        std::printf("      lateral=%+.0f: swept %+.3f rad\n", lateral, swept);
+        return swept;
     };
     const f32 turned_right_key = heading_delta(1.0f);
     const f32 turned_left_key = heading_delta(-1.0f);
-    check(turned_right_key < -0.02f,
+    check(turned_right_key < -0.08f,
           "D curves the excavator towards the player's right");
-    check(turned_left_key > 0.02f,
+    check(turned_left_key > 0.08f,
           "A curves the excavator towards the player's left");
 
     // --- bucket follows the machine -----------------------------------------

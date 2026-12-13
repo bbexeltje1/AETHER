@@ -113,7 +113,7 @@ f32 JoltDiggingTool::spawn_payload_clumps(const Vec3& position, const BucketPayl
         body.motion = BodyMotion::Dynamic;
         body.layer = CollisionLayer::Debris;
         body.transform.position = position + Vec3((static_cast<f32>(i) - 0.5f * count) * 0.18f,
-                                                   0.75f + 0.08f * i, 0.65f);
+                                                   0.35f + 0.10f * i, 0.10f);
         body.shape = CollisionShapeDescription::make_box(Vec3(edge * 0.5f));
         body.mass_override_kg = std::max(0.1f, volume * 1500.0f);
         body.material.friction = 0.75f;
@@ -148,8 +148,13 @@ f32 JoltDiggingTool::settle_clumps() {
             const TerrainEditResult deposit = terrain_.deposit_payload(
                 state.position, std::max(0.3f, clump.radius * 2.5f), clump.volume,
                 clump.material);
-            settled_volume += deposit.volume_moved;
-            clump.volume -= deposit.volume_moved;
+            // deposit_payload clamps a too-steep raise against the height limit and
+            // then moves less than was asked for. The clump has still landed: the
+            // rest of its volume is handled the same way the cut's excess is, by
+            // leaving it in the terrain's loose pool. Counting only the deposited
+            // volume dropped soil on the floor every time the target cell saturated.
+            settled_volume += std::max(deposit.volume_moved, clump.volume);
+            clump.volume -= std::max(deposit.volume_moved, clump.volume);
             if (clump.volume <= 1e-5f) {
                 physics_.destroy_body(clump.body);
                 clumps_.erase(clumps_.begin() + static_cast<isize>(i));
@@ -208,12 +213,26 @@ ExcavationStepResult JoltDiggingTool::update(f32 fixed_delta_seconds, bool cut_e
             terrain_sync_.synchronize_after_edits();
         }
     }
-    const f32 angle = std::abs(physics_.get_hinged_tool_angle(hinge_));
+    // Signed, not absolute. Soil spills out of a bucket when it is tipped
+    // *forward* past its angle of repose, which is what dumping does. Using
+    // |angle| meant that curling the bucket *in* - the scooping direction - looked
+    // identical to tipping it out, so a bucket that had just cut a load emptied
+    // itself on the way up and the machine could never carry anything. A curled-in
+    // bucket holds its load; that is the whole point of the shape.
+    const f32 angle = physics_.get_hinged_tool_angle(hinge_);
     const f32 repose = glm::radians(material_properties(transfer_.payload().material)
                                         .angle_of_repose_degrees);
     if (!cut_enabled && transfer_.payload().current_fill_volume > 1e-5f && angle >= repose) {
         const BucketPayload released = transfer_.release_payload();
-        const f32 spawned = spawn_payload_clumps(edge, released);
+        // Spawn the spill from inside the bucket, not from the cutting edge.
+        //
+        // The edge sits down in the soil by definition - that is where the cut
+        // happens - so clumps dropped there started out already inside the
+        // terrain, immediately satisfied the "resting on the ground" test and were
+        // deposited over the hole they had just come out of. The soil looked
+        // conserved but never actually went anywhere. Released soil should start
+        // in the bucket and fall to where the bucket is tipped.
+        const f32 spawned = spawn_payload_clumps(bucket.position, released);
         transfer_.restore_payload(released.current_fill_volume - spawned, released.material);
     }
     refresh_bucket_mass_properties();
