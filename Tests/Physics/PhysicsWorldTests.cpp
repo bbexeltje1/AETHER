@@ -126,6 +126,12 @@ TEST_CASE("Virtual character supports sprint, jump, and render interpolation", "
     world.step();
     CHECK(world.get_character_state(character).velocity.y > 0.0f);
     CHECK_FALSE(world.get_character_state(character).grounded);
+    const Vec3 respawn_position(3.0f, 2.0f, -4.0f);
+    world.set_character_position(character, respawn_position);
+    CHECK(glm::length(world.get_interpolated_character_position(character, 0.0f) -
+                      respawn_position) < 1e-5f);
+    CHECK(glm::length(world.get_interpolated_character_position(character, 1.0f) -
+                      respawn_position) < 1e-5f);
 
     CharacterDefinition comparison = definition;
     comparison.position = Vec3(-10.0f, 0.95f, 0.0f);
