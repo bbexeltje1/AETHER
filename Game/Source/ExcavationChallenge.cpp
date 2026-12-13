@@ -1206,12 +1206,14 @@ int run_gameplay_check() {
     for (u32 step = 0; step < 90; ++step)
         challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
     const f32 right_pivot = signed_pivot_yaw(0.65f);
+    std::printf("      D pivot yaw %.3f rad ", right_pivot);
     check(right_pivot < -0.20f && right_pivot > -2.8f,
           "D counter-rotates tracks and turns the crawler to driver-right");
     challenge.set_tank_drive_input(TrackedVehicleControls{0.0f, 0.0f, 1.0f});
     for (u32 step = 0; step < 90; ++step)
         challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
     const f32 left_pivot = signed_pivot_yaw(-0.65f);
+    std::printf("A pivot yaw %.3f rad ", left_pivot);
     check(left_pivot > 0.20f && left_pivot < 2.8f,
           "A counter-rotates tracks and turns the crawler to driver-left");
 

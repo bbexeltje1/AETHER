@@ -1852,15 +1852,17 @@ void TrackedVehicle::set_controls(const TrackedVehicleControls& controls) {
         std::isfinite(controls.brake) ? controls.brake : 0.0f, 0.0f, 1.0f);
 
     f32 forward = throttle;
-    f32 left_ratio = 1.0f + steering;
-    f32 right_ratio = 1.0f - steering;
+    // Jolt defines its left track on local -X for a +Z-forward vehicle.
+    // Positive steering is driver-right, so the right track must run faster.
+    f32 left_ratio = 1.0f - steering;
+    f32 right_ratio = 1.0f + steering;
     if (std::abs(throttle) < 0.02f && std::abs(steering) > 0.02f) {
         // Counter-rotating tracks pivot the machine around its centre. Jolt
         // requires a nonzero drive input for the engine to deliver torque. Use
         // a moderate engine command: 0.85 spun the crawler through several turns
         // during a short key hold, making the controls far too sensitive.
-        forward = 0.45f;
-        left_ratio = steering > 0.0f ? 1.0f : -1.0f;
+        forward = 0.35f;
+        left_ratio = steering > 0.0f ? -1.0f : 1.0f;
         right_ratio = -left_ratio;
     }
     left_ratio = std::clamp(left_ratio, -1.0f, 1.0f);

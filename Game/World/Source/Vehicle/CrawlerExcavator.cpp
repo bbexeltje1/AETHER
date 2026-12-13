@@ -80,10 +80,9 @@ TrackedVehicleDefinition make_crawler_excavator_definition(BodyId chassis) {
     for (u32 side = 0; side < 2; ++side) {
         for (usize station = 0; station < kLongitudinal.size(); ++station) {
             TrackedWheelConfig wheel;
-            // The camera basis defines driver-right as -X while looking +Z.
-            // Jolt's left track must therefore sit at +X, not at -X.
-            const f32 x = side == 0 ? CrawlerExcavatorSpec::kTrackHalfGauge
-                                    : -CrawlerExcavatorSpec::kTrackHalfGauge;
+            // Match Jolt ETrackSide: left is local -X, right is local +X.
+            const f32 x = side == 0 ? -CrawlerExcavatorSpec::kTrackHalfGauge
+                                    : CrawlerExcavatorSpec::kTrackHalfGauge;
             wheel.attachment = Vec3(x, -0.08f, kLongitudinal[station]);
             wheel.radius = CrawlerExcavatorSpec::kTrackRollerRadius;
             wheel.width = CrawlerExcavatorSpec::kTrackRollerWidth;
