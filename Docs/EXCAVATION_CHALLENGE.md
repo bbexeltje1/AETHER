@@ -56,8 +56,11 @@ driver; it does not provide a visible window.
 ## Challenge controls and goal
 
 - **WASD / arrow keys:** walk on foot; drive while seated in the excavator.
-  **A** and **D** move the machine to the driver's left and right; the steering is
-  relative to the machine, so it stays correct whichever way it is pointing.
+  Movement is **relative to the camera**, not to the machine: **W** goes where you
+  are looking, **A** and **D** steer the machine towards that aim, and pointing the
+  camera behind the machine and pressing W reverses. This is deliberate: with a
+  mouse-look camera the player aims with the mouse, and interpreting the keys
+  against the chassis instead makes A and D feel like they are steering the view.
 - **Mouse:** look around. Moving the mouse right turns the view right.
 - **C:** toggle third-person follow / first person.
 - **E:** enter when near the blue excavator; press again to exit at a clear side.
@@ -69,6 +72,20 @@ driver; it does not provide a visible window.
 
 Complete the objective by delivering at least 0.35 m³. The top progress bars show
 excavated and delivered volume, and the third bar shows how full the bucket is.
+
+### What you should see
+
+You start on foot, west of the excavator with the camera already facing it. Ahead
+are the excavator, its orange bucket and a green pad; on the ridge about 80 m away
+is the outpost the soil is being cut for, and the ground around you is rolling
+hills, not a plain.
+
+If the world is flat and empty, the build is stale - the challenges' own
+`--gameplay-check` asserts terrain relief, outpost population, and that the
+excavator, bucket and player are each in the draw list exactly once. A frame can be
+rendered without a GPU for comparison:
+
+    ./AetherExcavationChallenge --screenshot view.png --screenshot-yaw 1.5708
 
 ### The bucket is a real hinged body
 
