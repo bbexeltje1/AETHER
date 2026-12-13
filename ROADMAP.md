@@ -70,6 +70,7 @@ and a GPU backend are not built yet, so the game renders offline.
 | Triangle rasteriser (edge functions, barycentrics, perspective-correct depth) | Done | `SoftwareRenderer` |
 | Back-face culling, near/far clipping, frustum culling | Done | per-instance and per-triangle |
 | Directional + sky/ambient lighting, tone mapping | Done | `srgb_to_linear` at the shading boundary |
+| Directional shadow map for explicitly marked instances | Partial | Fixed 192x192 software reference map with filtered sampling; first-person hidden head retains its shadow; Vulkan backend owns production GPU resources |
 | Terrain chunk rendering, wind-blown dust fog | Done | analytic height-integrated fog + uniform extinction |
 | PNG frame output | Done | `PngCodec`, `save_frame_png` |
 | Deterministic, seeded geometry per prop | Done | `generate_prop_mesh` |
