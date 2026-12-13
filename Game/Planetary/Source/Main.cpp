@@ -402,12 +402,22 @@ int main() {
             const DVec3 up_world = camera_up_world(forward_world);
 
             // Sample the biome directly under the camera for the developer HUD.
+            // Address the *nearest* body: using the planet's transform and recipe
+            // while flying over the moon reports the wrong biome and temperature.
             PlanetTerrainBiomeSample camera_biome;
-            const DVec3 camera_body_direction = glm::normalize(
-                glm::conjugate(planet_state->orientation) *
-                (camera_world - planet_state->position_m));
-            const bool have_camera_biome =
-                planet_biome_system->sample_surface(camera_body_direction, camera_biome);
+            bool have_camera_biome = false;
+            if (nearest_body != nullptr) {
+                const auto& nearest_recipe = nearest_body->id == kMoonId
+                                                 ? moon_biome_system
+                                                 : planet_biome_system;
+                const DVec3 nearest_relative = camera_world - nearest_body->position_m;
+                if (glm::length2(nearest_relative) > 1e-9 && nearest_recipe) {
+                    const DVec3 camera_body_direction = glm::normalize(
+                        glm::conjugate(nearest_body->orientation) * nearest_relative);
+                    have_camera_biome =
+                        nearest_recipe->sample_surface(camera_body_direction, camera_biome);
+                }
+            }
 
             frame_terrain.bodies.push_back(to_render_transform(*planet_state));
             frame_terrain.bodies.push_back(to_render_transform(*moon_state));
@@ -524,7 +534,9 @@ int main() {
             if (have_camera_biome) {
                 const std::string_view biome_name =
                     PlanetTerrainBiomeSystem::biome_name(camera_biome.biome);
-                ImGui::Text("Biome under camera: %.*s  |  %.1f C, moisture %.2f",
+                ImGui::Text("Biome under camera (%s): %.*s  |  %.1f C, moisture %.2f",
+                            nearest_body != nullptr && nearest_body->id == kMoonId ? "Luna"
+                                                                                  : "Terra",
                             static_cast<int>(biome_name.size()), biome_name.data(),
                             camera_biome.temperature_c, camera_biome.moisture);
             }
