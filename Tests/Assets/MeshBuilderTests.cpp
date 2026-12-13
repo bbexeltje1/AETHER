@@ -365,3 +365,104 @@ TEST_CASE("Mixed primitives produce contiguous material runs", "[assets][mesh]")
     for (const SubMesh& submesh : mesh.submeshes) covered += submesh.index_count;
     REQUIRE(covered == mesh.indices.size());
 }
+
+namespace {
+
+/// Counts triangles whose geometric normal disagrees with the vertex normals it
+/// carries. Every primitive is a closed or single-sided outward surface, so this
+/// must be zero: a triangle wound inward is invisible to the renderer's back-face
+/// test, which is how the rover wheels came to be fully see-through.
+struct WindingTally {
+    u32 outward = 0;
+    u32 inward = 0;
+};
+
+WindingTally tally_winding(const MeshData& mesh) {
+    WindingTally tally;
+    for (usize i = 0; i + 2 < mesh.indices.size(); i += 3) {
+        const Vertex& a = mesh.vertices[mesh.indices[i]];
+        const Vertex& b = mesh.vertices[mesh.indices[i + 1]];
+        const Vertex& c = mesh.vertices[mesh.indices[i + 2]];
+        // Skip degenerate slivers (pole fans produce coincident vertices).
+        if (glm::length(a.position - b.position) < 1e-4f ||
+            glm::length(b.position - c.position) < 1e-4f ||
+            glm::length(a.position - c.position) < 1e-4f) {
+            continue;
+        }
+        const Vec3 face = glm::cross(b.position - a.position, c.position - a.position);
+        if (glm::length2(face) < 1e-12f) continue;
+        const Vec3 average_normal = a.normal + b.normal + c.normal;
+        if (glm::dot(face, average_normal) >= 0.0f) {
+            ++tally.outward;
+        } else {
+            ++tally.inward;
+        }
+    }
+    return tally;
+}
+
+}  // namespace
+
+TEST_CASE("Every primitive is wound outward, so back-face culling keeps it",
+          "[assets][mesh][winding]") {
+    // This is the regression guard for the props that vanished at some camera
+    // angles. The renderer rejects back faces in screen space, so a primitive wound
+    // inside-out draws its far interior - or nothing - depending on where the
+    // camera is. The cylinder was wrong for every side triangle and the capsule for
+    // one whole hemisphere, which made the rover wheels invisible and one end of
+    // every capsule dark.
+    const auto check = [](const char* label, const MeshData& mesh) {
+        const WindingTally tally = tally_winding(mesh);
+        INFO(label << ": outward " << tally.outward << ", inward " << tally.inward);
+        CHECK(tally.outward > 0u);
+        CHECK(tally.inward == 0u);
+    };
+
+    {
+        MeshBuilder b;
+        b.add_box(Vec3(1.0f));
+        check("box", b.build());
+    }
+    {
+        MeshBuilder b;
+        b.add_cylinder(1.0f, 1.0f, 1.0f, 12, Transform{}, kDefaultMaterial, Vec4(1.0f));
+        check("cylinder", b.build());
+    }
+    {
+        MeshBuilder b;
+        b.add_cylinder(1.0f, 1.0f, 1.0f, 12, Transform{}, kDefaultMaterial, Vec4(1.0f),
+                       /*caps=*/false);
+        check("cylinder without caps", b.build());
+    }
+    {
+        MeshBuilder b;
+        b.add_cone(1.0f, 1.0f, 12, Transform{}, kDefaultMaterial, Vec4(1.0f));
+        check("cone", b.build());
+    }
+    {
+        MeshBuilder b;
+        b.add_sphere(1.0f, 16, 8, Transform{}, kDefaultMaterial, Vec4(1.0f));
+        check("sphere", b.build());
+    }
+    {
+        MeshBuilder b;
+        b.add_capsule(1.0f, 1.0f, 16, 3, Transform{}, kDefaultMaterial, Vec4(1.0f));
+        check("capsule", b.build());
+    }
+    {
+        MeshBuilder b;
+        b.add_torus(1.0f, 0.2f, 12, 6, Transform{}, kDefaultMaterial, Vec4(1.0f));
+        check("torus", b.build());
+    }
+    // A rotated primitive: the winding has to survive the transform, which it only
+    // does if the point and normal paths apply the same one.
+    {
+        MeshBuilder b;
+        Transform tilted;
+        tilted.rotation = glm::angleAxis(0.9f, glm::normalize(Vec3(1.0f, 0.4f, 0.2f)));
+        tilted.scale = Vec3(1.0f, 2.0f, 1.0f);
+        b.add_cylinder(0.5f, 0.5f, 1.5f, 10, tilted, kDefaultMaterial, Vec4(1.0f));
+        check("rotated, non-uniform cylinder", b.build());
+    }
+}
+

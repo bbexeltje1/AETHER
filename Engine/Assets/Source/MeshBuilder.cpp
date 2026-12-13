@@ -445,7 +445,17 @@ void MeshBuilder::add_cylinder(f32 radius_bottom, f32 radius_top, f32 half_heigh
         const u32 i3 = push_vertex(Vertex{transform.transform_point(t0),
                                           transform.transform_direction(n0), Vec2(u0, 0.0f),
                                           Vertex::pack_color(color)});
-        indices_.insert(indices_.end(), {i0, i1, i2, i0, i2, i3});
+        // Counter-clockwise seen from outside.
+        //
+        // The order used to be {i0, i1, i2} / {i0, i2, i3}, which is clockwise from
+        // outside: every side triangle of every cylinder was wound inward. The
+        // renderer rejects back faces in screen space, so a cylinder - a rover
+        // wheel, a battery housing, a generator drum, a solar panel post - drew its
+        // far interior instead of its near wall and disappeared entirely from some
+        // angles. The vertex normals were always outward, which is why the shading
+        // of the surviving pixels looked correct and the bug read as poppmg rather
+        // than as broken geometry.
+        indices_.insert(indices_.end(), {i0, i2, i1, i0, i3, i2});
         push_triangle_material();
         push_triangle_material();
     }
@@ -470,8 +480,9 @@ void MeshBuilder::add_cylinder(f32 radius_bottom, f32 radius_top, f32 half_heigh
                 Vertex::pack_color(color)}));
         }
         for (u32 i = 0; i < segments; ++i) {
+            // CCW seen from +Y, matching the outward `up` normal on this ring.
             indices_.insert(indices_.end(),
-                            {center, ring[i], ring[(i + 1) % segments]});
+                            {center, ring[(i + 1) % segments], ring[i]});
             push_triangle_material();
         }
     }
@@ -488,8 +499,9 @@ void MeshBuilder::add_cylinder(f32 radius_bottom, f32 radius_top, f32 half_heigh
                 Vertex::pack_color(color)}));
         }
         for (u32 i = 0; i < segments; ++i) {
+            // CCW seen from -Y, matching the outward `down` normal.
             indices_.insert(indices_.end(),
-                            {center, ring[(i + 1) % segments], ring[i]});
+                            {center, ring[i], ring[(i + 1) % segments]});
             push_triangle_material();
         }
     }
@@ -555,11 +567,20 @@ void MeshBuilder::add_capsule(f32 radius, f32 half_height, u32 segments, u32 cap
                 const f32 theta1 =
                     2.0f * pi * static_cast<f32>(s + 1) / static_cast<f32>(segments);
                 const auto point = [&](f32 phi, f32 theta) {
+                    // `n` is already the outward unit normal on the correct half:
+                    // the `sign * cos(phi)` puts the lower hemisphere's pole at -Y.
+                    //
+                    // The normal used to be `(n.x, sign * n.y, n.z)`, applying the
+                    // sign a second time. On the lower half that negated the
+                    // normal's Y, so the caps were lit as if they faced the other
+                    // way: the shading flipped, the winding check disagreed with
+                    // the geometry, and every capsule end rendered as a dark
+                    // inside-out dome.
                     const Vec3 n(std::sin(phi) * std::cos(theta), sign * std::cos(phi),
                                  std::sin(phi) * std::sin(theta));
                     const Vec3 p = n * radius + Vec3(0.0f, sign * half_height, 0.0f);
                     return Vertex{transform.transform_point(p),
-                                  transform.transform_direction(Vec3(n.x, sign * n.y, n.z)),
+                                  transform.transform_direction(n),
                                   Vec2(theta / (2.0f * pi), phi / (0.5f * pi)),
                                   Vertex::pack_color(color)};
                 };
@@ -567,6 +588,14 @@ void MeshBuilder::add_capsule(f32 radius, f32 half_height, u32 segments, u32 cap
                 const u32 i1 = push_vertex(point(phi0, theta1));
                 const u32 i2 = push_vertex(point(phi1, theta1));
                 const u32 i3 = push_vertex(point(phi1, theta0));
+                // The two hemispheres need opposite winding.
+                //
+                // The mirrored point() (sign * cos(phi) in Y) reverses the ring's
+                // orientation, so one order cannot serve both: the upper half is
+                // outward with {i0,i1,i2} and the lower half with {i0,i2,i1}. This
+                // is not symmetric-looking on paper, which is why the previous
+                // version - reversed for the lower half - had one end lit and the
+                // other end culled from every angle.
                 if (sign > 0.0f) {
                     indices_.insert(indices_.end(), {i0, i1, i2, i0, i2, i3});
                 } else {
@@ -607,7 +636,12 @@ void MeshBuilder::add_torus(f32 major_radius, f32 minor_radius, u32 major_segmen
             const u32 b = push_vertex(point(u1, v0));
             const u32 c = push_vertex(point(u1, v1));
             const u32 d = push_vertex(point(u0, v1));
-            indices_.insert(indices_.end(), {a, b, c, a, c, d});
+            // Reversed: with u along the major circle and v around the tube, this
+            // order points into the tube. The torus is the last primitive that was
+            // still inside-out, and it is small enough that the symptom was not
+            // "invisible" but "the ring is dark and disappears edge-on" - a
+            // generator fuel-tank strap.
+            indices_.insert(indices_.end(), {a, c, b, a, d, c});
             triangle_materials_.push_back(
                 material == kDefaultMaterial && active_material_ != kDefaultMaterial
                     ? active_material_

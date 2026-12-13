@@ -481,3 +481,73 @@ TEST_CASE("The two camera presets frame the outpost", "[game][outpost][render]")
         REQUIRE(glm::length(camera->target - camera->position) > 1.0f);
     }
 }
+
+namespace {
+
+/// Triangles whose geometric normal disagrees with the vertex normals they carry.
+/// The renderer culls back faces in screen space, so an inward-wound triangle is
+/// never drawn at all.
+struct PropWindingTally {
+    u32 outward = 0;
+    u32 inward = 0;
+};
+
+PropWindingTally prop_winding(const MeshData& mesh) {
+    PropWindingTally tally;
+    for (usize i = 0; i + 2 < mesh.indices.size(); i += 3) {
+        const Vertex& a = mesh.vertices[mesh.indices[i]];
+        const Vertex& b = mesh.vertices[mesh.indices[i + 1]];
+        const Vertex& c = mesh.vertices[mesh.indices[i + 2]];
+        if (glm::length(a.position - b.position) < 1e-4f ||
+            glm::length(b.position - c.position) < 1e-4f ||
+            glm::length(a.position - c.position) < 1e-4f) {
+            continue;
+        }
+        const Vec3 face = glm::cross(b.position - a.position, c.position - a.position);
+        if (glm::length2(face) < 1e-12f) continue;
+        const Vec3 average_normal = a.normal + b.normal + c.normal;
+        if (glm::dot(face, average_normal) >= 0.0f) {
+            ++tally.outward;
+        } else {
+            ++tally.inward;
+        }
+    }
+    return tally;
+}
+
+}  // namespace
+
+TEST_CASE("Every generated prop is wound outward and has real bounds", "[outpost][winding]") {
+    // Regression guard for the props that disappeared at some camera angles: the
+    // renderer's back-face test rejects inward-wound triangles, so the rover wheel
+    // was completely invisible (it is a cylinder) and one end of every capsule was
+    // dark. Also asserts the bounds are real, because an unset AABB is treated as
+    // "unknown extents" and defeats frustum culling entirely.
+    const PropKind kinds[] = {
+        PropKind::HabModule,  PropKind::ServiceModule, PropKind::Generator,
+        PropKind::Battery,    PropKind::SolarPanel,    PropKind::Terminal,
+        PropKind::Crate,      PropKind::Container,     PropKind::Rock,
+        PropKind::Debris,     PropKind::Catwalk,       PropKind::Ladder,
+        PropKind::DoorFrame,  PropKind::LightBar,      PropKind::RoverChassis,
+        PropKind::RoverWheel, PropKind::LandingPad,
+    };
+    for (PropKind kind : kinds) {
+        const MeshData mesh = generate_prop_mesh(kind, 1u + static_cast<u32>(kind));
+        REQUIRE(!mesh.vertices.empty());
+        const PropWindingTally tally = prop_winding(mesh);
+        INFO(to_string(kind) << ": outward " << tally.outward << ", inward " << tally.inward);
+        CHECK(tally.outward > 0u);
+        CHECK(tally.inward == 0u);
+        CHECK(mesh.bounds.bounds.is_valid());
+        Aabb actual;
+        for (const Vertex& v : mesh.vertices) actual.grow(v.position);
+        const Aabb declared = mesh.bounds.bounds;
+        CHECK(declared.min.x <= actual.min.x + 1e-3f);
+        CHECK(declared.min.y <= actual.min.y + 1e-3f);
+        CHECK(declared.min.z <= actual.min.z + 1e-3f);
+        CHECK(declared.max.x >= actual.max.x - 1e-3f);
+        CHECK(declared.max.y >= actual.max.y - 1e-3f);
+        CHECK(declared.max.z >= actual.max.z - 1e-3f);
+    }
+}
+

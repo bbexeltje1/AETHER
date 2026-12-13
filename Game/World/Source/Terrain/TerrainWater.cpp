@@ -331,6 +331,12 @@ MeshData Terrain::build_water_mesh() const {
             }
         }
     }
+    // Finalize: without this the mesh kept MeshData's default (unset) bounds, so
+    // the renderer's culling test saw an invalid AABB, took it for "unknown
+    // extents", and drew the water unconditionally - and anything that ever started
+    // trusting that field would have culled the water every frame. Finalizing also
+    // computes the centre of mass and drops degenerate triangles.
+    mesh.validate_and_finalize();
     return mesh;
 }
 
