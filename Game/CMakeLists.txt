@@ -18,7 +18,6 @@ add_library(AetherGameWorld STATIC
     World/Source/Terrain/SoilMaterial.cpp
     World/Source/Terrain/SoilPhysics.cpp
     World/Source/Terrain/ScmSoil.cpp
-    World/Source/Terrain/ScmSoil.cpp
     World/Source/Vehicle/DozerBlade.cpp
     World/Source/Vehicle/RoverTerrainInteractor.cpp
     World/Source/Vehicle/CrawlerExcavator.cpp
