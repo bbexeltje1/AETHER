@@ -116,14 +116,19 @@ TEST_CASE("Crawler excavator bucket cuts terrain and transfers soil into its pay
     // This isolates the soil-transfer contract from arm-controller tuning: the
     // normal playable controls are covered by the separate gameplay check.
     Transform bucket = machine.bucket_transform();
+    const Vec3 cutting_edge = machine.cutting_edge_position();
+    REQUIRE(terrain.contains(cutting_edge.x, cutting_edge.z));
     bucket.position.y -= 1.0f;
     physics.reset_transform(machine.bucket_body(), bucket);
     physics.set_linear_velocity(machine.bucket_body(), Vec3(0.0f, -1.0f, 0.0f));
     machine.set_scoop_active(true);
 
-    const f32 height_before = terrain.height_at_world(x, z);
+    const Vec3 lowered_edge = machine.cutting_edge_position();
+    const f32 height_before =
+        terrain.height_at_world(lowered_edge.x, lowered_edge.z);
     const CrawlerExcavatorStep result = machine.after_physics_step(1.0f / 60.0f);
-    const f32 height_after = terrain.height_at_world(x, z);
+    const f32 height_after =
+        terrain.height_at_world(lowered_edge.x, lowered_edge.z);
     CHECK(result.excavated_volume_m3 > 0.0f);
     CHECK(result.bucket_fill_m3 > 0.0f);
     CHECK(height_after < height_before);
