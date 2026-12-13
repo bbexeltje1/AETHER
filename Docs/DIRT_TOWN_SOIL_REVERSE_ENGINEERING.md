@@ -235,7 +235,7 @@ A coarse sparse voxel/volume representation can be used as a data/persistence bo
 
 Target hardware reported for this project: Windows 10, GTX 1660 SUPER 6 GB VRAM, 32 GB RAM. CPU model/core count has not been confirmed in this research pass.
 
-The current Dirt Town Steam listing specifies an RTX 3060-class GPU as its Windows minimum and RTX 4070-class as recommended. The GTX 1660 SUPER is below that published minimum. AETHER must therefore not assume it can reproduce Dirt Town's full workload at the same detail.
+The current Dirt Town Steam listing specifies a 6-core AVX2 CPU at 3.5 GHz and an RTX 3060 / RX 6600-class GPU as Windows minimum, with an 8-core CPU and RTX 4070-class GPU recommended. The GTX 1660 SUPER 6 GB is below that published GPU minimum; the user's 32 GB RAM exceeds the listed 16 GB, and the CPU model is not yet confirmed. AETHER must therefore not assume it can reproduce Dirt Town's full workload at the same detail. The game developer has explicitly said the physics workload needs a strong CPU, GPU, and memory bandwidth; community reports also describe frame-rate drops while pushing large quantities of dirt. These reports are qualitative evidence, not a solver benchmark.
 
 Performance requirements:
 1. **CPU fallback is mandatory.** Core soil behaviour must not require CUDA or a compute shader.
@@ -328,7 +328,9 @@ No performance claim is accepted without the exact build configuration, hardware
 
 ### Dirt Town
 - [Official Dirt Town YouTube channel](https://www.youtube.com/@dirttowngame)
-- [Dirt Town Steam page and developer Q&A/system requirements](https://store.steampowered.com/app/5275590/Dirt_Town/)
+- [Dirt Town Steam page, developer Q&A and official system requirements](https://store.steampowered.com/app/5275590/Dirt_Town/)
+- [Developer response on CPU, GPU and memory-bandwidth demands](https://steamcommunity.com/app/5275590/discussions/0/571554545009976356/)
+- [Player reports about bulldozer dirt-pushing performance](https://steamcommunity.com/app/5275590/discussions/0/571554831822659678/)
 - [Steam community hub and official announcements](https://steamcommunity.com/app/5275590/)
 - [Steam discussion: performance on Steam Deck and developer response](https://steamcommunity.com/app/5275590/discussions/0/571554545009976356/)
 - [Steam discussion: bulldozer pushing large amounts of dirt and performance reports](https://steamcommunity.com/app/5275590/discussions/0/571554831822659678/)
