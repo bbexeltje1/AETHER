@@ -104,4 +104,62 @@ inline f64 circular_orbit_radius_for_speed(f64 speed_m_s, f64 mu_m3_s2) {
     return std::isfinite(r) && r > 0.0 ? r : 0.0;
 }
 
+
+/// A two-impulse Hohmann transfer between coplanar circular orbits.
+///
+/// This is the cheapest transfer between two circular orbits and the standard
+/// "what does it cost to get there" answer for gameplay: mission text can quote a
+/// number instead of the player guessing. Both burns are prograde; the transfer
+/// assumes the orbits are circular and coplanar, which is what `CelestialSystem`
+/// models for authored moons anyway.
+struct HohmannTransfer {
+    /// False when the inputs are invalid (non-positive radii, r1 >= r2, bad mu).
+    bool valid = false;
+    /// Semi-major axis of the transfer ellipse, metres.
+    f64 semi_major_axis_m = 0.0;
+    /// Coast time from the first burn to the second, seconds.
+    f64 transfer_time_s = 0.0;
+    /// Speed at periapsis on the transfer ellipse, m/s.
+    f64 periapsis_speed_m_s = 0.0;
+    /// Speed at apoapsis on the transfer ellipse, m/s.
+    f64 apoapsis_speed_m_s = 0.0;
+    /// Prograde burn at `r1` to enter the transfer ellipse, m/s.
+    f64 first_burn_m_s = 0.0;
+    /// Prograde burn at `r2` to circularise, m/s.
+    f64 second_burn_m_s = 0.0;
+    /// Sum of both burns, m/s. The number a mission planner budgets.
+    f64 total_delta_v_m_s = 0.0;
+};
+
+/// Hohmann transfer from a circular orbit at `from_radius_m` to one at
+/// `to_radius_m`. Returns an invalid result (`valid == false`) rather than NaN for
+/// invalid input, including a degenerate `from == to` with zero delta-v.
+inline HohmannTransfer hohmann_transfer(f64 from_radius_m, f64 to_radius_m, f64 mu_m3_s2) {
+    HohmannTransfer transfer;
+    if (!std::isfinite(from_radius_m) || !std::isfinite(to_radius_m) ||
+        !std::isfinite(mu_m3_s2) || !(from_radius_m > 0.0) || !(mu_m3_s2 > 0.0) ||
+        !(to_radius_m > from_radius_m)) {
+        return transfer;
+    }
+    const f64 a = 0.5 * (from_radius_m + to_radius_m);
+    const f64 v1 = std::sqrt(mu_m3_s2 / from_radius_m);
+    const f64 v2 = std::sqrt(mu_m3_s2 / to_radius_m);
+    transfer.periapsis_speed_m_s =
+        std::sqrt(mu_m3_s2 * (2.0 / from_radius_m - 1.0 / a));
+    transfer.apoapsis_speed_m_s =
+        std::sqrt(mu_m3_s2 * (2.0 / to_radius_m - 1.0 / a));
+    transfer.first_burn_m_s = transfer.periapsis_speed_m_s - v1;
+    transfer.second_burn_m_s = v2 - transfer.apoapsis_speed_m_s;
+    transfer.total_delta_v_m_s = transfer.first_burn_m_s + transfer.second_burn_m_s;
+    transfer.semi_major_axis_m = a;
+    transfer.transfer_time_s =
+        kPi * std::sqrt(a * a * a / mu_m3_s2);
+    if (!std::isfinite(transfer.total_delta_v_m_s) ||
+        !std::isfinite(transfer.transfer_time_s)) {
+        return HohmannTransfer{};
+    }
+    transfer.valid = true;
+    return transfer;
+}
+
 } // namespace aether::world

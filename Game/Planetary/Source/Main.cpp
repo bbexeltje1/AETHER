@@ -5,6 +5,7 @@
 #include <Aether/World/PlanetPatchCache.h>
 #include <Aether/World/PlanetPatch.h>
 #include <Aether/World/PlanetAtmosphere.h>
+#include <Aether/World/PlanetGravity.h>
 #include <Aether/World/PlanetLander.h>
 #include <Aether/World/PlanetSurfaceContact.h>
 
@@ -614,6 +615,28 @@ int main() {
             ImGui::Text("Air: %.4f kg/m3 | q %.1f Pa | terminal %.1f m/s | speed %.1f m/s",
                         lander_density, lander.dynamic_pressure_pa, lander_terminal,
                         glm::length(lander.velocity_m_s));
+            // Orbital speeds from the body's own gravity field: the numbers a route
+            // needs before anything is flown. `mu` comes from the authored surface
+            // gravity and radius, matching PlanetGravity's convention.
+            const double planet_mu = aether::world::gravity_parameter(9.81, planet_state->radius_m);
+            const double lander_radius = lander_sampled
+                                             ? planet_state->radius_m + lander_surface.altitude_m
+                                             : planet_state->radius_m;
+            const double circular_here =
+                aether::world::circular_orbit_speed(lander_radius, planet_mu);
+            const double escape_surface =
+                aether::world::escape_speed(planet_state->radius_m, planet_mu);
+            ImGui::Text("Orbit: circular %.0f m/s here | escape %.0f m/s at datum | mu %.4g m3/s2",
+                        circular_here, escape_surface, planet_mu);
+            // Cost to climb from the lander to a 200 km orbit, shown as one number so
+            // the delta-v budget is visible while flying rather than only in a header.
+            const auto to_leo = aether::world::hohmann_transfer(
+                lander_radius, planet_state->radius_m + 200'000.0, planet_mu);
+            if (to_leo.valid) {
+                ImGui::Text("To 200 km orbit: %.0f m/s over %.0f s (%.0f + %.0f)",
+                            to_leo.total_delta_v_m_s, to_leo.transfer_time_s,
+                            to_leo.first_burn_m_s, to_leo.second_burn_m_s);
+            }
             ImGui::Text("Altitude above planet datum: %.1f km", altitude / 1000.0);
             ImGui::Text("Sun direction: (%.3f, %.3f, %.3f)",
                         frame_terrain.sun_direction_world[0],

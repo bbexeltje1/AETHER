@@ -136,3 +136,46 @@ TEST_CASE("A climb to orbit altitude is achievable with a known speed budget",
     REQUIRE(circular_orbit_radius_for_speed(0.0, mu) == 0.0);
     REQUIRE(circular_orbit_radius_for_speed(orbital, 0.0) == 0.0);
 }
+
+TEST_CASE("A Hohmann transfer to geostationary orbit matches the textbook budget",
+          "[world][gravity][hohmann]") {
+    const double mu = aether::world::gravity_parameter(9.81, 6'371'000.0);
+    const double leo = 6'371'000.0 + 200'000.0;
+    const double gso = 42'164'000.0;
+
+    const auto transfer = aether::world::hohmann_transfer(leo, gso, mu);
+    REQUIRE(transfer.valid);
+    // LEO -> GSO is about 3.9 km/s of delta-v, split roughly 2.4 + 1.5 km/s.
+    REQUIRE(transfer.total_delta_v_m_s > 3'800.0);
+    REQUIRE(transfer.total_delta_v_m_s < 4'000.0);
+    REQUIRE(transfer.first_burn_m_s > transfer.second_burn_m_s);
+    REQUIRE(transfer.first_burn_m_s == Approx(transfer.total_delta_v_m_s -
+                                              transfer.second_burn_m_s));
+    // The transfer ellipse is slower at apoapsis than the target circular speed,
+    // which is why the second burn must be prograde.
+    REQUIRE(transfer.periapsis_speed_m_s > transfer.apoapsis_speed_m_s);
+    const double target_speed = aether::world::circular_orbit_speed(gso, mu);
+    REQUIRE(transfer.apoapsis_speed_m_s < target_speed);
+    // Semi-major axis is the mean of the two radii.
+    REQUIRE(transfer.semi_major_axis_m == Approx(0.5 * (leo + gso)));
+    // A GEO transfer takes about 5.25 hours (half the 24 h period, roughly).
+    REQUIRE(transfer.transfer_time_s == Approx(19'000.0).margin(1'000.0));
+}
+
+TEST_CASE("Hohmann transfers reject bad geometry instead of returning NaN",
+          "[world][gravity][hohmann]") {
+    const double mu = aether::world::gravity_parameter(9.81, 6'371'000.0);
+    // Descending transfers are the same problem with the burn signs flipped; the
+    // helper deliberately handles the ascending case only, so it must say so.
+    REQUIRE_FALSE(aether::world::hohmann_transfer(42'164'000.0, 6'571'000.0, mu).valid);
+    REQUIRE_FALSE(aether::world::hohmann_transfer(6'571'000.0, 6'571'000.0, mu).valid);
+    REQUIRE_FALSE(aether::world::hohmann_transfer(0.0, 6'571'000.0, mu).valid);
+    REQUIRE_FALSE(aether::world::hohmann_transfer(6'571'000.0, 42'164'000.0, 0.0).valid);
+
+    // A small raise costs far less than a large one: the cost is not linear.
+    const auto small = aether::world::hohmann_transfer(6'571'000.0, 6'671'000.0, mu);
+    const auto large = aether::world::hohmann_transfer(6'571'000.0, 42'164'000.0, mu);
+    REQUIRE(small.valid);
+    REQUIRE(large.valid);
+    REQUIRE(small.total_delta_v_m_s < large.total_delta_v_m_s);
+}

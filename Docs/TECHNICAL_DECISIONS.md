@@ -712,3 +712,30 @@ are unit length and outward-facing for a 16x16 patch, and that the parent normal
 differs from the detail normal on more than half the vertices so the blend is not a
 no-op. `Tests/Renderer/PlanetaryProjectionTests.cpp` pins the offset (76) and the
 88-byte stride against the pipeline descriptor, which is what caught this change.
+
+---
+
+## ADR-0031 — Mission costs are analytic Hohmann budgets, not simulations
+
+**Decision.** `PlanetGravity.h` gains `HohmannTransfer` and
+`hohmann_transfer(from, to, mu)`: semi-major axis, coast time, periapsis/apoapsis
+speeds, both burns, and their sum. The sandbox HUD shows the circular and escape
+speed for the lander's current altitude, plus the total delta-v and coast time from
+there to a 200 km orbit.
+
+**Why.** ADR-0028 gave the field and the point speeds, but a route needs the cost of
+*changing* orbit. Integrating a candidate trajectory to answer "can I get there?"
+would break the analytic-celestial rule and cost real frames per query. A Hohmann
+budget is two square roots and one cube root, is the textbook lower bound for a
+coplanar circular-to-circular transfer, and is what mission text should quote.
+
+**Scope.** Ascending coplanar circular orbits only. `r1 == r2` and descending
+transfers are rejected (`valid == false`) rather than silently returning a
+negative burn, because a caller that needs a descent can reverse the sign itself
+and one that does not should not be handed a plausible-looking wrong number.
+
+**Tests.** `[hohmann]`: LEO (200 km) to geostationary lands between 3.8 and 4.0 km/s
+with the first burn larger than the second, the apoapsis speed below the target
+circular speed (which is what forces a second prograde burn), the semi-major axis
+equal to the mean radius, and a coast time near 19 000 s. A second case pins the
+rejections, plus the monotonicity that a 100 km raise costs less than a GSO raise.
