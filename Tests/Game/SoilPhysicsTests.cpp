@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 
+using namespace aether;
 using namespace aether::game;
 using Catch::Approx;
 
