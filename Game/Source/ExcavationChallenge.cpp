@@ -359,9 +359,9 @@ struct Challenge {
                        Transform{Vec3(0.0f, 1.72f, 0.20f)}, kDefaultMaterial,
                        Vec4(1.0f, 0.85f, 0.35f, 1.0f));
         person_mesh = scene.add_mesh(person.build());
+    }
 
-
- {
+    void refresh_scene_terrain() {
         if (terrain_draws.size() != terrain.chunk_count()) return;
         for (usize i = 0; i < terrain.chunk_count(); ++i) {
             if (terrain.chunk(i).dirty()) {
@@ -452,8 +452,7 @@ struct Challenge {
             human.transform.position = player_position() - Vec3(0.0f, kCharacterFeetOffset, 0.0f);
             instances.push_back(human);
         }
-
-
+        return instances;
     }
 
     static PhysicsWorldSettings make_physics_settings() {
