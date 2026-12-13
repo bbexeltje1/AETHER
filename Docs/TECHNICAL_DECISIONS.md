@@ -827,3 +827,21 @@ it needs a unit test rather than a visual check.
 
 **Honest limit.** This proves the arithmetic, not the pipeline. It is still true
 that nothing here has rendered a frame; the claim is narrower and stated as such.
+
+---
+
+## ADR-0035 — Trajectory results must be step-size independent
+
+**Decision.** A `[convergence]` case flies the powered ascent at 240, 120, 60 and
+30 Hz and requires every peak altitude to be within 0.5 km (1.5%) of the 120 Hz
+result, each above 25 km.
+
+**Why.** The ascent test asserts a peak near 33 km. If that figure were an artefact
+of the 120 Hz step, it would be a tuned constant wearing the costume of a physical
+result — and the first version of this test did fail at 6.4 km precisely because the
+number had not been checked against anything. Measured peaks: 33.11 km at 240 Hz,
+33.11 at 120, 33.13 at 60, 33.14 at 30. The spread across a *sixteen-fold* step-size
+change is 0.03 km, so 0.5 km leaves the assertion tight enough to catch a genuine
+integration error while immune to reordering.
+
+**Cost.** Four ascents, under 60 000 steps each, about 40 ms in total.

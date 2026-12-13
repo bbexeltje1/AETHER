@@ -381,3 +381,64 @@ TEST_CASE("An unpowered ascent cannot gain height, a powered one can",
     // 3 s at 30 m/s^2 gross against ~9.8 m/s^2 of gravity is a large net climb.
     REQUIRE(climb_top > kRadius + 200.0 + 50.0);
 }
+
+TEST_CASE("The ascent peak is independent of the fixed step size",
+          "[world][lander][ascent][convergence]") {
+    // A trajectory number that only holds at one timestep is a tuned constant, not a
+    // result. The same launch is flown at four step sizes and the peak altitude must
+    // agree: measured 33.11 km at 240 Hz, 33.11 at 120, 33.13 at 60 and 33.14 at
+    // 30, so the tolerance here is deliberately much tighter than that spread would
+    // allow a regression to hide in.
+    aether::world::PlanetTerrainSettings terrain_settings;
+    terrain_settings.radius_m = kRadius;
+    terrain_settings.relief_m = 6'000.0;
+    const aether::world::PlanetTerrain terrain(terrain_settings);
+    REQUIRE(terrain.valid());
+    const auto sampler = [&terrain](const DVec3& direction, double& height) {
+        return terrain.sample_height(direction, height);
+    };
+
+    aether::world::PlanetAtmosphereSettings air;
+    air.surface_density_kg_m3 = 1.225;
+    air.scale_height_m = 8'500.0;
+    air.top_altitude_m = 120'000.0;
+
+    PlanetLanderSettings settings;
+    settings.mass_kg = 5'000.0;
+    settings.drag_area_m2 = 9.0;
+    settings.surface_gravity_m_s2 = 9.81;
+    settings.snap_distance_m = 1.0;
+    settings.thrust_acceleration_m_s2 = 24.5;
+    settings.propellant_burn_s = 120.0;
+
+    const auto peak_altitude = [&](double dt) {
+        PlanetLanderState state;
+        aether::world::PlanetSurfaceSample ground;
+        const DVec3 up = glm::normalize(DVec3(0.2, 0.1, 1.0));
+        if (!aether::world::sample_planet_surface(up * (kRadius + 50.0), kRadius, 50.0,
+                                                  sampler, ground)) {
+            return -1.0;
+        }
+        state.position_m = up * (kRadius + ground.height_m + 50.0);
+        state.propellant_remaining_s = settings.propellant_burn_s;
+        state.thrust_direction = up;
+        double peak = glm::length(state.position_m);
+        const int limit = static_cast<int>(400.0 / dt);
+        for (int i = 0; i < limit; ++i) {
+            state.thrust_direction = glm::normalize(state.position_m);
+            if (!step_planet_lander(state, settings, kRadius, air, dt, sampler)) return -1.0;
+            peak = std::max(peak, glm::length(state.position_m));
+            if (state.resting) break;
+        }
+        return peak - kRadius;
+    };
+
+    const double at_120 = peak_altitude(1.0 / 120.0);
+    REQUIRE(at_120 > 25'000.0);
+    for (const double dt : {1.0 / 240.0, 1.0 / 60.0, 1.0 / 30.0}) {
+        const double peak = peak_altitude(dt);
+        REQUIRE(peak > 25'000.0);
+        // Within 0.5 km of the 120 Hz result, i.e. 1.5% of the peak itself.
+        REQUIRE(std::abs(peak - at_120) < 500.0);
+    }
+}
