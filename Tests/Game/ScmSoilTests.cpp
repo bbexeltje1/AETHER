@@ -69,7 +69,7 @@ TEST_CASE("SCM node solver follows elastic trial and Bekker plastic yield", "[ga
     input.hit_point_world = Vec3{0.0f, -0.08f, 0.0f};
     input.body_com_world = Vec3{0.0f, 1.0f, 0.0f};
     ScmContactResult result;
-    REQUIRE(ScmNodeSolver::step(node, material, input, Vec3{0.0f}, result));
+    REQUIRE(ScmNodeSolver::step(node, material, input, Vec3{1.0f, 0.0f, 0.0f}, result));
     REQUIRE(result.active);
     REQUIRE(result.penetration_m == Approx(0.08f));
     REQUIRE(node.yield_pressure_pa > 100.0f);
