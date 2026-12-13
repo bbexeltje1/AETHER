@@ -47,7 +47,7 @@ The renderer must progress from a verified SDL3/Vulkan window and minimal mesh t
 ### Current implementation status
 
 - **Gate 1 — Implemented, runtime verification pending:** an optional `AetherPlanetaryGame` target creates an SDL3 window, Vulkan instance/device/swapchain, VMA allocator, volk loader, and Dear ImGui overlay. Shaders compile through a CMake/glslang target. The target is opt-in (`AETHER_BUILD_PLANETARY_APP=ON`) so headless builds keep working. Real GPU/driver evidence still has to be recorded on Windows and Linux.
-- **Gate 2 — Foundation complete:** `WorldPosition`, `FloatingOrigin`, `DVec3`/`DQuat`/`DTransform`, `LocalFrame`, `CelestialSystem`, stable body/chunk ids, deterministic noise, a bounded prioritized chunk queue, and a cancellation-aware planet streamer exist with 114 core test cases. `PhysicsWorld::shift_world` rebases Jolt bodies and hinge anchors without activating sleeping bodies. The general worker queue is still FIFO internally; the streaming queue on top of it is bounded and prioritized.
+- **Gate 2 — Foundation complete:** `WorldPosition`, `FloatingOrigin`, `DVec3`/`DQuat`/`DTransform`, `LocalFrame`, `CelestialSystem`, stable body/chunk ids, deterministic noise, a bounded prioritized chunk queue, and a cancellation-aware planet streamer exist with 119 core test cases. `PhysicsWorld::shift_world` rebases Jolt bodies and hinge anchors without activating sleeping bodies. The general worker queue is still FIFO internally; the streaming queue on top of it is bounded and prioritized.
 - **Gate 3 — First GPU slice implemented:** deterministic cube-sphere patches render with camera-relative transforms, per-body double-precision positions and quaternion rotation, view-dependent LOD with optional frustum/horizon culling and hysteresis, a procedural star/sun sky, dynamic sun direction, and separate planet/moon patch caches. Patches also carry sampled biome albedo/roughness/water, so climate and material transitions are visible without texture assets. The render pass still has no depth attachment, so terrain is painter-sorted far-to-near; atmosphere, clouds, shadows, and GPU-driven vegetation are not implemented.
 - **Gates 4–8 — Not started:** no hybrid editable volumes, spacecraft loop, new mining/building game systems, or planetary persistence have been implemented.
 
@@ -127,14 +127,20 @@ The current code path, from authoritative state to pixels, is:
    from `star_radius / orbit_radius`. `PlanetTerrain.vert` rotates positions,
    normals, and the local up direction; `PlanetTerrain.frag` shades per-vertex
    biome albedo plus a roughness-aware highlight for water/ice.
-7. `PhysicsWorld::shift_world` and `LocalFrame` are the local-physics bridge. A
+7. `CelestialCamera.h` carries a yaw/pitch camera from a previous body transform
+   to the current one. The planetary app anchors within ten body radii, uses a
+   one-frame hand-off when the nearest body changes, and marks the scene
+   `override_camera` so the engine adopts the corrected pose.
+8. `PhysicsWorld::shift_world` and `LocalFrame` are the local-physics bridge. A
    moon trip reuses the same `relative_position` + rebase path; it does not load a
    new scene.
 
 **Known limits in this slice:** the sandbox render pass has no depth attachment
-(painter order only), the camera is world-anchored rather than a child of the
-local frame, and terrain generation is CPU-side. Those are explicit next steps,
-not hidden assumptions.
+(painter order only), terrain generation is CPU-side, and planetary atmosphere/
+geomorphing are absent. Near a body the camera is now body-anchored (it spins and
+translates with the body); above ten body radii it becomes free-flying, and the
+hand-off deliberately waits one frame to avoid a teleport. Those are explicit
+next steps, not hidden assumptions.
 
 ## Build and run the planetary slice
 

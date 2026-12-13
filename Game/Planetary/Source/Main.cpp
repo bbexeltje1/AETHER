@@ -1,4 +1,5 @@
 #include <Aether/Renderer/VulkanBootstrap.h>
+#include <Aether/World/CelestialCamera.h>
 #include <Aether/World/CelestialSystem.h>
 #include <Aether/World/PlanetLodSelector.h>
 #include <Aether/World/PlanetPatchCache.h>
@@ -10,8 +11,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,7 +22,9 @@ namespace {
 
 using aether::DVec3;
 using aether::DQuat;
+using aether::CelestialCameraPose;
 using aether::ObjectId;
+using aether::follow_celestial_body;
 using aether::world::CelestialBodyDefinition;
 using aether::world::CelestialBodyKind;
 using aether::world::CelestialSystem;
@@ -291,11 +296,15 @@ int main() {
 
     float time_scale = 120.0f;  // 1 real second = 2 simulated minutes.
     const auto start_time = std::chrono::steady_clock::now();
+    std::unordered_map<ObjectId, aether::world::CelestialBodyState> previous_body_states;
+    ObjectId camera_anchor_body = aether::kInvalidObjectId;
+    bool have_previous_bodies = false;
 
     return aether::render::run_vulkan_window(
         "AETHER Planetary Sandbox — SDL3 + Vulkan",
         std::move(terrain_scene),
         [&celestial, &planet_runtime, &moon_runtime, &moon, &planet_biome_system,
+         &previous_body_states, &camera_anchor_body, &have_previous_bodies,
          &time_scale, start_time](
             const aether::render::VulkanFrameStats& stats,
             const aether::render::VulkanCameraState& camera,
@@ -304,11 +313,9 @@ int main() {
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time)
                     .count();
             const double simulation_time = real_seconds * static_cast<double>(time_scale);
-            const DVec3 camera_world(camera.position_world_m[0],
-                                     camera.position_world_m[1],
-                                     camera.position_world_m[2]);
-            const DVec3 forward_world = camera_forward_world(camera);
-            const DVec3 up_world = camera_up_world(forward_world);
+            DVec3 camera_world(camera.position_world_m[0],
+                               camera.position_world_m[1],
+                               camera.position_world_m[2]);
 
             frame_terrain.camera = camera;
             frame_terrain.bodies.clear();
@@ -317,6 +324,49 @@ int main() {
             const auto planet_state = celestial.state(kPlanetId, simulation_time);
             const auto moon_state = celestial.state(kMoonId, simulation_time);
             if (!planet_state || !moon_state) return;
+
+            // A landed/low-altitude camera must spin with its body. Pick the
+            // nearest body, and only anchor while that body stays the same so a
+            // moon/planet hand-off cannot teleport the camera. Above ten radii
+            // the camera is treated as free-flying.
+            const aether::world::CelestialBodyState* nearest_body = nullptr;
+            double nearest_altitude = std::numeric_limits<double>::infinity();
+            for (const auto* state : {&*planet_state, &*moon_state}) {
+                const double altitude =
+                    glm::length(camera_world - state->position_m) - state->radius_m;
+                if (altitude < nearest_altitude) {
+                    nearest_altitude = altitude;
+                    nearest_body = state;
+                }
+            }
+            const bool anchor_in_range =
+                nearest_body != nullptr && nearest_altitude < nearest_body->radius_m * 10.0;
+            if (anchor_in_range) {
+                const ObjectId nearest_id = nearest_body->id;
+                const auto previous_found = previous_body_states.find(nearest_id);
+                if (have_previous_bodies && camera_anchor_body == nearest_id &&
+                    previous_found != previous_body_states.end()) {
+                    CelestialCameraPose pose;
+                    pose.position_world_m = camera_world;
+                    pose.yaw_radians = camera.yaw_radians;
+                    pose.pitch_radians = camera.pitch_radians;
+                    const CelestialCameraPose anchored =
+                        follow_celestial_body(previous_found->second, *nearest_body, pose);
+                    camera_world = anchored.position_world_m;
+                    frame_terrain.camera.position_world_m = {
+                        anchored.position_world_m.x, anchored.position_world_m.y,
+                        anchored.position_world_m.z};
+                    frame_terrain.camera.yaw_radians = anchored.yaw_radians;
+                    frame_terrain.camera.pitch_radians = anchored.pitch_radians;
+                    frame_terrain.override_camera = true;
+                }
+                camera_anchor_body = nearest_id;
+            } else {
+                camera_anchor_body = aether::kInvalidObjectId;
+            }
+
+            const DVec3 forward_world = camera_forward_world(frame_terrain.camera);
+            const DVec3 up_world = camera_up_world(forward_world);
 
             // Sample the biome directly under the camera for the developer HUD.
             PlanetTerrainBiomeSample camera_biome;
@@ -378,6 +428,10 @@ int main() {
                         patch_id(runtime->id, resident->key));
                 }
             }
+
+            previous_body_states[kPlanetId] = *planet_state;
+            previous_body_states[kMoonId] = *moon_state;
+            have_previous_bodies = true;
 
             const double altitude =
                 glm::length(camera_world - planet_state->position_m) - planet_state->radius_m;

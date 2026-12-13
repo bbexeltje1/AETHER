@@ -67,6 +67,10 @@ struct VulkanTerrainScene {
     std::array<float, 3> sun_color{1.0f, 0.96f, 0.90f};
     float sun_intensity = 3.0f;
     VulkanCameraState camera;
+    /// When true, the engine copies `camera` back into its authoritative camera
+    /// state after the game callback. Used by body-anchored cameras; leave false
+    /// for input-driven cameras that the engine already owns.
+    bool override_camera = false;
     float camera_distance_m = 0.0f;
     float planet_radius_m = 0.0f;
     float relief_m = 0.0f;

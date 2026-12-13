@@ -304,3 +304,30 @@ colour into RGBA8 and move climate sampling to compute if profiling demands it.
 **Tests.** Biome-backed patch determinism, exact shared-edge equality, invalid
 biome rejection, worker-thread streaming, airless-body classification, and the
 existing geometry tests.
+
+---
+
+## ADR-0018 — Near-body cameras are anchored to the body transform
+
+**Decision.** `CelestialCamera.h` provides a renderer-neutral
+`CelestialCameraPose` and `follow_celestial_body(previous, current, pose)`. It
+rotates the body-relative camera offset and view direction by the body delta and
+keeps world translation explicit. The planetary app anchors the camera when the
+nearest body altitude is below ten radii. When the nearest body changes it waits
+one frame before anchoring to the new body, preventing a teleport at the
+planet/moon hand-off. `VulkanTerrainScene::override_camera` lets a callback return
+the corrected pose to the engine.
+
+**Why.** At realistic spin rates a fixed world camera immediately leaves the
+ground behind, even though terrain and physics are body-relative. Anchoring keeps
+landed and low-altitude views stable without introducing a second camera
+representation in the renderer. The one-frame hand-off is cheaper and safer than
+blending across a planet/moon switch.
+
+**Cost.** `CelestialCameraPose` is yaw/pitch, so roll is discarded; a six-DOF
+flight camera should store a full quaternion. Above ten radii the camera is
+free-flying, so orbital navigation is unaffected. Anchoring is an app policy, not
+hard-coded into the renderer.
+
+**Tests.** `CelestialCameraTests` cover identity, translation, body spin,
+round-trip, forward-vector rotation and invalid-input preservation.

@@ -595,6 +595,14 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
     g_TerrainSunAngularRadiusRad = scene.sun_angular_radius_rad;
     g_TerrainSunColor = glm::vec3(scene.sun_color[0], scene.sun_color[1], scene.sun_color[2]);
     g_TerrainSunIntensity = scene.sun_intensity;
+    if (scene.override_camera) {
+        const auto& c = scene.camera;
+        if (std::isfinite(c.position_world_m[0]) && std::isfinite(c.position_world_m[1]) &&
+            std::isfinite(c.position_world_m[2]) && std::isfinite(c.yaw_radians) &&
+            std::isfinite(c.pitch_radians)) {
+            g_CameraState = c;
+        }
+    }
     ++g_TerrainFrameSerial;
     constexpr size_t kMaxResidentGpuPatches = 512;
     std::unordered_set<uint64_t> visible(scene.visible_patch_ids.begin(), scene.visible_patch_ids.end());
