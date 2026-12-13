@@ -3,6 +3,7 @@
 
 #include <Aether/Core/Assert.h>
 #include <Aether/Core/Log.h>
+#include <Aether/World/PlanetTerrainBiomeSystem.h>
 
 #include <nlohmann/json.hpp>
 
@@ -185,6 +186,7 @@ TerrainChunk::TerrainChunk(TerrainChunkId id, u32 x, u32 z, const TerrainSetting
     materials_.assign(static_cast<usize>(cell_count()), static_cast<u8>(TerrainMaterial::LooseGround));
     water_.assign(verts, 0.0f);
     moisture_.assign(verts, 0.0f);
+    biome_tints_.assign(verts, Vec4(0.0f));
 }
 
 Aabb TerrainChunk::world_bounds(f32 cell_size) const {
@@ -276,6 +278,23 @@ void TerrainChunk::set_material_at(u32 local_x, u32 local_z, TerrainMaterial mat
     dirty_ = true;
 }
 
+Vec4 TerrainChunk::biome_tint_at(u32 local_x, u32 local_z) const {
+    const u32 size = resolution_ + 1;
+    const u32 x = std::min(local_x, size - 1);
+    const u32 z = std::min(local_z, size - 1);
+    return biome_tints_[static_cast<usize>(z) * size + x];
+}
+
+void TerrainChunk::set_biome_tint_at(u32 local_x, u32 local_z, const Vec4& tint) {
+    const u32 size = resolution_ + 1;
+    const u32 x = std::min(local_x, size - 1);
+    const u32 z = std::min(local_z, size - 1);
+    if (!std::isfinite(tint.x) || !std::isfinite(tint.y) ||
+        !std::isfinite(tint.z) || !std::isfinite(tint.w)) return;
+    biome_tints_[static_cast<usize>(z) * size + x] = tint;
+    dirty_ = true;
+}
+
 MeshData TerrainChunk::build_mesh(const TerrainSettings& settings, const f32* edge_west,
                                   const f32* edge_east, const f32* edge_north,
                                   const f32* edge_south) const {
@@ -355,10 +374,17 @@ MeshData TerrainChunk::build_mesh(const TerrainSettings& settings, const f32* ed
                                               0.0f, 1.0f) * 0.85f,
                 0.0f, 1.0f);
             const f32 wet = 1.0f - 0.42f * moisture;
+            const Vec4 biome_tint = biome_tints_[index];
+            const f32 red = biome_tint.w > 0.0f
+                ? properties.color.x * 0.22f + biome_tint.x * 0.78f : properties.color.x;
+            const f32 green = biome_tint.w > 0.0f
+                ? properties.color.y * 0.22f + biome_tint.y * 0.78f : properties.color.y;
+            const f32 blue = biome_tint.w > 0.0f
+                ? properties.color.z * 0.22f + biome_tint.z * 0.78f : properties.color.z;
             vertex.color = Vertex::pack_color(
-                Vec4(properties.color.x * variation * wet,
-                     properties.color.y * variation * wet * (1.0f - 0.06f * moisture),
-                     properties.color.z * variation * wet * (1.0f - 0.16f * moisture), 1.0f));
+                Vec4(red * variation * wet,
+                     green * variation * wet * (1.0f - 0.06f * moisture),
+                     blue * variation * wet * (1.0f - 0.16f * moisture), 1.0f));
         }
     }
 
@@ -478,10 +504,23 @@ void Terrain::generate_procedural() {
     const f32 half_z = settings_.world_size_z() * 0.5f;
     const u32 verts_per_side = settings_.chunk_resolution + 1;
 
+    aether::world::PlanetTerrainBiomeSettings biome_settings;
+    biome_settings.radius_m = settings_.biome_planet_radius_m;
+    biome_settings.relief_m = settings_.biome_relief_m;
+    biome_settings.sea_level_m = settings_.biome_sea_level_m;
+    biome_settings.beach_width_m = settings_.biome_beach_width_m;
+    biome_settings.alpine_height_m = settings_.biome_alpine_height_m;
+    biome_settings.climate_axis = DVec3(0.0, 0.0, 1.0);
+    biome_settings.equatorial_temperature_c = 30.0;
+    biome_settings.polar_temperature_c = -42.0;
+    biome_settings.temperature_noise_c = 4.5;
+    biome_settings.moisture_bias = settings_.biome_moisture_bias;
+    biome_settings.seed = settings_.seed;
+    const aether::world::PlanetTerrainBiomeSystem biome_system(biome_settings);
+
     for (TerrainChunk& current : chunks_) {
         for (u32 local_z = 0; local_z < verts_per_side; ++local_z) {
             for (u32 local_x = 0; local_x < verts_per_side; ++local_x) {
-                // Global vertex coordinate for seamless chunk borders.
                 const f32 world_x =
                     chunk_world_x(current, settings_.cell_size) +
                     static_cast<f32>(local_x) * settings_.cell_size;
@@ -490,43 +529,85 @@ void Terrain::generate_procedural() {
                     static_cast<f32>(local_z) * settings_.cell_size;
                 const f32 noise = fbm(world_x, world_z, settings_.octaves, settings_.seed,
                                       settings_.noise_frequency);
-                const f32 radial =
-                    glm::length(Vec2(world_x - half_x, world_z - half_z)) /
-                    std::max(half_x, half_z);
-                const f32 bowl = -radial * radial * settings_.height_scale * 0.45f;
-                const f32 ridge =
-                    std::pow(std::abs(noise * 2.0f - 1.0f), 2.0f) * settings_.height_scale * 0.6f;
-                const f32 height =
-                    std::clamp((noise - 0.35f) * settings_.height_scale * 2.0f + bowl + ridge,
-                               settings_.min_height, settings_.max_height);
-                current.set_height_at(local_x, local_z, height);
 
+                f32 height = 0.0f;
+                TerrainMaterial material = TerrainMaterial::LooseGround;
+                if (settings_.use_planetary_biomes) {
+                    const DVec3 direction(
+                        (static_cast<f64>(world_x) - half_x) / settings_.biome_planet_radius_m,
+                        1.0,
+                        (static_cast<f64>(world_z) - half_z) / settings_.biome_planet_radius_m);
+                    aether::world::PlanetTerrainBiomeSample biome;
+                    if (!biome_system.sample_surface(direction, biome)) {
+                        AETHER_ERROR("terrain") << "planetary biome sampler rejected terrain settings";
+                        continue;
+                    }
+                    const f32 local_detail =
+                        (noise - 0.5f) * settings_.height_scale * 0.9f +
+                        std::pow(std::abs(noise * 2.0f - 1.0f), 2.0f) *
+                            settings_.height_scale * 0.24f;
+                    height = std::clamp(static_cast<f32>(biome.height_m) + local_detail,
+                                        settings_.min_height, settings_.max_height);
+                    current.set_biome_tint_at(local_x, local_z, biome.albedo);
+                    switch (biome.material) {
+                        case aether::world::PlanetSurfaceMaterial::Water:
+                        case aether::world::PlanetSurfaceMaterial::Sand:
+                            material = TerrainMaterial::Sand;
+                            break;
+                        case aether::world::PlanetSurfaceMaterial::Ice:
+                        case aether::world::PlanetSurfaceMaterial::Snow:
+                        case aether::world::PlanetSurfaceMaterial::Rock:
+                        case aether::world::PlanetSurfaceMaterial::Gravel:
+                            material = TerrainMaterial::Rock;
+                            break;
+                        case aether::world::PlanetSurfaceMaterial::Soil:
+                        case aether::world::PlanetSurfaceMaterial::Grass:
+                        case aether::world::PlanetSurfaceMaterial::ForestFloor:
+                            material = TerrainMaterial::LooseGround;
+                            break;
+                    }
+                    if (biome.is_water) {
+                        const f32 water_depth = settings_.biome_sea_level_m - height;
+                        current.set_water_at(local_x, local_z,
+                            std::max(kMinWaterDepth * 2.0f, water_depth));
+                    }
+                } else {
+                    const f32 radial =
+                        glm::length(Vec2(world_x - half_x, world_z - half_z)) /
+                        std::max(half_x, half_z);
+                    const f32 bowl = -radial * radial * settings_.height_scale * 0.45f;
+                    const f32 ridge =
+                        std::pow(std::abs(noise * 2.0f - 1.0f), 2.0f) *
+                        settings_.height_scale * 0.6f;
+                    height = std::clamp(
+                        (noise - 0.35f) * settings_.height_scale * 2.0f + bowl + ridge,
+                        settings_.min_height, settings_.max_height);
+                    if (local_x < settings_.chunk_resolution &&
+                        local_z < settings_.chunk_resolution) {
+                        if (noise > 0.72f) material = TerrainMaterial::Rock;
+                        else if (noise < 0.28f) material = TerrainMaterial::Sand;
+                    }
+                }
+
+                current.set_height_at(local_x, local_z, height);
                 if (local_x < settings_.chunk_resolution &&
                     local_z < settings_.chunk_resolution) {
-                    // Material from slope: steep = rock, high = sand, low = loose.
-                    const f32 slope_proxy = noise;
-                    TerrainMaterial material = TerrainMaterial::LooseGround;
-                    if (slope_proxy > 0.72f) {
-                        material = TerrainMaterial::Rock;
-                    } else if (slope_proxy < 0.28f) {
-                        material = TerrainMaterial::Sand;
-                    }
                     current.set_material_at(local_x, local_z, material);
                 }
             }
         }
         current.mark_dirty();
     }
-    // Give every chunk some loose material so digging and depositing work.
     for (TerrainChunk& current : chunks_) {
         current.set_loose_volume(static_cast<f32>(current.cell_count()) * 0.5f);
     }
     AETHER_INFO("terrain") << "generated " << chunks_.size() << " chunks ("
                            << settings_.world_size_x() << " x " << settings_.world_size_z()
-                           << " m)";
+                           << " m)"
+                           << (settings_.use_planetary_biomes ? " with planetary biomes" : "");
 }
 
-f32 Terrain::flatten_area(const Vec3& center, f32 half_width, f32 half_depth, f32 height,
+const Vec3& center, f32 half_width, f32 half_depth, f32 height,
                           f32 blend) {
     f32 adjusted = std::clamp(height, settings_.min_height, settings_.max_height);
     // The shoulder has to read the terrain *before* it is overwritten, or the ramp
