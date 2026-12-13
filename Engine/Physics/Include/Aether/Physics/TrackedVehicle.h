@@ -57,6 +57,8 @@ struct TrackedWheelState {
     Vec3 contact_position{0.0f};
     Vec3 contact_normal{0.0f, 1.0f, 0.0f};
     Vec3 contact_longitudinal{0.0f, 0.0f, 1.0f};
+    /// Track-tread velocity relative to the contacted ground at the contact point.
+    Vec3 contact_velocity_world{0.0f};
     f32 normal_force_newtons = 0.0f;
     f32 angular_velocity = 0.0f;
     f32 longitudinal_slip = 0.0f;

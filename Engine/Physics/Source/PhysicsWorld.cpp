@@ -1850,6 +1850,9 @@ std::vector<TrackedWheelState> TrackedVehicle::wheel_states() const {
             wheel->GetContactPosition()) - wheel->GetContactPointVelocity();
         const f32 ground_speed = relative.Dot(wheel->GetContactLongitudinal());
         const f32 belt_speed = state.angular_velocity * state.radius;
+        const Vec3 relative_velocity = from_jolt(relative);
+        state.contact_velocity_world = relative_velocity +
+            state.contact_longitudinal * (belt_speed - ground_speed);
         const f32 denominator = std::max({0.5f, std::abs(ground_speed), std::abs(belt_speed)});
         state.longitudinal_slip = std::clamp((belt_speed - ground_speed) / denominator,
                                              -3.0f, 3.0f);
