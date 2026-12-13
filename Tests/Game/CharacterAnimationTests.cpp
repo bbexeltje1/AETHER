@@ -36,16 +36,24 @@ TEST_CASE("Procedural character rig keeps articulated body visible in first pers
     CHECK(std::all_of(first_person.begin(), first_person.end(), [](const SceneInstance& instance) {
         return instance.mesh != kInvalidMesh && instance.transform.is_finite_transform();
     }));
-    CameraParams body_camera;
-    body_camera.position = Vec3(0.0f, 2.3f, 3.0f);
-    body_camera.target = Vec3(0.0f, 0.9f, 0.0f);
-    body_camera.aspect_ratio = 1.0f;
+    CharacterCamera first_person_camera;
+    const CameraParams body_camera = first_person_camera.update(
+        physics, state.position, CharacterCameraMode::FirstPerson, 0.0f, -1.2f,
+        1.0f / 60.0f, 70.0f);
     std::vector<TerrainDraw> no_terrain;
     AtmosphereSettings atmosphere;
+    std::vector<SceneInstance> no_body;
+    scene.render_frame(body_camera, no_body, no_terrain, atmosphere, 0.0f, 0.8f);
+    const std::vector<u8> sky_pixels = scene.device().framebuffer().pixels;
     const FrameResult frame = scene.render_frame(body_camera, first_person, no_terrain,
                                                   atmosphere, 0.0f, 0.8f);
     CHECK(frame.stats.triangles_submitted > 0);
     CHECK(frame.stats.pixels_shaded > 0);
+    const std::vector<u8>& body_pixels = scene.device().framebuffer().pixels;
+    usize changed_pixels = 0;
+    for (usize i = 0; i < sky_pixels.size(); ++i)
+        if (sky_pixels[i] != body_pixels[i]) ++changed_pixels;
+    CHECK(changed_pixels > 8);
 
     std::vector<SceneInstance> third_person;
     third_person.reserve(CharacterRig::kPartCount);
