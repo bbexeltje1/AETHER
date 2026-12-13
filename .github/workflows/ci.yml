@@ -54,6 +54,20 @@ jobs:
       - name: Gameplay check (headless)
         run: ./build/ci/bin/AetherExcavationChallenge --gameplay-check
 
+      # Render the frame the player would see. Audio and numbers cannot tell you
+      # that the excavator is missing from the draw list or that the world is a
+      # flat plane; a picture can, and it is uploaded so a human can look at it.
+      - name: Render the game view
+        run: |
+          ./build/ci/bin/AetherExcavationChallenge --screenshot game-view.png --screenshot-yaw 1.5708
+          test -s game-view.png
+
+      - name: Upload the rendered game view
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-view-linux
+          path: game-view.png
+
       # The game is the deliverable, so CI runs it rather than only compiling it.
       # Dummy video and audio drivers let it start and enter its loop with no
       # display. Two outcomes count as success: it is still running when the
