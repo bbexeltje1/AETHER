@@ -5,6 +5,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -156,6 +158,23 @@ TEST_CASE("Character rig places boots on sloped ground and raises them in air", 
     CHECK(boots[11].transform.position.y > 0.35f);
     CHECK(boots[12].transform.position.y > 0.35f);
     scene.shutdown();
+}
+
+TEST_CASE("Character camera sanitizes non-finite inputs", "[game][character][camera]") {
+    PhysicsWorld physics;
+    CharacterCamera camera;
+    const f32 nan = std::numeric_limits<f32>::quiet_NaN();
+    const CameraParams safe = camera.update(physics, Vec3(1.0f, 2.0f, 3.0f),
+        CharacterCameraMode::FirstPerson, nan, nan, nan, nan);
+    CHECK(is_finite(safe.position));
+    CHECK(is_finite(safe.target));
+    CHECK(std::isfinite(safe.vertical_fov_degrees));
+    CHECK(safe.vertical_fov_degrees == Catch::Approx(70.0f));
+
+    const CameraParams invalid_actor = camera.update(physics, Vec3(nan),
+        CharacterCameraMode::ThirdPerson, 0.0f, 0.0f, 1.0f / 60.0f, 70.0f);
+    CHECK(is_finite(invalid_actor.position));
+    CHECK(is_finite(invalid_actor.target));
 }
 
 TEST_CASE("Character camera resets chase smoothing across view-mode changes", "[game][character][camera]") {
