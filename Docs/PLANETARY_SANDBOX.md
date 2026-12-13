@@ -116,8 +116,11 @@ The current code path, from authoritative state to pixels, is:
    visible immediately; refined siblings replace them atomically.
 4. `PlanetPatchBuilder` samples `PlanetTerrainBiomeSystem` per vertex when a
    biome system is installed, carrying height, albedo, roughness, and water into
-   the patch. Ocean-free bodies set `has_oceans = false` so airless moons do not
-   render as water worlds.
+   the patch. Water vertices are pinned to `radius_m + sea_level_m` and given a
+   radial normal, so a water body renders a flat sea-level shell instead of a
+   submerged copy of the seabed; the sampled seabed height stays in the vertex
+   for shading and future bathymetry. Ocean-free bodies set
+   `has_oceans = false` so airless moons do not render as water worlds.
 5. `VulkanBootstrap` uploads vertices in body-local `float` relative to a double
    patch origin. At draw time it computes
    `body_position + body_rotation * patch_origin_body - camera_world` in double,
@@ -137,7 +140,9 @@ The current code path, from authoritative state to pixels, is:
 
 **Cost note:** analytic normals need four extra height samples per vertex. A
 level-0 64x64 patch with skirts builds in 5.8 ms on one core; higher LODs have far
-fewer vertices, so the startup root set remains around 70 ms.
+fewer vertices, so the startup root set remains around 70 ms. Flattening water
+vertices costs one branch per vertex and no extra sampling, because the sea-level
+sample comes from the same biome query.
 
 **Known limits in this slice:** the sandbox render pass has no depth attachment
 (painter order only), terrain generation is CPU-side, and planetary atmosphere/

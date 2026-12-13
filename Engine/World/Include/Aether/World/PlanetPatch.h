@@ -84,6 +84,13 @@ public:
                     albedo = sample.albedo;
                     roughness = sample.roughness;
                     water = sample.is_water ? 1.0f : 0.0f;
+                    // Oceans render as a flat sea-level shell. Clamping water
+                    // vertices here keeps that in core geometry (and testable)
+                    // instead of branching on water in the vertex shader.
+                    if (sample.is_water) {
+                        radius = biome->settings().radius_m +
+                                 biome->settings().sea_level_m;
+                    }
                 } else {
                     if (!terrain.sample_height(direction, height)) return false;
                     radius = settings.radius_m + height;
@@ -136,6 +143,11 @@ public:
             vertex.normal = normal;
         }
         if (!analytic_ok) calculate_vertex_normals(patch);
+        for (PlanetPatchVertex& vertex : patch.vertices) {
+            // A flat sea-level surface has a radial normal; seabed normals would
+            // make the ocean look like blue terrain.
+            if (vertex.water > 0.5f) vertex.normal = glm::normalize(vertex.direction);
+        }
         if (add_skirts) {
             PlanetTerrainSettings skirt_settings = settings;
             if (biome != nullptr) {

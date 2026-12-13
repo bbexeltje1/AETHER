@@ -354,3 +354,29 @@ be needed to hide that transition.
 
 **Tests.** `PlanetPatchTests` asserts exactly equal normals along a shared edge. 
 
+---
+
+## ADR-0020 — Water surfaces are flattened in the patch builder
+
+**Decision.** When the biome sampler reports an ocean vertex, `PlanetPatchBuilder`
+places the vertex at `radius_m + sea_level_m` instead of the sampled seabed radius
+and overwrites its normal with the radial direction. The sampled seabed height is
+still stored in `height_m`, and `water` stays 1 so the fragment shader keeps its
+water highlight. Land and ice vertices are untouched.
+
+**Why.** Height is sampled from the same field that decides the biome, so ocean
+floor relief otherwise renders as blue terrain with a lit seabed — visually wrong
+and expensive to fix per frame. Flattening in the builder keeps the rule in
+testable core geometry, needs no extra height samples (the sea-level radius is
+`radius_m + sea_level_m`), and keeps the vertex format unchanged. A radial normal
+is exactly correct for a flat sea-level sphere.
+
+**Cost.** One branch per vertex. Because the flat shell is also what the patch
+skirts are clipped against, the shell hides the seabed rather than z-fighting it;
+once the renderer gains a depth attachment, a separate transparent water pass can
+replace the flattened geometry with a real ocean surface.
+
+**Tests.** `PlanetPatchTests` asserts, over all six cube faces with oceans enabled,
+that every water vertex has exactly the sea-level radius, a unit radial normal
+aligned with its direction, and a sub-sea-level sampled height, while land vertices
+stay above the shell.

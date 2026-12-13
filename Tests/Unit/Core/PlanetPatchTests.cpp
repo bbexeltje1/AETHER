@@ -158,6 +158,57 @@ TEST_CASE("Biome-backed adjacent patches share exact edge heights and colours",
     }
 }
 
+TEST_CASE("Ocean vertices form a flat sea-level shell with radial normals",
+          "[world][terrain][biome][ocean]") {
+    PlanetTerrainSettings geometry;
+    geometry.radius_m = 6'371'000.0;
+    geometry.relief_m = 8'848.0;
+    geometry.seed = 0x0CEA4ULL;
+
+    PlanetTerrainBiomeSettings biome_settings;
+    biome_settings.radius_m = geometry.radius_m;
+    biome_settings.relief_m = geometry.relief_m;
+    biome_settings.seed = geometry.seed;
+    biome_settings.has_oceans = true;
+    biome_settings.sea_level_m = 0.0;
+    PlanetTerrainBiomeSystem biome(biome_settings);
+    REQUIRE(biome.valid());
+
+    const aether::f64 sea_radius = biome_settings.radius_m + biome_settings.sea_level_m;
+    aether::usize water_count = 0;
+    aether::usize land_count = 0;
+    for (aether::u8 face = 0; face < 6; ++face) {
+        const auto key = ChunkKey::make(0x0CEA4ULL, static_cast<CubeFace>(face), 2,
+                                        static_cast<aether::u32>(face) % 4,
+                                        (static_cast<aether::u32>(face) * 3) % 4);
+        REQUIRE(key);
+        PlanetPatch patch;
+        REQUIRE(PlanetPatchBuilder::build(geometry, *key, 16, patch, false, &biome));
+        REQUIRE(patch.vertices.size() == 17 * 17);
+        for (const auto& vertex : patch.vertices) {
+            REQUIRE(std::abs(glm::length(vertex.direction) - 1.0) < 1e-9);
+            if (vertex.water > 0.5f) {
+                ++water_count;
+                // Every ocean vertex is pinned to the sea-level shell; the seabed
+                // height is still carried in the vertex for shading/streaming.
+                // Exactly the sea-level radius up to the unit-length rounding of
+                // direction (~1e-16 relative, i.e. sub-micrometre here).
+                REQUIRE(std::abs(glm::length(vertex.position_m) - sea_radius) < 1e-6);
+                REQUIRE(std::abs(glm::length(vertex.normal) - 1.0) < 1e-9);
+                const aether::f64 alignment =
+                    glm::dot(vertex.normal, glm::normalize(vertex.direction));
+                REQUIRE(std::abs(alignment - 1.0) < 1e-12);
+                REQUIRE(vertex.height_m < biome_settings.sea_level_m);
+            } else {
+                ++land_count;
+                REQUIRE(glm::length(vertex.position_m) > sea_radius);
+            }
+        }
+    }
+    REQUIRE(water_count > 0);
+    REQUIRE(land_count > 0);
+}
+
 TEST_CASE("Invalid biome settings reject a patch without touching output",
           "[world][terrain][biome]") {
     PlanetTerrainSettings geometry;
