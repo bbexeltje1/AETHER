@@ -68,6 +68,7 @@ aether_add_test_suite(AetherTests_Physics
     Physics/PhysicsWorldTests.cpp
     Physics/PhysicsInteractionTests.cpp
     Physics/VehicleHandlingTests.cpp
+    Physics/TrackedVehicleTests.cpp
 )
 # The excavator spec lives in the game layer, and the handling tests drive the
 # same machine the game spawns - so the fixture cannot drift from the game's
@@ -90,6 +91,7 @@ aether_add_test_suite(AetherTests_Game
     Game/OutpostColliderTests.cpp
     Game/CharacterInteractionTests.cpp
     Game/DozerBladeTests.cpp
+    Game/CrawlerExcavatorTests.cpp
 )
 target_link_libraries(AetherTests_Game PRIVATE AetherGameWorld)
 

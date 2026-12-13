@@ -17,6 +17,8 @@ add_library(AetherGameWorld STATIC
     World/Source/Terrain/TerrainWater.cpp
     World/Source/Vehicle/DozerBlade.cpp
     World/Source/Vehicle/RoverTerrainInteractor.cpp
+    World/Source/Vehicle/CrawlerExcavator.cpp
+    World/Source/Vehicle/CrawlerExcavator.cpp
     World/Source/Character/PlayerVehicleInteraction.cpp
 )
 

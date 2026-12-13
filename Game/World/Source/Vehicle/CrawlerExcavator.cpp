@@ -19,10 +19,6 @@ f32 safe_command(f32 value) {
     return std::isfinite(value) ? std::clamp(value, -1.0f, 1.0f) : 0.0f;
 }
 
-Vec3 rotate_axis(const Quat& rotation, const Vec3& axis) {
-    return glm::normalize(rotation * axis);
-}
-
 Transform body_transform(const Vec3& position, const Quat& rotation) {
     Transform transform;
     transform.position = position;
@@ -175,7 +171,8 @@ bool CrawlerExcavator::create_assembly(const Vec3& chassis_position) {
         CrawlerExcavatorSpec::kBoomMassKg);
     boom_ = physics_.create_body(boom);
     if (boom_ == kInvalidBodyId) return false;
-    const Vec3 boom_axis = upper_pose.rotation * Vec3(1.0f, 0.0f, 0.0f);
+    const Vec3 boom_axis = upper_pose.rotation * Vec3(-1.0f, 0.0f, 0.0f);
+    const Vec3 stick_axis = upper_pose.rotation * Vec3(1.0f, 0.0f, 0.0f);
     boom_joint_ = physics_.create_hinged_tool(
         boom_, boom_pin, boom_axis, -1.05f, 0.75f,
         CrawlerExcavatorSpec::kBoomTorqueNm, upper_);
@@ -196,7 +193,7 @@ bool CrawlerExcavator::create_assembly(const Vec3& chassis_position) {
     stick_ = physics_.create_body(stick);
     if (stick_ == kInvalidBodyId) return false;
     stick_joint_ = physics_.create_hinged_tool(
-        stick_, stick_pin, boom_axis, -1.25f, 1.20f,
+        stick_, stick_pin, stick_axis, -1.25f, 1.20f,
         CrawlerExcavatorSpec::kStickTorqueNm, boom_);
     if (stick_joint_ == kInvalidConstraintId) return false;
 
@@ -213,7 +210,7 @@ bool CrawlerExcavator::create_assembly(const Vec3& chassis_position) {
     bucket_ = physics_.create_body(bucket);
     if (bucket_ == kInvalidBodyId) return false;
     bucket_joint_ = physics_.create_hinged_tool(
-        bucket_, bucket_pin, boom_axis, -1.45f, 1.45f,
+        bucket_, bucket_pin, stick_axis, -1.45f, 1.45f,
         CrawlerExcavatorSpec::kBucketTorqueNm, stick_);
     if (bucket_joint_ == kInvalidConstraintId) return false;
 
@@ -309,9 +306,10 @@ void CrawlerExcavator::update_hydraulics(f32 delta_seconds) {
     const f32 power_share = requested_power > 1.0f
         ? std::min(1.0f, kPumpPowerW / requested_power) : 1.0f;
     const bool active = requested_flow > 1e-7f;
+    // The working pressure follows commanded cylinder flow, while the
+    // independent power share limits how much speed/torque the engine can supply.
     hydraulic_pressure_mpa_ = active
-        ? (10.0f + 25.0f * std::min(1.0f, requested_power / kPumpPowerW)) *
-              power_share
+        ? 10.0f + 25.0f * std::min(1.0f, requested_flow / kPumpFlowM3s)
         : 0.0f;
     hydraulic_load_ = active ? std::clamp(requested_power / kPumpPowerW, 0.0f, 1.0f) : 0.0f;
 
@@ -390,10 +388,7 @@ void CrawlerExcavator::update_track_deformation(CrawlerExcavatorStep& result) {
             0.002f, 0.035f);
         const TerrainEditResult rut = terrain_.vehicle_track(
             path.last_position, average, 0.66f, depth);
-        if (rut.applied) {
-            ++result.track_segments;
-            result.excavated_volume_m3 += rut.volume_moved;
-        }
+        if (rut.applied) ++result.track_segments;
         path.last_position = average;
     }
     if (result.track_segments > 0) terrain_sync_.synchronize_after_edits();

@@ -1598,6 +1598,8 @@ BodyId Vehicle::chassis() const {
 
 }  // namespace aether
 
+namespace aether {
+
 // ---------------------------------------------------------------------------
 // Tracked vehicle (crawler) wrapper
 // ---------------------------------------------------------------------------
@@ -1712,7 +1714,7 @@ TrackedVehicle::TrackedVehicle(PhysicsWorld& world,
         }
         auto* wheel_settings = new JPH::WheelSettingsTV();
         wheel_settings->mPosition = to_jolt(wheel.attachment);
-        wheel_settings->mSuspensionDirection = JPH::Vec3::sAxisY().Negated();
+        wheel_settings->mSuspensionDirection = -JPH::Vec3::sAxisY();
         wheel_settings->mSteeringAxis = JPH::Vec3::sAxisY();
         wheel_settings->mWheelUp = JPH::Vec3::sAxisY();
         wheel_settings->mWheelForward = JPH::Vec3::sAxisZ();
@@ -1858,3 +1860,5 @@ f32 TrackedVehicle::engine_rpm() const {
     return controller != nullptr ? controller->GetEngine().GetCurrentRPM() : 0.0f;
 }
 
+
+} // namespace aether
