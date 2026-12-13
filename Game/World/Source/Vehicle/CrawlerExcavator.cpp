@@ -337,7 +337,11 @@ void CrawlerExcavator::update_hydraulics(f32 delta_seconds) {
     const f32 pressure_ratio = active
         ? std::clamp(hydraulic_pressure_mpa_ / 35.0f, 0.20f, 1.0f)
         : 0.72f; // Closed valves retain useful holding torque without pump flow.
-    const f32 actuator_share = active ? flow_share * power_share : 1.0f;
+    // Flow limits actuator speed; available pump power limits pressure/torque
+    // below. Applying power_share to both speed and torque throttles output power
+    // by its square, making loaded hydraulic functions far slower than the pump
+    // budget requires.
+    const f32 actuator_share = active ? flow_share : 1.0f;
     const f32 boom_speed = spool_.boom * kBoomRodSpeed / kBoomLever * actuator_share;
     const f32 stick_speed = spool_.stick * kStickRodSpeed / kStickLever * actuator_share;
     const f32 bucket_speed = spool_.bucket * kBucketRodSpeed / kBucketLever * actuator_share;

@@ -1011,7 +1011,7 @@ void PhysicsWorld::set_hinged_tool_motor(ConstraintId id, f32 target_velocity_ra
     // limit solver has time to remove the momentum.
     f32 target_velocity = std::clamp(target_velocity_rad_s, -8.0f, 8.0f);
     constexpr f32 kLimitMarginRadians = 0.02f;
-    constexpr f32 kAngularDecelerationRadiansPerSecondSquared = 18.0f;
+    constexpr f32 kAngularDecelerationRadiansPerSecondSquared = 2.0f;
     const f32 angle = hinge.GetCurrentAngle();
     if (target_velocity > 0.0f) {
         const f32 remaining = std::max(

@@ -21,10 +21,18 @@ DigOperationResult DigScoopDumpLoop::scoop(const Vec3& cutting_edge, f32 radius,
     const f32 available = payload_.capacity_volume - payload_.current_fill_volume;
     // Cut one shallow bite at a time; excess excavation stays in the terrain's
     // loose pool rather than disappearing when the bucket is near full.
-    const TerrainEditResult cut = terrain_.dig(cutting_edge, radius, depth);
+    // The terrain heightfield stores vertex samples, not continuous voxels. A
+    // brush smaller than the half-cell diagonal can land between all vertices
+    // and remove nothing. Expand only to the smallest guaranteed sample footprint;
+    // this keeps the cut bounded by the tool while making it independent of the
+    // bucket's sub-cell position.
+    const f32 sample_coverage_radius =
+        terrain_.settings().cell_size * 0.72f;
+    const f32 effective_radius = std::max(radius, sample_coverage_radius);
+    const TerrainEditResult cut = terrain_.dig(cutting_edge, effective_radius, depth);
     result.excavated_volume = cut.volume_moved;
     result.transferred_to_bucket = terrain_.extract_loose_volume(
-        cutting_edge, radius, std::min(available, cut.volume_moved));
+        cutting_edge, effective_radius, std::min(available, cut.volume_moved));
     result.resistive_force_newtons = properties.shear_strength_pa *
         (2.0f * radius * std::max(0.01f, std::min(depth, 0.25f))) * 0.08f;
     if (result.transferred_to_bucket > 0.0f) {
