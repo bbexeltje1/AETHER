@@ -766,6 +766,46 @@ TEST_CASE("Scene renderer draws instances and terrain chunks", "[render][scene]"
     REQUIRE(result.stats.pixels_shaded > 0);
 }
 
+TEST_CASE("Camera-invisible scene instances still cast directional shadows", "[render][scene][shadow]") {
+    RenderSettings settings = small_settings(128, 96);
+    settings.directional_shadow_strength = 0.8f;
+    SceneRenderer scene;
+    std::string error;
+    REQUIRE(scene.initialize(settings, &error));
+    const MeshHandle box = scene.add_mesh(unit_box_mesh());
+
+    CameraParams camera;
+    camera.position = Vec3(3.0f, 3.5f, 6.0f);
+    camera.target = Vec3(0.0f, 0.0f, 0.0f);
+    std::vector<SceneInstance> floor;
+    SceneInstance receiver;
+    receiver.mesh = box;
+    receiver.transform.position = Vec3(0.0f, -0.1f, 0.0f);
+    receiver.transform.scale = Vec3(4.0f, 0.1f, 4.0f);
+    floor.push_back(receiver);
+
+    AtmosphereSettings atmosphere;
+    scene.render_frame(camera, floor, {}, atmosphere, 0.0f, 0.8f);
+    const std::vector<u8> lit_ground = scene.framebuffer().pixels;
+
+    SceneInstance hidden_caster;
+    hidden_caster.mesh = box;
+    hidden_caster.transform.position = Vec3(0.0f, 1.25f, 0.0f);
+    hidden_caster.transform.scale = Vec3(0.35f);
+    hidden_caster.visible = false;
+    hidden_caster.casts_shadow = true;
+    std::vector<SceneInstance> with_hidden_caster = floor;
+    with_hidden_caster.push_back(hidden_caster);
+    const FrameResult result = scene.render_frame(camera, with_hidden_caster, {}, atmosphere,
+                                                   0.0f, 0.8f);
+    REQUIRE(result.instances_drawn == 1);
+    usize changed_pixels = 0;
+    const std::vector<u8>& shadowed_ground = scene.framebuffer().pixels;
+    for (usize i = 0; i < lit_ground.size(); ++i)
+        if (lit_ground[i] != shadowed_ground[i]) ++changed_pixels;
+    CHECK(changed_pixels > 4);
+}
+
 TEST_CASE("Weather drives rendered fog: a storm hides the outpost",
           "[render][scene][fog]") {
     SceneRenderer scene;

@@ -194,11 +194,14 @@ void CharacterRig::append_instances(std::vector<render::SceneInstance>& out,
         model[i].scale = local.scale;
     }
     for (usize i = 0; i < pose_.size(); ++i) {
-        if (first_person && i == 2) continue; // head hidden; body remains visible
         render::SceneInstance instance;
         instance.mesh = mesh_;
         instance.transform = model[i];
         instance.tint = pose_[i].tint;
+        if (first_person && i == 2) {
+            instance.visible = false;
+            instance.casts_shadow = true;
+        }
         out.push_back(instance);
     }
 }

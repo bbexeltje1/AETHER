@@ -252,11 +252,10 @@ struct Challenge {
         settings.height = static_cast<u32>(scene_height);
         settings.supersample = 1;
         settings.exposure = 1.05f;
-        // Contact shadows. Without them the machine sits on the
-        // sand with no ground contact at all, which is most of why the scene read
-        // as flat. This is a depth-buffer effect: no extra geometry, no shadow
-        // map, no remeshing.
+        // Screen-space contact occlusion plus directional shadows for explicitly
+        // marked casters (including the hidden first-person head).
         settings.shadow_strength = 0.55f;
+        settings.directional_shadow_strength = 0.35f;
         std::string error;
         if (!scene.initialize(settings, &error)) {
             std::fprintf(stderr, "3D scene renderer failed: %s\n", error.c_str());

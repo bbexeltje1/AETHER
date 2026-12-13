@@ -66,6 +66,31 @@ struct ClipVertex {
     Vec3 color{0.0f};
 };
 
+struct DirectionalShadowMap {
+    static constexpr u32 kResolution = 192;
+    Mat4 view_projection{1.0f};
+    std::vector<f32> depths;
+    f32 strength = 0.0f;
+
+    f32 visibility(const Vec3& world_position) const {
+        if (strength <= 0.0f || depths.size() !=
+            static_cast<usize>(kResolution) * kResolution) return 1.0f;
+        const Vec4 clip = view_projection * Vec4(world_position, 1.0f);
+        if (!(clip.w > 1e-5f)) return 1.0f;
+        const Vec3 ndc = Vec3(clip) / clip.w;
+        if (ndc.x < -1.0f || ndc.x > 1.0f || ndc.y < -1.0f || ndc.y > 1.0f ||
+            ndc.z < -1.0f || ndc.z > 1.0f) return 1.0f;
+        const i32 x = std::clamp(static_cast<i32>((ndc.x * 0.5f + 0.5f) * kResolution),
+                                 0, static_cast<i32>(kResolution) - 1);
+        const i32 y = std::clamp(static_cast<i32>((0.5f - ndc.y * 0.5f) * kResolution),
+                                 0, static_cast<i32>(kResolution) - 1);
+        const f32 receiver_depth = ndc.z * 0.5f + 0.5f;
+        const f32 caster_depth = depths[static_cast<usize>(y) * kResolution +
+                                        static_cast<usize>(x)];
+        return receiver_depth > caster_depth + 0.0015f ? 1.0f - strength : 1.0f;
+    }
+};
+
 /// The parts of a frame's shading that are the same for every pixel, tabulated.
 ///
 /// Shading is what this renderer actually spends its time on: it is purely pixel
@@ -128,6 +153,7 @@ struct ShadingContext {
     /// never fogged while distant geometry did, which looked like a haze gradient
     /// glued to the terrain.
     Vec3 camera_position{0.0f};
+    const DirectionalShadowMap* directional_shadows = nullptr;
 
     ShadingLookup lookup;
 
@@ -229,13 +255,6 @@ void build_shading_lookup(ShadingContext& ctx) {
         // once when the pixel is packed.
         lookup.tone[i] = ctx.gamma ? srgb_encode(linear.x) : linear.x;
     }
-}
-
-/// Final colour for one fragment. Kept for callers that only have a position and
-/// normal; the rasterizer uses the cheaper per-triangle form below.
-Vec3 shade(const ShadingContext& ctx, const Vec3& world_position, const Vec3& normal,
-           const Vec3& albedo) {
-    return ctx.apply_atmosphere(albedo * ctx.lighting_for(normal), world_position);
 }
 
 }  // namespace
@@ -396,6 +415,7 @@ struct SoftwareRenderer::Impl {
     /// allocates nothing while running.
     std::vector<f32> shadow_scratch;
     std::vector<f32> shadow_scratch_b;
+    DirectionalShadowMap directional_shadow_map;
     RenderStats stats;
     std::vector<DebugLine> debug_lines;
     std::vector<const RenderItem*> visible_items;
@@ -405,6 +425,10 @@ struct SoftwareRenderer::Impl {
     f32 viewport_width = 1.0f;
     f32 viewport_height = 1.0f;
     Vec3 camera_position{0.0f};
+
+    void build_directional_shadow_map(const std::vector<RenderItem>& items,
+                                      const CameraParams& camera,
+                                      const DirectionalLight& light);
 
     bool project(const Vec3& world, Vec2& out_screen, f32& out_depth) const {
         const Vec4 clip = view_projection * Vec4(world, 1.0f);
@@ -419,6 +443,92 @@ struct SoftwareRenderer::Impl {
 
     void rasterize_triangle(const ClipVertex (&v)[3], const ShadingContext& ctx);
 };
+
+void SoftwareRenderer::Impl::build_directional_shadow_map(
+        const std::vector<RenderItem>& items, const CameraParams& camera,
+        const DirectionalLight& light) {
+    DirectionalShadowMap& map = directional_shadow_map;
+    map.strength = std::clamp(settings.directional_shadow_strength, 0.0f, 1.0f);
+    bool has_caster = false;
+    if (map.strength > 0.0f) {
+        for (const RenderItem& item : items) {
+            if (item.casts_shadow && item.mesh != nullptr && !item.mesh->indices.empty()) {
+                has_caster = true;
+                break;
+            }
+        }
+    }
+    if (!has_caster || !is_finite(light.direction) || glm::length(light.direction) < 1e-5f) {
+        map.strength = 0.0f;
+        return;
+    }
+
+    constexpr u32 resolution = DirectionalShadowMap::kResolution;
+    const usize count = static_cast<usize>(resolution) * resolution;
+    if (map.depths.size() != count) map.depths.resize(count);
+    std::fill(map.depths.begin(), map.depths.end(), 1.0f);
+
+    const Vec3 light_direction = glm::normalize(light.direction);
+    const Vec3 center = camera.position;
+    const Vec3 up = std::abs(glm::dot(light_direction, Vec3(0.0f, 1.0f, 0.0f))) > 0.98f
+        ? Vec3(0.0f, 0.0f, 1.0f) : Vec3(0.0f, 1.0f, 0.0f);
+    const Mat4 light_view = glm::lookAt(center - light_direction * 50.0f, center, up);
+    const Mat4 light_projection = glm::ortho(-24.0f, 24.0f, -24.0f, 24.0f, 0.1f, 100.0f);
+    map.view_projection = light_projection * light_view;
+
+    for (const RenderItem& item : items) {
+        if (!item.casts_shadow || item.mesh == nullptr) continue;
+        const MeshData& mesh = *item.mesh;
+        const Mat4 model = item.transform.matrix();
+        for (usize triangle = 0; triangle + 2 < mesh.indices.size(); triangle += 3) {
+            Vec2 screen[3];
+            f32 light_depth[3];
+            bool skip = false;
+            for (int corner = 0; corner < 3; ++corner) {
+                const u32 index = mesh.indices[triangle + corner];
+                if (index >= mesh.vertices.size()) { skip = true; break; }
+                const Vec3 world = Vec3(model * Vec4(mesh.vertices[index].position, 1.0f));
+                const Vec4 clip = map.view_projection * Vec4(world, 1.0f);
+                if (!(clip.w > 1e-5f)) { skip = true; break; }
+                const Vec3 ndc = Vec3(clip) / clip.w;
+                if (ndc.z < -1.0f || ndc.z > 1.0f) { skip = true; break; }
+                screen[corner] = Vec2((ndc.x * 0.5f + 0.5f) * resolution,
+                                      (0.5f - ndc.y * 0.5f) * resolution);
+                light_depth[corner] = ndc.z * 0.5f + 0.5f;
+            }
+            if (skip) continue;
+            const f32 area = (screen[1].x - screen[0].x) * (screen[2].y - screen[0].y) -
+                             (screen[2].x - screen[0].x) * (screen[1].y - screen[0].y);
+            if (std::abs(area) < 1e-6f) continue;
+            const f32 inverse_area = 1.0f / area;
+            const i32 x0 = std::max(0, static_cast<i32>(std::floor(
+                std::min({screen[0].x, screen[1].x, screen[2].x}))));
+            const i32 x1 = std::min(static_cast<i32>(resolution) - 1, static_cast<i32>(std::ceil(
+                std::max({screen[0].x, screen[1].x, screen[2].x}))));
+            const i32 y0 = std::max(0, static_cast<i32>(std::floor(
+                std::min({screen[0].y, screen[1].y, screen[2].y}))));
+            const i32 y1 = std::min(static_cast<i32>(resolution) - 1, static_cast<i32>(std::ceil(
+                std::max({screen[0].y, screen[1].y, screen[2].y}))));
+            if (x0 > x1 || y0 > y1) continue;
+            for (i32 y = y0; y <= y1; ++y) {
+                for (i32 x = x0; x <= x1; ++x) {
+                    const f32 px = static_cast<f32>(x) + 0.5f;
+                    const f32 py = static_cast<f32>(y) + 0.5f;
+                    const f32 w0 = ((screen[1].x - px) * (screen[2].y - py) -
+                                    (screen[2].x - px) * (screen[1].y - py)) * inverse_area;
+                    const f32 w1 = ((screen[2].x - px) * (screen[0].y - py) -
+                                    (screen[0].x - px) * (screen[2].y - py)) * inverse_area;
+                    const f32 w2 = 1.0f - w0 - w1;
+                    if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+                    const f32 value = w0 * light_depth[0] + w1 * light_depth[1] + w2 * light_depth[2];
+                    f32& stored = map.depths[static_cast<usize>(y) * resolution +
+                                             static_cast<usize>(x)];
+                    if (value < stored) stored = value;
+                }
+            }
+        }
+    }
+}
 
 void SoftwareRenderer::Impl::rasterize_triangle(const ClipVertex (&v)[3],
                                                 const ShadingContext& ctx) {
@@ -505,7 +615,9 @@ void SoftwareRenderer::Impl::rasterize_triangle(const ClipVertex (&v)[3],
             const Vec3 albedo = v[0].color * a0 + v[1].color * a1 + v[2].color * a2;
 
             *row_depth = fragment_depth;
-            const Vec3 color = ctx.apply_atmosphere(albedo * light, world);
+            const f32 shadow_visibility = ctx.directional_shadows
+                ? ctx.directional_shadows->visibility(world) : 1.0f;
+            const Vec3 color = ctx.apply_atmosphere(albedo * light * shadow_visibility, world);
             // Written straight into the framebuffer: Framebuffer::set lives in
             // another translation unit, and a per-pixel call dominated the frame.
             row_pixels[0] = static_cast<u8>(std::clamp(color.x, 0.0f, 1.0f) * 255.0f + 0.5f);
@@ -623,6 +735,7 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
     state.viewport_width = static_cast<f32>(target.width);
     state.viewport_height = static_cast<f32>(target.height);
     state.camera_position = camera.position;
+    state.build_directional_shadow_map(items, camera, light);
 
     // Sun elevation drives the sky gradient; derive it from the light direction.
     clear_to_sky(sky, -light.direction.y);
@@ -640,6 +753,8 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
     ctx.exposure = impl_->settings.exposure;
     ctx.gamma = impl_->settings.gamma_correct;
     ctx.camera_position = camera.position;
+    ctx.directional_shadows = state.directional_shadow_map.strength > 0.0f
+        ? &state.directional_shadow_map : nullptr;
     build_shading_lookup(ctx);
 
     Frustum frustum;

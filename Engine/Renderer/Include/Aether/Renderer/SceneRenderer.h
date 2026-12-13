@@ -25,6 +25,8 @@ struct SceneInstance {
     MeshHandle mesh = kInvalidMesh;
     Transform transform;
     Vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
+    bool visible = true;
+    bool casts_shadow = false;
 };
 
 /// A terrain chunk ready to draw: chunk-local mesh plus its world origin.

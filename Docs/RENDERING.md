@@ -57,7 +57,8 @@ the powered light bars the brightest thing in frame because they are emissive.
 SceneInstance[]  +  TerrainDraw[]  +  CameraParams  +  weather
         |                   |              |
         v                   v              v
-  per-instance frustum cull -> per-triangle back-face cull -> near/far clip
+  directional depth pass (marked casters) -> camera frustum cull
+        -> per-triangle back-face cull -> near/far clip
         |
         v
   edge-function rasteriser -> barycentrics -> depth test -> shade -> tone map -> encode
@@ -274,8 +275,13 @@ shaded rather than the buffer being cleared and forgotten.
   interface, so the scene layer is already shaped for it.
 - **Textures.** Everything is vertex-coloured and flat-shaded. The asset style
   carries it, but material variety is the obvious next visual step.
-- **Shadows.** No shadow maps. Directional shading plus ambient occlusion-ish
-  ground bounce is the current approximation.
+- **Directional shadows.** The software renderer has an opt-in, fixed-resolution
+  directional depth map for `SceneInstance::casts_shadow` items. Camera visibility
+  is independent, so first-person can hide the head from the color pass while it
+  remains a shadow caster. The map is a compact headless reference path, not a
+  cascaded/filterable production solution; a Vulkan backend should consume the same
+  visible/caster flags and own its GPU shadow-map resources. Screen-space contact
+  occlusion remains a separate depth-buffer effect.
 - **Developer overlay.** An ImGui panel for power, weather and frame statistics is
   planned with the window work; until then `--render` prints the same numbers.
 - **Alpha blending.** Opaque geometry only; glass and dust motes would need a

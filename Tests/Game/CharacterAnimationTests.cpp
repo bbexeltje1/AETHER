@@ -34,7 +34,9 @@ TEST_CASE("Procedural character rig keeps articulated body visible in first pers
     std::vector<SceneInstance> first_person;
     first_person.reserve(CharacterRig::kPartCount);
     rig.append_instances(first_person, true);
-    CHECK(first_person.size() == CharacterRig::kPartCount - 1);
+    CHECK(first_person.size() == CharacterRig::kPartCount);
+    CHECK_FALSE(first_person[2].visible);
+    CHECK(first_person[2].casts_shadow);
     CHECK(std::all_of(first_person.begin(), first_person.end(), [](const SceneInstance& instance) {
         return instance.mesh != kInvalidMesh && instance.transform.is_finite_transform();
     }));

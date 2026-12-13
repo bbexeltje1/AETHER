@@ -96,14 +96,14 @@ struct RenderSettings {
     bool draw_wireframe = false;
     /// Screen-space ambient occlusion strength, 0 disables it.
     ///
-    /// The scene is flat shaded with per-vertex colours and there is no shadow
-    /// map, so geometry that meets the ground - a hab module, a crate, a wheel -
-    /// had no contact shadow and read as a cardboard cut-out pasted onto the sand.
-    /// This darkens creases from the depth buffer alone (a difference of Gaussian
-    /// on inverse depth), which needs no extra geometry, no lighting pass and no
-    /// per-object work, and is deterministic: the same frame always produces the
-    /// same bytes, which the image tests depend on.
+    /// This depth-buffer-only contact term darkens creases (a difference of
+    /// Gaussian on inverse depth) without extra geometry or a per-object pass.
+    /// It complements the optional directional shadow map below; the effect is
+    /// deterministic, so image tests remain reproducible.
     f32 shadow_strength = 0.0f;
+    /// Strength of the directional shadow map; disabled by default for legacy
+    /// headless scenes that rely only on the cheaper screen-space contact term.
+    f32 directional_shadow_strength = 0.0f;
 };
 
 /// A transform + mesh pair submitted for drawing. The mesh is owned by the
@@ -114,8 +114,10 @@ struct RenderItem {
     Transform transform;
     /// Per-item tint multiplied into vertex colour. White for no tint.
     Vec4 tint{1.0f, 1.0f, 1.0f, 1.0f};
-    /// Optional: skip drawing when false (e.g. culled upstream).
+    /// Optional: skip drawing in the camera color pass when false.
     bool visible = true;
+    /// Optional light-pass participation; independent of camera visibility.
+    bool casts_shadow = false;
 };
 
 struct RenderStats {

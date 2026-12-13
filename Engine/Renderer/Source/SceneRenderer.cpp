@@ -164,8 +164,9 @@ FrameResult SceneRenderer::render_frame(const CameraParams& camera,
     for (const SceneInstance& instance : instances) {
         const MeshData* source = mesh(instance.mesh);
         if (source == nullptr) continue;
-        items.push_back(RenderItem{source, instance.transform, instance.tint, true});
-        ++result.instances_drawn;
+        items.push_back(RenderItem{source, instance.transform, instance.tint,
+                                   instance.visible, instance.casts_shadow});
+        if (instance.visible) ++result.instances_drawn;
     }
     for (const TerrainDraw& chunk : terrain) {
         const MeshData* source = mesh(chunk.mesh);
