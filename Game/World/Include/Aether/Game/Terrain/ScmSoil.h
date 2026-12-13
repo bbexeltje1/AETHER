@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace aether::game {
 
@@ -47,10 +48,28 @@ struct ScmContactResult {
     Vec3 torque_about_com_world{0.0f};
 };
 
+struct ScmGridCoord {
+    std::int32_t x = 0;
+    std::int32_t z = 0;
+    bool operator==(const ScmGridCoord&) const = default;
+};
+
+struct ScmContactPatch {
+    std::vector<ScmGridCoord> nodes;
+    f32 area_m2 = 0.0f;
+    f32 perimeter_m = 0.0f;
+    f32 oob_m_inv = 0.0f;
+};
+
 /// AETHER-owned adaptation of Chrono SCM's per-node elastic/plastic contact update.
 /// Geometry queries and contact-patch construction remain outside this pure core.
 class ScmNodeSolver {
 public:
+    /// Four-neighbour grouping followed by a 2D convex hull, matching Chrono SCM.
+    /// Duplicate hit coordinates are ignored; output order is deterministic.
+    static std::vector<ScmContactPatch> build_contact_patches(
+        const std::vector<ScmGridCoord>& hit_nodes, f32 grid_spacing_m);
+
     static bool step(ScmNodeState& node, const SoilMaterialProperties& material,
                      const ScmContactInput& input, const Vec3& node_position_world,
                      ScmContactResult& result);
