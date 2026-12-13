@@ -56,6 +56,21 @@ exist anywhere** — nothing consumes them.
 | 800x450 | 46.8 ms | **26 ms** |
 | 1280x720 | 110.9 ms | **60 ms** |
 
+Current numbers after the outpost/dozer/water work, same scene plus a dozer blade,
+push arms and the water surface (**full application frame**, `--screenshot`):
+
+| Resolution | Before this work | Now |
+|---|---|---|
+| 800x450 | 27.2 ms | **29.6 ms** |
+| 1280x720 | 68.0 ms | **68.2 ms** |
+
+That delta is the contact-shadow composite (half-resolution difference of two
+separable box blurs of inverse depth, +1-2 ms; a full-resolution naive window cost
++20 ms and was rejected) plus the blade and water geometry. The water surface is a
+single mesh rebuilt only when a water cell changes, and the flow pass runs at 4 Hz
+on a snapshot of the field (`Terrain::update_water`, ~0.4 ms), so neither is a
+per-frame full-world remesh.
+
 The gain is from tabulating the shading model once per frame (Lambert sun, hemispheric ambient, fog
 optical depth, exposure + ACES + sRGB) and interpolating lighting across each triangle instead of
 recomputing it per pixel. Rasterization is still 100% of frame time and still purely pixel bound, so
