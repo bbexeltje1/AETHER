@@ -223,6 +223,74 @@ TEST_CASE("Virtual character retains bounded air control while gravity advances"
     CHECK(airborne.position.x > definition.position.x);
 }
 
+TEST_CASE("Virtual character walks up a traversable slope", "[physics][character][terrain]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    BodyDefinition ramp;
+    ramp.debug_name = "character_slope_test";
+    ramp.motion = BodyMotion::Static;
+    ramp.layer = CollisionLayer::Static;
+    ramp.transform.rotation = glm::angleAxis(glm::radians(20.0f), Vec3(0.0f, 0.0f, 1.0f));
+    ramp.shape = CollisionShapeDescription::make_box(Vec3(4.0f, 0.15f, 3.0f));
+    REQUIRE(world.create_body(ramp) != kInvalidBodyId);
+
+    constexpr f32 start_x = -2.4f;
+    constexpr f32 slope_radians = glm::radians(20.0f);
+    const f32 start_surface_y = std::tan(slope_radians) * start_x +
+                                0.15f / std::cos(slope_radians);
+    CharacterDefinition definition;
+    definition.position = Vec3(start_x, start_surface_y + 0.90f, 0.0f);
+    definition.max_slope_degrees = 45.0f;
+    definition.max_speed = 2.0f;
+    const CharacterId character = world.create_character(definition);
+    REQUIRE(character != kInvalidCharacterId);
+    for (u32 step = 0; step < 150; ++step) {
+        REQUIRE(world.move_character(character, Vec3(2.0f, 0.0f, 0.0f), world.fixed_timestep()));
+        world.step();
+    }
+    const CharacterState climbed = world.get_character_state(character);
+    CHECK(climbed.position.x > 0.0f);
+    CHECK(climbed.position.y > definition.position.y + 0.5f);
+    CHECK(climbed.grounded);
+}
+
+TEST_CASE("Virtual character does not walk up a slope beyond its configured limit", "[physics][character][terrain]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    BodyDefinition ramp;
+    ramp.debug_name = "character_steep_slope_test";
+    ramp.motion = BodyMotion::Static;
+    ramp.layer = CollisionLayer::Static;
+    constexpr f32 slope_radians = glm::radians(60.0f);
+    ramp.transform.rotation = glm::angleAxis(slope_radians, Vec3(0.0f, 0.0f, 1.0f));
+    ramp.shape = CollisionShapeDescription::make_box(Vec3(6.0f, 0.15f, 3.0f));
+    REQUIRE(world.create_body(ramp) != kInvalidBodyId);
+
+    constexpr f32 start_x = -2.4f;
+    const f32 start_surface_y = std::tan(slope_radians) * start_x +
+                                0.15f / std::cos(slope_radians);
+    CharacterDefinition definition;
+    definition.position = Vec3(start_x, start_surface_y + 0.90f, 0.0f);
+    definition.max_slope_degrees = 45.0f;
+    definition.max_speed = 2.0f;
+    definition.step_height = 0.0f; // Isolate the slope limit from stair stepping.
+    const CharacterId character = world.create_character(definition);
+    REQUIRE(character != kInvalidCharacterId);
+    const RaycastHit slope_hit = world.raycast_all(
+        Ray{definition.position + Vec3(0.0f, 0.4f, 0.0f), Vec3(0.0f, -1.0f, 0.0f)}, 1.5f);
+    REQUIRE(slope_hit.hit);
+    CHECK(slope_hit.normal.y == Approx(std::cos(slope_radians)).margin(0.05f));
+    for (u32 step = 0; step < 90; ++step) {
+        REQUIRE(world.move_character(character, Vec3(2.0f, 0.0f, 0.0f), world.fixed_timestep()));
+        world.step();
+    }
+    const CharacterState blocked = world.get_character_state(character);
+    CHECK(blocked.position.x < start_x + 0.8f);
+    CHECK(blocked.position.y < definition.position.y + 1.0f);
+}
+
 TEST_CASE("Virtual character steps onto terrain and collides with vehicles", "[physics][character][vehicle][terrain]") {
     PhysicsWorldSettings settings;
     settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
