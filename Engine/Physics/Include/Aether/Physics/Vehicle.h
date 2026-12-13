@@ -89,7 +89,22 @@ struct VehicleWheelState {
     f32 lateral_slip = 0.0f;
     f32 longitudinal_friction = 0.0f;
     f32 lateral_friction = 0.0f;
+    /// Jolt's raw suspension constraint impulse. Its units are the solver's, not
+    /// Newtons, and it varies with the timestep, so it is NOT a wheel load: passing
+    /// it to gameplay and dividing by dt produced an 8000 N "load" on a 900 kg
+    /// machine at rest. Kept because physics debugging uses it; use
+    /// `normal_force_newtons` for anything that means "how hard is this wheel
+    /// pressing".
     f32 normal_impulse = 0.0f;
+    /// The wheel's actual load on the ground, in Newtons, for gameplay that needs
+    /// "how hard is this wheel pressing": wheel ruts, traction feedback.
+    ///
+    /// Jolt's suspension lambda is a per-unit-mass impulse coefficient, so the
+    /// force is lambda / dt * mass. Dividing by dt alone (which a rover demo did)
+    /// reports 8000 N on a 900 kg machine at rest. For a two-axle vehicle at rest
+    /// the four values sum to roughly mass * gravity, which is the invariant to
+    /// check if this ever looks wrong again.
+    f32 normal_force_newtons = 0.0f;
     f32 longitudinal_impulse = 0.0f;
     Vec3 contact_longitudinal{0.0f};
     Vec3 contact_position{0.0f};

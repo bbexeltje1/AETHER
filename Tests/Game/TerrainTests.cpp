@@ -368,7 +368,7 @@ TEST_CASE("Rover telemetry persistently creates loaded tracks and dirties touche
     RoverTerrainInteractor interactor(terrain);
     std::array<VehicleWheelState, 4> wheels{};
     wheels[0].in_contact = true;
-    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].normal_force_newtons = 2200.0f;
     wheels[0].contact_position = Vec3(6.0f, 0.0f, 6.0f);
     REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
     wheels[0].contact_position.x = 6.6f;
@@ -389,12 +389,12 @@ TEST_CASE("Rover telemetry handles unloaded wheels, invalid samples, and terrain
     interactor.update(wheels, 1.0f / 60.0f);
     wheels[0].contact_position.x = 1.6f;
     REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
-    wheels[0].normal_impulse = std::numeric_limits<f32>::quiet_NaN();
+    wheels[0].normal_force_newtons = std::numeric_limits<f32>::quiet_NaN();
     REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
     wheels[0].contact_position.x = std::numeric_limits<f32>::infinity();
     REQUIRE(interactor.update(wheels, 1.0f / 60.0f).track_segments == 0);
     wheels[0].contact_position = Vec3(15.5f, 0.0f, 15.5f);
-    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].normal_force_newtons = 2200.0f;
     interactor.update(wheels, 1.0f / 60.0f);
     wheels[0].contact_position.x = 16.0f;
     const RoverTerrainUpdate edge_result = interactor.update(wheels, 1.0f / 60.0f);
@@ -410,7 +410,7 @@ TEST_CASE("Rover track depth responds monotonically to wheel load and slip", "[g
         RoverTerrainInteractor interactor(terrain, settings);
         std::array<VehicleWheelState, 4> wheels{};
         wheels[0].in_contact = true;
-        wheels[0].normal_impulse = load_scale * 2200.0f / 60.0f;
+        wheels[0].normal_force_newtons = load_scale * 2200.0f;
         wheels[0].contact_position = Vec3(4.0f, 0.0f, 4.0f);
         interactor.update(wheels, 1.0f / 60.0f);
         wheels[0].contact_position.x = 4.6f;
@@ -652,7 +652,7 @@ TEST_CASE("Rover tracks mark both chunks across a seam and survive terrain save-
     RoverTerrainInteractor interactor(terrain);
     std::array<VehicleWheelState, 4> wheels{};
     wheels[0].in_contact = true;
-    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].normal_force_newtons = 2200.0f;
     wheels[0].contact_position = Vec3(7.7f, 0.0f, 4.0f);
     interactor.update(wheels, 1.0f / 60.0f);
     wheels[0].contact_position.x = 8.3f;
@@ -676,7 +676,7 @@ TEST_CASE("Rover tracks respect slip and safely reset contact history", "[game][
     RoverTerrainInteractor interactor(terrain);
     std::array<VehicleWheelState, 4> wheels{};
     wheels[0].in_contact = true;
-    wheels[0].normal_impulse = 2200.0f / 60.0f;
+    wheels[0].normal_force_newtons = 2200.0f;
     wheels[0].contact_position = Vec3(4.0f, 0.0f, 4.0f);
     interactor.update(wheels, 1.0f / 60.0f);
     wheels[0].contact_position.x = 4.6f;

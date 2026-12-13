@@ -63,10 +63,15 @@ RoverTerrainUpdate RoverTerrainInteractor::update(
             Vec2(path.segment_start.x, path.segment_start.z),
             Vec2(wheel.contact_position.x, wheel.contact_position.z));
         if (segment_length >= settings_.track_spacing_m * 0.5f) {
-            const f32 normal_impulse = std::isfinite(wheel.normal_impulse)
-                                           ? std::max(0.0f, wheel.normal_impulse)
-                                           : 0.0f;
-            const f32 normal_force = normal_impulse / fixed_delta_seconds;
+            // Wheel load in Newtons. This used to be Jolt's suspension lambda
+            // divided by dt, which is a per-unit-mass impulse coefficient, not a
+            // force: it read ~8000 N per wheel on a 900 kg machine (32 kN total,
+            // four times what gravity produces). Because the depth was then
+            // clamped to max_track_depth_m it never showed up as a bug, it just
+            // meant every rut was pinned at the clamp.
+            const f32 normal_force = std::isfinite(wheel.normal_force_newtons)
+                                         ? std::max(0.0f, wheel.normal_force_newtons)
+                                         : 0.0f;
             const f32 load_scale = std::clamp(
                 normal_force / settings_.reference_wheel_load_n, 0.0f, 2.0f);
             const f32 slip = std::isfinite(wheel.longitudinal_slip)

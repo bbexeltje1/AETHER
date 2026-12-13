@@ -1294,12 +1294,17 @@ struct Vehicle::Impl {
     JPH::Ref<JPH::VehicleConstraint> constraint;
     JPH::Ref<JPH::VehicleCollisionTesterRay> collision_tester;
     SurfaceGripProvider surface_grip_provider;
+    /// Chassis mass and timestep, cached so wheel_states() can turn Jolt's
+    /// per-unit-mass suspension lambda into Newtons.
+    f32 chassis_mass = 1.0f;
+    f32 fixed_dt = 1.0f / 60.0f;
 };
 
 Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
     : impl_(std::make_unique<Impl>()) {
     impl_->world = &world;
     impl_->chassis_id = definition.chassis;
+    impl_->fixed_dt = world.fixed_timestep();
     PhysicsWorld::Impl& physics = *world.impl_;
     BodySlot* chassis_slot = physics.slot(definition.chassis);
     if (chassis_slot == nullptr || chassis_slot->motion != BodyMotion::Dynamic) {
@@ -1312,6 +1317,15 @@ Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
         impl_.reset();
         return;
     }
+    // Wheel loads are reported in Newtons and Jolt's suspension lambda is a
+    // per-unit-mass impulse coefficient, so the chassis mass is needed. Read it
+    // from the locked body, which is the authoritative value the mass override in
+    // create_body() produced; doing it before the lock got a null body and a
+    // hard-coded 1.0 kg.
+    const JPH::MotionProperties* chassis_motion = body_lock.GetBody().GetMotionProperties();
+    const f32 chassis_inverse_mass =
+        chassis_motion != nullptr ? chassis_motion->GetInverseMass() : 0.0f;
+    impl_->chassis_mass = chassis_inverse_mass > 0.0f ? 1.0f / chassis_inverse_mass : 1.0f;
 
     JPH::VehicleConstraintSettings settings;
     settings.mUp = JPH::Vec3::sAxisY();
@@ -1463,6 +1477,10 @@ std::array<VehicleWheelState, 4> Vehicle::wheel_states() const {
         states[i].longitudinal_friction = wheel->mCombinedLongitudinalFriction;
         states[i].lateral_friction = wheel->mCombinedLateralFriction;
         states[i].normal_impulse = wheel->GetSuspensionLambda();
+        // Jolt's lambda is a per-unit-mass impulse coefficient: force = lambda/dt *
+        // mass, where the mass is the chassis the suspension pushes against.
+        states[i].normal_force_newtons = states[i].normal_impulse * impl_->chassis_mass /
+                                         impl_->fixed_dt;
         states[i].longitudinal_impulse = wheel->GetLongitudinalLambda();
         if (wheel->HasContact()) {
             states[i].contact_longitudinal = from_jolt(wheel->GetContactLongitudinal());

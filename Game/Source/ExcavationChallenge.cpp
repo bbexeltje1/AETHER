@@ -1,3 +1,5 @@
+#include <Aether/Game/Environment/WorldSimulation.h>
+#include <Aether/Game/Vehicle/RoverTerrainInteractor.h>
 #include <Aether/Game/Outpost/OutpostBuilder.h>
 #include <Aether/Game/Outpost/OutpostView.h>
 #include <Aether/Game/Terrain/DigScoopDumpLoop.h>
@@ -41,7 +43,7 @@ constexpr Vec3 kTrench(40.0f, 0.0f, 43.0f);
 constexpr Vec3 kDumpZone(54.0f, 0.0f, 43.0f);
 /// The settlement the soil is being cut for. Kept a drive away from the trench so
 /// the map reads as a place rather than a sandbox.
-constexpr Vec3 kOutpost(78.0f, 0.0f, 74.0f);
+constexpr Vec3 kOutpost(96.0f, 0.0f, 92.0f);
 
 enum class AppScreen { MainMenu, Playing, Paused, Options };
 enum class OptionsTab { Graphics, Audio, Controls };
@@ -144,11 +146,25 @@ struct Challenge {
     /// much worse than the offline render of the same terrain.
     Outpost outpost;
     OutpostView outpost_view;
+    /// Weather, and the outpost's power network. Both existed and neither was
+    /// stepped by the playable game: the offline world ran them, the game did not,
+    /// so the settlement was scenery with no simulation behind it.
+    WorldSimulation weather;
+    ElectricalStats power_stats{};
+    f32 battery_joules = 0.0f;
+    /// Turns wheel contact and slip into persistent tracks in the heightfield.
+    /// This is the same component the offline rover demo drives; the playable game
+    /// simply never created one, so the wheels left no mark on the ground and the
+    /// machine felt like it was sliding over a picture of a desert.
+    std::unique_ptr<RoverTerrainInteractor> tracks;
     MeshHandle dump_zone_mesh = kInvalidMesh;
     /// Walking speed on foot, matched to CharacterDefinition::max_speed.
     static constexpr f32 on_foot_speed = 3.5f;
     /// True while SPACE is held, i.e. while the bucket is being curled in.
     bool scooping = false;
+    /// How many wheel-track segments the machine has pressed into the ground. This
+    /// is the visible proof that the wheels are touching a real surface.
+    u32 track_segments = 0;
     /// A CharacterState position is the capsule *centre*, and the capsule is
     /// 2*(radius + half_height) tall. The person mesh is modelled with its origin
     /// at the feet, so drawing it at the centre left the player hovering half a
@@ -188,9 +204,12 @@ struct Challenge {
         OutpostLayoutSettings layout;
         layout.pad_center = Vec3(kOutpost.x, 0.0f, kOutpost.z);
         layout.pad_height = terrain.height_at_world(kOutpost.x, kOutpost.z);
-        terrain.flatten_area(layout.pad_center, 26.0f, 26.0f, layout.pad_height);
-        terrain.smooth_area(layout.pad_center, 52.0f, 0.7f);
-        terrain.flatten_area(layout.pad_center, 20.0f, 20.0f, layout.pad_height);
+        // The pad must not touch the trench. When the two levelled areas overlapped,
+        // the second flatten cut a 2 m cliff straight through the working area and
+        // the boundary showed up as a black scar across the map.
+        terrain.flatten_area(layout.pad_center, 18.0f, 18.0f, layout.pad_height);
+        terrain.smooth_area(layout.pad_center, 40.0f, 0.7f);
+        terrain.flatten_area(layout.pad_center, 14.0f, 14.0f, layout.pad_height);
         layout.pad_height = terrain.height_at_world(kOutpost.x, kOutpost.z);
         outpost = build_outpost(layout);
         terrain_sync.synchronize_after_edits();
@@ -237,6 +256,7 @@ struct Challenge {
         VehicleDefinition vehicle_definition;
         vehicle_definition.chassis = excavator;
         excavator_vehicle = std::make_unique<Vehicle>(physics, vehicle_definition);
+        tracks = std::make_unique<RoverTerrainInteractor>(terrain);
         CharacterDefinition character;
         character.position =
             Vec3(kTrench.x - 17.0f, ground_y(kTrench.x - 17.0f, kTrench.z) + 1.2f, kTrench.z);
@@ -436,8 +456,16 @@ struct Challenge {
         TerrainSettings settings;
         settings.chunk_count_x = 8;
         settings.chunk_count_z = 8;
-        settings.chunk_resolution = 16;
-        settings.cell_size = 3.0f; // 8 chunks * 16 cells * 3 m = 384 m across
+        // 0.5 m cells: 8 chunks * 32 cells * 0.5 m = 128 m across.
+        //
+        // Cell size decides what the heightfield can represent at all, and the
+        // offline rover demo has always used 0.5 m for exactly this reason. A
+        // track is 0.34 m wide and a rut is a few centimetres deep; on 3 m cells
+        // (what this game shipped with) a rut is narrower than one cell and gets
+        // averaged away, so the wheels left no mark and the machine looked like it
+        // was driving over a picture of a desert.
+        settings.chunk_resolution = 32;
+        settings.cell_size = 0.5f;
         settings.seed = 20241211;
         // Generated terrain, not a blank plane. This used to be 0.0f, which made
         // the playable game a featureless white field with two objects in it -
@@ -526,7 +554,20 @@ struct Challenge {
         }
         if (!in_vehicle()) scooping = false;
         physics.step();
+        if (in_vehicle() && tracks) {
+            const RoverTerrainUpdate wheeled = tracks->update(*excavator_vehicle, dt);
+            track_segments += wheeled.track_segments;
+        }
+        if (!in_vehicle() && tracks) tracks->reset();
         update_bucket(dt);
+        // Weather drives solar output, solar output drives the battery, and the
+        // battery state is what the outpost's lights read. This is the same chain
+        // the offline world runs; skipping it left the settlement a static prop.
+        weather.update(dt);
+        outpost.power.set_solar_efficiency(weather.solar_efficiency());
+        outpost.power.update(dt);
+        power_stats = outpost.power.stats();
+        battery_joules = power_stats.total_stored_joules;
         // Re-mesh whatever the bucket changed. Without this the cut was simulated
         // but never redrawn: the hole in the terrain only appeared after a
         // restart, so digging looked like it did nothing.
@@ -547,9 +588,14 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     const CameraParams camera = challenge.camera_params(yaw, pitch, first_person, field_of_view);
     const std::vector<SceneInstance> instances = challenge.scene_instances(first_person);
     AtmosphereSettings atmosphere;
-    atmosphere.exposure = 1.05f;
+    atmosphere.exposure = 1.15f;
+    // The reference frames use a thin aerial haze. Without it the ground renders
+    // almost white and wheel ruts have no contrast to sit against.
+    atmosphere.clear_fog_density = 0.0016f;
+    atmosphere.height_falloff = 0.012f;
+    atmosphere.reference_height = challenge.trench_height;
     const FrameResult frame_result = challenge.scene.render_frame(
-        camera, instances, challenge.terrain_draws, atmosphere, 0.0f, 0.75f);
+        camera, instances, challenge.terrain_draws, atmosphere, 0.06f, 0.85f);
     const Framebuffer& frame = challenge.scene.device().resolved_framebuffer();
     SDL_UpdateTexture(frame_texture, nullptr, frame.pixels.data(),
                       static_cast<int>(frame.width * 4));
@@ -604,6 +650,18 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     std::snprintf(performance, sizeof(performance), "Software scene render: %.1f ms",
                   frame_result.stats.total_time_ms);
     SDL_RenderDebugText(window_renderer, 28.0f, 114.0f, performance);
+    // The outpost's power state, and the weather driving it. Numbers, not vibes:
+    // the battery falls at night and recovers in daylight.
+    char power_line[96];
+    std::snprintf(power_line, sizeof(power_line), "OUTPOST %.0f%% charge | solar %.0f%% | %s",
+                  challenge.power_stats.total_capacity_joules > 0.0f
+                      ? 100.0f * challenge.battery_joules /
+                            challenge.power_stats.total_capacity_joules
+                      : 0.0f,
+                  100.0f * challenge.weather.solar_efficiency(),
+                  challenge.power_stats.powered_bus_count > 0 ? "ONLINE" : "DARK");
+    rect(window_renderer, 20.0f, 164.0f, 300.0f, 16.0f, 12, 16, 18);
+    SDL_RenderDebugText(window_renderer, 28.0f, 168.0f, power_line);
     SDL_RenderDebugText(window_renderer, 28.0f, 720.0f,
         "Mouse look   |   C first/third person   |   Esc pause");
 }
@@ -967,6 +1025,27 @@ int run_gameplay_check() {
     {
         Challenge probe;
 
+        // Baseline material: what the untouched world is made of. If this is
+        // Compacted then tracks have no material to be distinct from, and any check
+        // that counts compacted cells is measuring the terrain, not the wheels.
+        {
+            u32 compacted = 0;
+            u32 total = 0;
+            for (usize ci = 0; ci < probe.terrain.chunk_count(); ++ci) {
+                const TerrainChunk& chunk = probe.terrain.chunk(ci);
+                for (u32 z = 0; z < chunk.resolution(); ++z) {
+                    for (u32 x = 0; x < chunk.resolution(); ++x) {
+                        ++total;
+                        if (chunk.material_at(x, z) == TerrainMaterial::Compacted) ++compacted;
+                    }
+                }
+            }
+            std::printf("      baseline: %u of %u cells already Compacted before driving\n",
+                        compacted, total);
+            check(compacted * 4u < total,
+                  "the untouched world is not mostly compacted ground");
+        }
+
         // The terrain must have relief. height_scale = 0 made the whole world a
         // featureless plane and no unit test noticed, because a flat ground is a
         // perfectly valid simulation.
@@ -1026,6 +1105,67 @@ int run_gameplay_check() {
         std::printf("      chassis %.2f m above its ground\n", chassis_clearance);
         check(chassis_clearance > 0.5f && chassis_clearance < 2.5f,
               "the excavator is spawned on the surface, not buried in it");
+    }
+
+    // --- the world systems are wired, not just present -----------------------
+    //
+    // The outpost, its electrical network and the weather simulation all existed
+    // and were stepped by the offline world renderer. The playable game created
+    // the outpost and never ran either simulation, so the settlement was scenery.
+    // These checks fail on that code.
+    {
+        Challenge probe;
+        const f32 stored_before = probe.outpost.power.stats().total_stored_joules;
+        // Ten minutes of simulated weather and power. A solar array in daylight
+        // must put charge into the battery.
+        for (u32 step = 0; step < 600 * 60; ++step) {
+            ViewAngles view;
+            probe.update(Vec3(0.0f), view, probe.physics.fixed_timestep());
+        }
+        const ElectricalStats after = probe.outpost.power.stats();
+        std::printf("      outpost power: %.0f J stored of %.0f J capacity, %u/%u buses live\n",
+                    after.total_stored_joules, after.total_capacity_joules,
+                    after.powered_bus_count, after.bus_count);
+        std::printf("      network: %u nodes, %u connections, %u buses\n", after.node_count,
+                    after.connection_count, after.bus_count);
+        check(after.node_count >= 8u && after.connection_count >= 6u,
+              "the outpost has a wired electrical network");
+        check(after.total_capacity_joules > 0.0f, "the outpost has battery capacity");
+        check(after.total_stored_joules > stored_before,
+              "daylight charges the outpost battery");
+
+        // Wheel ruts. The whole point is that the machine leaves a mark, which is
+        // what makes the ground feel solid rather than painted on.
+        probe.physics.set_character_position(probe.player->character(),
+                                             probe.vehicle_position());
+        probe.player->interact();
+        const u32 ruts_before = probe.track_segments;
+        ViewAngles view;
+        MoveInput forward_input;
+        forward_input.forward = 1.0f;
+        const Vec3 desired = forward_input.to_world(view);
+        for (u32 step = 0; step < 180; ++step)
+            probe.update(desired, view, probe.physics.fixed_timestep());
+        const u32 ruts = probe.track_segments - ruts_before;
+        std::printf("      wheel ruts after 3 s of driving: %u segments\n", ruts);
+        check(ruts > 4u, "the wheels press tracks into the ground");
+
+        // And those tracks must be a material the untouched ground is not: if the
+        // whole map is already Compacted, ruts cannot be distinguished from it.
+        // This is the bug that flatten_area() had - it stamped whole chunks.
+        u32 compacted_near = 0;
+        for (usize ci = 0; ci < probe.terrain.chunk_count(); ++ci) {
+            const TerrainChunk& chunk = probe.terrain.chunk(ci);
+            for (u32 z = 0; z < chunk.resolution(); ++z) {
+                for (u32 x = 0; x < chunk.resolution(); ++x) {
+                    if (chunk.material_at(x, z) == TerrainMaterial::Compacted) ++compacted_near;
+                }
+            }
+        }
+        std::printf("      compacted cells in the world: %u of %u\n", compacted_near,
+                    static_cast<unsigned>(probe.terrain.chunk_count() * 32u * 32u));
+        check(compacted_near < probe.terrain.chunk_count() * 32u * 32u / 2u,
+              "compaction marks the worked ground, not the whole map");
     }
 
     // --- the hinge has real authority ---------------------------------------
@@ -1128,23 +1268,71 @@ int run_gameplay_check() {
 /// so this reproduces the same frame the windowed loop draws - same camera, same
 /// instances, same HUD-free scene - and writes it to disk.
 int run_screenshot(const std::string& path, bool first_person, bool in_vehicle,
-                   f32 yaw, f32 pitch) {
+                   f32 yaw, f32 pitch, f32 drive_seconds) {
     Challenge challenge;
     if (in_vehicle) {
         challenge.physics.set_character_position(challenge.player->character(),
                                                 challenge.vehicle_position());
         challenge.player->interact();
     }
+    // Settle first so the machine is resting on its wheels.
     for (u32 step = 0; step < 120; ++step) {
         ViewAngles view;
         view.yaw = yaw;
         view.pitch = pitch;
         challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
     }
+    // Then optionally drive, so wheel tracks and dug soil are in the frame.
+    if (drive_seconds > 0.0f && in_vehicle) {
+        ViewAngles view;
+        view.yaw = yaw;
+        view.pitch = pitch;
+        MoveInput forward_input;
+        forward_input.forward = 1.0f;
+        const Vec3 desired = forward_input.to_world(view);
+        const u32 steps = static_cast<u32>(drive_seconds / challenge.physics.fixed_timestep());
+        for (u32 step = 0; step < steps; ++step)
+            challenge.update(desired, view, challenge.physics.fixed_timestep());
+        std::printf("drove %.1f s, pressed %u wheel-track segments\n", drive_seconds,
+                    challenge.track_segments);
+        std::printf("drove %.1f s, pressed %u wheel-track segments\n", drive_seconds,
+                    challenge.track_segments);
+        // Evidence, not assumption: how many cells did compaction actually mark,
+        // and what colour does the rebuilt mesh carry there?
+        u32 compacted_cells = 0;
+        for (usize i = 0; i < challenge.terrain.chunk_count(); ++i) {
+            const TerrainChunk& chunk = challenge.terrain.chunk(i);
+            for (u32 z = 0; z < chunk.resolution(); ++z) {
+                for (u32 x = 0; x < chunk.resolution(); ++x) {
+                    if (chunk.material_at(x, z) == TerrainMaterial::Compacted) ++compacted_cells;
+                }
+            }
+        }
+        // How deep did the wheels actually press the surface? A 3.5 cm rut is
+        // below the flat-shaded surface's ability to show a crease, so this number
+        // decides whether tracks can be seen at all.
+        const auto wheels = challenge.excavator_vehicle->wheel_states();
+        for (usize i = 0; i < wheels.size(); ++i) {
+            if (!wheels[i].in_contact) continue;
+            const Vec3 point = wheels[i].contact_position;
+            const f32 h = challenge.terrain.height_at_world(point.x, point.z);
+            // Sample the surface a couple of metres to the side of the rut.
+            const f32 beside = challenge.terrain.height_at_world(point.x + 1.5f, point.z + 1.5f);
+            std::printf("wheel %u rut: depth %.3f m, load %.0f N, slip %.3f\n",
+                        static_cast<unsigned>(i), beside - h,
+                        wheels[i].normal_force_newtons, wheels[i].longitudinal_slip);
+            break;
+        }
+        std::printf("compacted cells    : %u (of %u)\n", compacted_cells,
+                    static_cast<unsigned>(challenge.terrain.chunk_count() * 16u * 16u));
+    }
     const CameraParams camera = challenge.camera_params(yaw, pitch, first_person, 55.0f);
     const std::vector<SceneInstance> instances = challenge.scene_instances(first_person);
     AtmosphereSettings atmosphere;
-    atmosphere.exposure = 1.05f;
+    atmosphere.exposure = 1.15f;
+    atmosphere.clear_fog_density = 0.0016f;
+    atmosphere.height_falloff = 0.012f;
+    atmosphere.reference_height = challenge.trench_height;
     const FrameResult result =
         challenge.scene.render_frame(camera, instances, challenge.terrain_draws,
                                      atmosphere, 0.0f, 0.75f);
@@ -1177,6 +1365,7 @@ int main(int argc, char** argv) {
     bool screenshot_first_person = false;
     bool screenshot_in_vehicle = false;
     f32 screenshot_yaw = 0.0f;
+    f32 screenshot_drive = 0.0f;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--gameplay-check") == 0) return run_gameplay_check();
         if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc)
@@ -1187,10 +1376,13 @@ int main(int argc, char** argv) {
             screenshot_in_vehicle = true;
         else if (std::strcmp(argv[i], "--screenshot-yaw") == 0 && i + 1 < argc)
             screenshot_yaw = static_cast<f32>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--screenshot-drive") == 0 && i + 1 < argc)
+            screenshot_drive = static_cast<f32>(std::atof(argv[++i]));
     }
     if (!screenshot_path.empty())
         return run_screenshot(screenshot_path, screenshot_first_person,
-                              screenshot_in_vehicle, screenshot_yaw, -0.12f);
+                              screenshot_in_vehicle, screenshot_yaw, -0.12f,
+                              screenshot_drive);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
         return 1;
