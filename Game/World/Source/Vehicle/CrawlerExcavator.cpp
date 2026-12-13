@@ -422,10 +422,21 @@ void CrawlerExcavator::update_bucket_soil(f32 delta_seconds,
     const f32 depth = ground - edge.y;
     const bool commanded = scoop_active_ || std::abs(spool_.bucket) > 0.12f ||
                            std::abs(spool_.stick) > 0.12f;
-    if (depth <= 0.0f || !commanded || bucket_fill() >= CrawlerExcavatorSpec::kBucketCapacityM3)
-        return;
+    if (depth <= 0.0f || !commanded ||
+        bucket_fill() >= CrawlerExcavatorSpec::kBucketCapacityM3) return;
 
-    const f32 bite_depth = std::clamp(depth, 0.005f, 0.055f);
+    // Cutting transfers material only while the tooth is moving through the
+    // ground. A stationary bucket can hold its load or press against soil, but
+    // it must not remove another brush volume every fixed tick.
+    const BodyState state = physics_.get_state(bucket_);
+    const Vec3 lever = edge - state.position;
+    const Vec3 edge_velocity = state.linear_velocity +
+        glm::cross(state.angular_velocity, lever);
+    const f32 edge_speed = glm::length(edge_velocity);
+    if (edge_speed < 0.05f) return;
+
+    const f32 bite_depth = std::clamp(
+        std::min(depth, edge_speed * delta_seconds * 0.8f), 0.005f, 0.055f);
     const DigOperationResult bite = payload_->scoop(edge, 0.43f, bite_depth);
     result.excavated_volume_m3 += bite.transferred_to_bucket;
     result.soil_resistance_newtons = bite.resistive_force_newtons;
@@ -434,14 +445,7 @@ void CrawlerExcavator::update_bucket_soil(f32 delta_seconds,
                                     payload_->payload().current_fill_volume * kLooseSoilDensity);
         terrain_sync_.synchronize_after_edits();
 
-        const BodyState state = physics_.get_state(bucket_);
-        const Vec3 lever = edge - state.position;
-        Vec3 edge_velocity = state.linear_velocity +
-            glm::cross(state.angular_velocity, lever);
-        if (glm::length2(edge_velocity) < 1e-4f)
-            edge_velocity = glm::normalize(physics_.get_transform(upper_).rotation *
-                                           Vec3(0.0f, 0.0f, 1.0f));
-        const Vec3 resisting = -glm::normalize(edge_velocity) *
+        const Vec3 resisting = -edge_velocity / edge_speed *
                                bite.resistive_force_newtons * delta_seconds;
         physics_.apply_impulse_at(bucket_, resisting, edge);
     }
