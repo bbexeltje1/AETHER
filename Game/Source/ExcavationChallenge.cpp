@@ -820,8 +820,8 @@ struct Challenge {
         // on a slow cadence rather than as a second full-map pass: a fresh cut or a
         // dumped heap is the only place a slope can exceed the material's repose
         // angle, so settling anywhere else is wasted work.
-        if (step.excavated_volume > 0.0f) last_disturbance = bucket->cutting_edge_position();
-        else if (step.volume_settled > 0.0f) last_disturbance = bucket->bucket_transform().position;
+        if (step.excavated_volume > 0.0f) mark_disturbed(bucket->cutting_edge_position());
+        else if (step.volume_settled > 0.0f) mark_disturbed(bucket->bucket_transform().position);
     }
 
     /// Where soil was last cut or deposited, and whether anything is settling.
@@ -961,7 +961,7 @@ struct Challenge {
         // cannot be completed by bulldozing and the HUD does not lie about it.
         excavated += blade_state.cut_volume;
         deposited += blade_state.deposit_volume;
-        if (blade_state.cut_volume > 0.0f) last_disturbance = blade->blade_transform().position;
+        if (blade_state.cut_volume > 0.0f) mark_disturbed(blade->blade_transform().position);
     }
 
     /// Everything the audio bed needs, read once per frame.
@@ -1028,19 +1028,42 @@ struct Challenge {
     /// it skipped chunk borders. Nothing else in the game ever settled, so a cut
     /// face stayed a vertical wall and a dumped heap stayed a cone of loose voxels.
     void update_slump() {
+        // Once the soil around the last disturbance has reached its angle of
+        // repose there is nothing left to settle, and the ground is *locked*: the
+        // pass stops entirely until something disturbs it again. Before this the
+        // solver ran every 12th step forever, and because a converged field still
+        // returns "one or two chunks nudged" the mounded soil crept by a few
+        // millimetres for as long as the game was open. `settled` is cleared by
+        // every cut and every deposit (see mark_disturbed).
+        if (settled) return;
         if (++slump_tick < kSlumpIntervalSteps) return;
         slump_tick = 0;
         if (slumping_radius <= 0.0f) return;
         const u32 moved = terrain.relax_region(last_disturbance, slumping_radius, 1);
-        if (moved == 0) return;
+        if (moved == 0) {
+            // A whole pass that found nothing above the repose angle. The field is
+            // at rest; lock it and stop paying for the scan.
+            settled = true;
+            return;
+        }
         // Only the chunks that actually moved were marked dirty, so this uploads a
         // small patch instead of every heightfield in the world.
         terrain_sync.synchronize_after_edits();
         slump_chunks_moved += moved;
     }
 
+    /// Marks the ground around `at` as freshly disturbed, so the slump pass runs
+    /// again until it converges and then locks.
+    void mark_disturbed(const Vec3& at) {
+        last_disturbance = at;
+        settled = false;
+    }
+
     /// Set while soil is being worked; cleared when the world has settled.
     f32 slumping_radius = kSlumpRadius;
+    /// True once the slump pass has found the field already at rest. Cleared by
+    /// mark_disturbed() whenever soil is cut or deposited.
+    bool settled = false;
     u32 slump_chunks_moved = 0;
 
     /// Internal scene resolution. The software renderer is purely pixel bound, so
