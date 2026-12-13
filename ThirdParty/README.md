@@ -7,6 +7,7 @@ downloaded during CMake configure, so builds work offline and are reproducible.
 |---|---|---|---|---|
 | `jolt/` | [Jolt Physics](https://github.com/jrouwe/JoltPhysics) | v5.7.0 | MIT | Rigid body physics, collision, vehicle constraints |
 | `entt/` | [EnTT](https://github.com/skypjack/entt) | v4.0.0 | MIT | Entity component system |
+| `fast-noise-lite/` | [FastNoiseLite](https://github.com/Auburn/FastNoiseLite) | 1.1.1 (commit `785f37a`) | MIT | Seeded 3D noise and domain warp for planetary terrain/biomes |
 | `glm/` | [GLM](https://github.com/g-truc/glm) | 1.0.3 | MIT / Happy Bunny | Vector and matrix math |
 | `catch2/` | [Catch2](https://github.com/catchorg/Catch2) | v3.16.1 | BSL-1.0 | Unit testing framework |
 | `meshoptimizer/` | [meshoptimizer](https://github.com/zeux/meshoptimizer) | v1.3 | MIT | Vertex cache optimisation, mesh simplification, LOD |
