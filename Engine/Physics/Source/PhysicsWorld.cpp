@@ -1004,7 +1004,30 @@ void PhysicsWorld::set_hinged_tool_motor(ConstraintId id, f32 target_velocity_ra
     }
     const f32 torque = std::clamp(std::abs(max_torque_nm), 1.0f, 1000000.0f);
     hinge.GetMotorSettings().SetTorqueLimit(torque);
-    hinge.SetTargetAngularVelocity(std::clamp(target_velocity_rad_s, -8.0f, 8.0f));
+
+    // Taper commanded speed using a stopping-distance envelope. Jolt's hard
+    // rotation limit is a final safety constraint, but a very high velocity
+    // target can otherwise drive a heavy linkage beyond its travel before the
+    // limit solver has time to remove the momentum.
+    f32 target_velocity = std::clamp(target_velocity_rad_s, -8.0f, 8.0f);
+    constexpr f32 kLimitMarginRadians = 0.02f;
+    constexpr f32 kAngularDecelerationRadiansPerSecondSquared = 18.0f;
+    const f32 angle = hinge.GetCurrentAngle();
+    if (target_velocity > 0.0f) {
+        const f32 remaining = std::max(
+            0.0f, hinge.GetLimitsMax() - angle - kLimitMarginRadians);
+        const f32 safe_speed = std::sqrt(
+            2.0f * kAngularDecelerationRadiansPerSecondSquared * remaining);
+        target_velocity = std::min(target_velocity, safe_speed);
+    } else if (target_velocity < 0.0f) {
+        const f32 remaining = std::max(
+            0.0f, angle - hinge.GetLimitsMin() - kLimitMarginRadians);
+        const f32 safe_speed = std::sqrt(
+            2.0f * kAngularDecelerationRadiansPerSecondSquared * remaining);
+        target_velocity = std::max(target_velocity, -safe_speed);
+    }
+
+    hinge.SetTargetAngularVelocity(target_velocity);
     hinge.SetMotorState(enabled ? JPH::EMotorState::Velocity : JPH::EMotorState::Off);
     activate(it->second.body);
 }
