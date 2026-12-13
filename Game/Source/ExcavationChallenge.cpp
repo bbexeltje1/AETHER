@@ -1257,7 +1257,14 @@ int main(int argc, char** argv) {
     bool running = true;
     bool first_person = false;
     bool mouse_captured = false;
-    float camera_yaw = 0.0f;
+    // Face the excavator on the first frame. The player spawns west of the
+    // machine, and yaw = 0 looks north, which left the only two interesting
+    // objects in the level off the left edge of the screen - "the game is just
+    // flat land" is a reasonable conclusion from that view. Derived from the
+    // spawn layout rather than typed in, so moving the spawn cannot break it.
+    //
+    // forward = (sin yaw, 0, cos yaw); to look towards +X, yaw = +pi/2.
+    float camera_yaw = static_cast<float>(kPi) * 0.5f;
     float camera_pitch = -0.08f;
     float accumulator = 0.0f;
     Uint64 previous = SDL_GetTicks();
