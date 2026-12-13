@@ -47,7 +47,8 @@ inline JPH::ObjectLayer to_object_layer(CollisionLayer layer, bool is_sensor) {
         // Tool bodies keep colliding with other moving bodies, but the object-pair
         // filter excludes them from static terrain so their cutting geometry can
         // enter the soil and drive the terrain interaction path.
-        case CollisionLayer::Tool:    return 7;
+        case CollisionLayer::Tool:            return 7;
+        case CollisionLayer::ArticulatedPart: return 8;
     }
     return 1;
 }

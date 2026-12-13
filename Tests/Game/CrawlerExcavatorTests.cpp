@@ -118,7 +118,9 @@ TEST_CASE("Crawler excavator bucket cuts terrain and transfers soil into its pay
     Transform bucket = machine.bucket_transform();
     const Vec3 cutting_edge = machine.cutting_edge_position();
     REQUIRE(terrain.contains(cutting_edge.x, cutting_edge.z));
-    bucket.position.y -= 1.0f;
+    constexpr Vec3 tooth_local(0.0f, -0.29f, 0.52f);
+    const Vec3 target_tooth(x, ground - 0.05f, z);
+    bucket.position = target_tooth - bucket.rotation * tooth_local;
     physics.reset_transform(machine.bucket_body(), bucket);
     physics.set_linear_velocity(machine.bucket_body(), Vec3(0.0f, -1.0f, 0.0f));
     machine.set_scoop_active(true);

@@ -90,6 +90,19 @@ struct AetherObjectLayerPairFilter final : JPH::ObjectLayerPairFilter {
         constexpr JPH::ObjectLayer kToolLayer = 7;
         if ((a == kToolLayer && b == 0) || (b == kToolLayer && a == 0))
             return false;
+
+        // Constrained crawler links must not friction-lock against the chassis
+        // or adjacent links. They still collide with terrain and ordinary objects.
+        constexpr JPH::ObjectLayer kVehicleLayer = 3;
+        constexpr JPH::ObjectLayer kArticulatedLayer = 8;
+        if ((a == kArticulatedLayer && b == kVehicleLayer) ||
+            (b == kArticulatedLayer && a == kVehicleLayer) ||
+            (a == kArticulatedLayer && b == kArticulatedLayer) ||
+            (a == kToolLayer && b == kVehicleLayer) ||
+            (b == kToolLayer && a == kVehicleLayer) ||
+            (a == kToolLayer && b == kArticulatedLayer) ||
+            (b == kToolLayer && a == kArticulatedLayer))
+            return false;
         return true;
     }
 };

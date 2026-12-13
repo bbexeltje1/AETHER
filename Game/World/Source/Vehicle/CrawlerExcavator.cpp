@@ -164,6 +164,7 @@ bool CrawlerExcavator::create_assembly(const Vec3& chassis_position) {
         "crawler_excavator_upper_house", upper_position, base.rotation,
         CrawlerExcavatorSpec::kUpperHalfExtents,
         CrawlerExcavatorSpec::kUpperMassKg);
+    upper.layer = CollisionLayer::ArticulatedPart;
     upper_ = physics_.create_body(upper);
     if (upper_ == kInvalidBodyId) return false;
 
@@ -180,7 +181,7 @@ bool CrawlerExcavator::create_assembly(const Vec3& chassis_position) {
     const Vec3 boom_pin = upper_pose.position +
         upper_pose.rotation * Vec3(0.0f, 0.18f, CrawlerExcavatorSpec::kUpperHalfExtents.z + 0.035f);
     const Quat boom_rotation = glm::normalize(
-        upper_pose.rotation * glm::angleAxis(glm::radians(-28.0f), Vec3(1.0f, 0.0f, 0.0f)));
+        upper_pose.rotation * glm::angleAxis(glm::radians(-18.0f), Vec3(1.0f, 0.0f, 0.0f)));
     const Vec3 boom_center = boom_pin + boom_rotation *
         Vec3(0.0f, 0.0f, CrawlerExcavatorSpec::kBoomHalfLength);
     BodyDefinition boom = make_dynamic_box(
@@ -189,6 +190,7 @@ bool CrawlerExcavator::create_assembly(const Vec3& chassis_position) {
              CrawlerExcavatorSpec::kBoomHalfThickness,
              CrawlerExcavatorSpec::kBoomHalfLength),
         CrawlerExcavatorSpec::kBoomMassKg);
+    boom.layer = CollisionLayer::ArticulatedPart;
     boom_ = physics_.create_body(boom);
     if (boom_ == kInvalidBodyId) return false;
     const Vec3 boom_axis = upper_pose.rotation * Vec3(-1.0f, 0.0f, 0.0f);
@@ -210,6 +212,7 @@ bool CrawlerExcavator::create_assembly(const Vec3& chassis_position) {
              CrawlerExcavatorSpec::kStickHalfThickness,
              CrawlerExcavatorSpec::kStickHalfLength),
         CrawlerExcavatorSpec::kStickMassKg);
+    stick.layer = CollisionLayer::ArticulatedPart;
     stick_ = physics_.create_body(stick);
     if (stick_ == kInvalidBodyId) return false;
     stick_joint_ = physics_.create_hinged_tool(
