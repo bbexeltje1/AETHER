@@ -31,6 +31,19 @@ struct ExcavatorSpec {
     /// on its belly. The stance is also what keeps it upright now that the centre
     /// of mass is fixed at the box centre.
     static constexpr Vec3 kChassisHalfExtents{0.68f, 0.55f, 1.60f};
+    /// Half extents of the box the *physics* uses for the hull.
+    ///
+    /// This is deliberately shorter and flatter than the drawn hull above. A hull
+    /// box is a rigid 3.2 m lever with its top 0.15 m above the axle, so on any
+    /// grade its leading top corner digs into the ground long before the wheels
+    /// run out of travel: at 20 degrees the corner is 0.55 m higher than the
+    /// axle line, against 0.15 m of clearance. When that corner catches, the
+    /// solver resolves a horizontal contact by pushing the whole machine up -
+    /// which is the "jumping around" the machine did at every pad edge, and why
+    /// it would not turn left and right evenly once its wheels finally had grip.
+    /// The shorter box keeps the drawn machine exactly as it is and leaves the
+    /// ground work to the suspension, which is what it is for.
+    static constexpr Vec3 kHullHalfExtents{0.68f, 0.45f, 1.40f};
     /// Body mass. A 3.2 m tracked/ wheeled machine with a 55 kg bucket is about
     /// four tonnes; at the old 900 kg it was a car, and every ground-contact force
     /// (wheel load, rut depth, soil resistance) was scaled wrong.
@@ -181,6 +194,35 @@ inline VehicleDefinition make_excavator_definition(BodyId chassis) {
     definition.wheels = ExcavatorSpec::wheels();
     definition.anti_roll_bars = ExcavatorSpec::anti_roll_bars();
     definition.engine_max_torque_nm = ExcavatorSpec::kEngineTorqueNm;
+    // A working machine drivetrain, not a car one.
+    //
+    // Jolt's defaults are a 1000-6000 RPM petrol engine behind a 2.66/1.78/1.30/
+    // 1.00/0.74 gearbox. Through the 3.42 diffs and 0.34 m wheels that is a
+    // theoretical 29 km/h, and the machine really did reach 27 km/h on the pad -
+    // fast enough that the 21 degree shoulder at the pad edge acted as a ramp and
+    // threw 5.2 t of steel into the air for 84 frames. Nothing about a dozer is
+    // supposed to travel at that speed.
+    //
+    // The diesel idles at 800 and is governed at 2200 RPM, and the transmission is
+    // a single-speed working reduction: 4:1 through the 3.42 diffs, a 13.7:1
+    // overall drive, with no overdrive anywhere. Road speed is
+    // RPM / gear / diff * 2*pi*radius / 60, so the mechanical top speed is 17 km/h
+    // -- first-gear working speed, not road speed, and it is reached in about a
+    // second. The engine still loads: it makes 4800 N*m at the crank, so it pulls
+    // the machine up the pad shoulder instead of being thrown off it.
+    //
+    // Both the ratio and the gear *count* matter. Jolt's car box (2.66/1.78/1.30/
+    // 1.00/0.74, 6000 RPM) is what gave the machine its 100 km/h and made every
+    // pad edge a ramp. A slow-shifting multi-speed box is the other failure: it
+    // spends the first second and a half of any manoeuvre shifting, and the
+    // handling tests (and the driver) feel that dead time as a machine that will
+    // not turn and barely leans onto its anti-roll bars. One gear is what a
+    // hydrostatic drive of this size actually has, and it keeps the steering rate
+    // (-0.39 rad swept in two seconds) and the lean (0.039 rad on no bars against
+    // 0.002 on bars) where VehicleHandlingTests expects them.
+    definition.engine_min_rpm = 800.0f;
+    definition.engine_max_rpm = 2200.0f;
+    definition.forward_gear_ratios = {4.0f};
     definition.differentials = ExcavatorSpec::differentials();
     definition.max_pitch_roll_angle_radians = 0.85f;
     return definition;

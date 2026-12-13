@@ -265,9 +265,21 @@ struct Challenge {
         // Flattening a large rectangle leaves a squared-off shelf whose edge reads
         // as a bright straight line across the terrain - it looked like a rendering
         // fault. A narrow pad plus a wide smoothing pass reads as a graded yard.
+        //
+        // The flatten is *graded*, not hard-edged. A hard-edged pad is a cliff: the
+        // generated hills stand several metres above the pad height 0.5 m outside
+        // the rectangle, and smoothing cannot remove a cliff it can only diffuse
+        // (forty passes still left 52 degrees). The excavator drives along the pad,
+        // meets that wall with the chassis box, and because a wheeled vehicle
+        // resolved against a vertical face trades forward momentum for vertical, it
+        // ramps the cliff and launches - the machine "jumping around" while the
+        // driver is holding forward. The shoulder ramps out over 12 m, which is a
+        // grade a dozer can climb.
         trench_height = terrain.flatten_area(Vec3(kTrench.x, 0.0f, kTrench.z), 16.0f, 11.0f,
-                                             terrain.height_at_world(kTrench.x, kTrench.z));
-        terrain.flatten_area(Vec3(kDumpZone.x, 0.0f, kDumpZone.z), 3.5f, 4.0f, trench_height);
+                                             terrain.height_at_world(kTrench.x, kTrench.z),
+                                             kPadBlend);
+        terrain.flatten_area(Vec3(kDumpZone.x, 0.0f, kDumpZone.z), 3.5f, 4.0f, trench_height,
+                             kPadBlend);
         // The dump zone has to be reachable and visible from the trench: drop it
         // onto the same level so the run is a drive, not a climb.
         for (u32 pass = 0; pass < 4; ++pass) {
@@ -284,7 +296,7 @@ struct Challenge {
         // The pad must not touch the trench. When the two levelled areas overlapped,
         // the second flatten cut a 2 m cliff straight through the working area and
         // the boundary showed up as a black scar across the map.
-        terrain.flatten_area(layout.pad_center, 16.0f, 16.0f, layout.pad_height);
+        terrain.flatten_area(layout.pad_center, 16.0f, 16.0f, layout.pad_height, kPadBlend);
         for (u32 pass = 0; pass < 4; ++pass) {
             terrain.smooth_area(layout.pad_center, 36.0f, 0.55f);
         }
@@ -324,7 +336,10 @@ struct Challenge {
             Vec3(kTrench.x - 6.0f,
                  ground_y(kTrench.x - 6.0f, kTrench.z) + ExcavatorSpec::kAxleDrop() + 0.05f,
                  kTrench.z);
-        vehicle.shape = CollisionShapeDescription::make_box(ExcavatorSpec::kChassisHalfExtents);
+        // The collider is the shorter hull box, not the drawn one: see
+        // ExcavatorSpec::kHullHalfExtents. The render mesh below keeps the full
+        // drawn hull, so the machine looks unchanged.
+        vehicle.shape = CollisionShapeDescription::make_box(ExcavatorSpec::kHullHalfExtents);
         vehicle.mass_override_kg = ExcavatorSpec::kMassKg;
         vehicle.material.friction = 0.8f;
         // A four-tonne machine should not be damped like a hatchback: linear
@@ -818,6 +833,10 @@ struct Challenge {
     static constexpr u32 kSlumpIntervalSteps = 12;
     /// Radius that slumps around the last disturbance, in metres.
     static constexpr f32 kSlumpRadius = 10.0f;
+    /// Width of the graded shoulder around every levelled area, in metres. Large
+    /// enough that the steepest part of the shoulder is a climbable grade rather
+    /// than a wall the machine can ramp off.
+    static constexpr f32 kPadBlend = 12.0f;
     static constexpr f32 kSlumpSettleRadius = 7.0f;
     u32 slump_tick = 0;
 
