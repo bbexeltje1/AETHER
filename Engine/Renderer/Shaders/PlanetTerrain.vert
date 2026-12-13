@@ -7,6 +7,7 @@ layout(location = 3) in float terrain_height_normalized;
 layout(location = 4) in vec4 terrain_albedo;
 layout(location = 5) in float terrain_roughness;
 layout(location = 6) in float terrain_water;
+layout(location = 7) in vec3 morph_offset_m;
 
 layout(location = 0) out vec3 world_normal;
 layout(location = 1) out vec3 direction;
@@ -21,6 +22,8 @@ layout(push_constant) uniform TerrainFrame {
     vec4 patch_origin_relative_m;
     vec4 light_direction_and_height_scale;
     vec4 body_rotation_xyzw;
+    // x = geomorph weight in [0, 1]; 1 is the parent LOD's coarse shape.
+    vec4 morph; 
 } frame;
 
 // Rotate by a unit quaternion (x, y, z, w). Cheaper than uploading a matrix
@@ -30,7 +33,13 @@ vec3 rotate_by_quaternion(vec4 q, vec3 v) {
 }
 
 void main() {
-    vec3 rotated_local = rotate_by_quaternion(frame.body_rotation_xyzw, local_position_m);
+    // Geomorphing: pull this patch's detail toward the parent's surface as the
+    // weight rises. At weight 1 the geometry matches the coarser mesh exactly
+    // (PlanetPatchBuilder computes the offsets by bilinear interpolation of the
+    // parent lattice), which removes the LOD crack without a stitch pass.
+    const float morph_weight = clamp(frame.morph.x, 0.0, 1.0);
+    vec3 morphed_local = local_position_m + morph_offset_m * morph_weight;
+    vec3 rotated_local = rotate_by_quaternion(frame.body_rotation_xyzw, morphed_local);
     relative_position = frame.patch_origin_relative_m.xyz + rotated_local;
     gl_Position = frame.view_projection * vec4(relative_position, 1.0);
     world_normal = normalize(rotate_by_quaternion(frame.body_rotation_xyzw, local_normal));

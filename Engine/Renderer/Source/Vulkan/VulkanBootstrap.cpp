@@ -68,6 +68,9 @@ static uint32_t                 g_MinImageCount = 2;
 static bool                     g_SwapChainRebuild = false;
 
 struct TerrainGpuPatch {
+    /// Latest geomorph weight for this patch. Updated every frame from the
+    /// scene, so it is kept next to the buffers rather than in the patch struct.
+    float morph_weight = 0.0f;
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
     VmaAllocation vertex_allocation = VK_NULL_HANDLE;
     VkBuffer index_buffer = VK_NULL_HANDLE;
@@ -86,7 +89,13 @@ struct TerrainPushConstants {
     /// Body rotation as (x, y, z, w). A quaternion keeps the push-constant
     /// block under Vulkan's 128-byte guaranteed minimum.
     glm::vec4 body_rotation_xyzw{0.0f, 0.0f, 0.0f, 1.0f};
+    /// `.x` is the geomorph weight in [0, 1]; 1 draws the parent LOD shape.
+    /// The block is exactly 128 bytes, the guaranteed minimum, so any addition
+    /// needs a uniform buffer instead of a push constant.
+    glm::vec4 morph{0.0f};
 };
+static_assert(sizeof(TerrainPushConstants) == 128,
+              "terrain push constants must fit Vulkan's 128-byte guarantee");
 
 struct SkyPushConstants {
     glm::mat4 inverse_view_projection{1.0f};
@@ -666,7 +675,7 @@ static bool CreateTerrainPipeline(VkRenderPass render_pass)
     binding.binding = 0;
     binding.stride = sizeof(aether::render::VulkanTerrainVertex);
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    VkVertexInputAttributeDescription attributes[7]{};
+    VkVertexInputAttributeDescription attributes[8]{};
     attributes[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT,
                      static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, position_local_m))};
     attributes[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,
@@ -681,11 +690,13 @@ static bool CreateTerrainPipeline(VkRenderPass render_pass)
                      static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, roughness))};
     attributes[6] = {6, 0, VK_FORMAT_R32_SFLOAT,
                      static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, water))};
+    attributes[7] = {7, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                     static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, morph_offset_m))};
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     vertex_input.vertexBindingDescriptionCount = 1;
     vertex_input.pVertexBindingDescriptions = &binding;
-    vertex_input.vertexAttributeDescriptionCount = 7;
+    vertex_input.vertexAttributeDescriptionCount = 8;
     vertex_input.pVertexAttributeDescriptions = attributes;
 
     VkPipelineInputAssemblyStateCreateInfo assembly{};
@@ -827,6 +838,9 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
             g_TerrainUploadCompletions.push_back(patch.id);
             continue;
         }
+        // A patch with no vertices is a weight-only update for a patch that is
+        // not resident yet; the geometry arrives with its own entry later.
+        if (patch.vertices.empty() || patch.indices.empty()) continue;
         if (g_TerrainGpuPatches.size() >= kMaxResidentGpuPatches) {
             auto victim = g_TerrainGpuPatches.end();
             for (auto it = g_TerrainGpuPatches.begin(); it != g_TerrainGpuPatches.end(); ++it) {
@@ -859,6 +873,7 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
         gpu.index_count = static_cast<uint32_t>(patch.indices.size());
         gpu.origin_body_m = patch.origin_body_m;
         gpu.body_id = patch.body_id;
+        gpu.morph_weight = std::clamp(patch.morph_weight, 0.0f, 1.0f);
         if (!CreateTerrainGpuBuffer(patch.vertices.data(),
                 patch.vertices.size() * sizeof(aether::render::VulkanTerrainVertex),
                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &gpu.vertex_buffer, &gpu.vertex_allocation) ||
@@ -874,6 +889,16 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
         }
         g_TerrainGpuPatches.emplace(gpu.id, gpu);
         g_TerrainUploadCompletions.push_back(gpu.id);
+    }
+
+    // Morph weights change every frame as the camera moves, so refresh them for
+    // resident patches even when their geometry is not re-uploaded. A patch that
+    // is not mentioned this frame keeps its previous weight and therefore does
+    // not pop back to full detail while it waits for a fresh scene.
+    for (const auto& patch : scene.patches) {
+        auto found = g_TerrainGpuPatches.find(patch.id);
+        if (found != g_TerrainGpuPatches.end())
+            found->second.morph_weight = std::clamp(patch.morph_weight, 0.0f, 1.0f);
     }
 
     bool complete_visible_set = !scene.visible_patch_ids.empty();
@@ -1038,6 +1063,7 @@ static void RenderTerrain(VkCommandBuffer command_buffer, uint32_t width, uint32
                                                   static_cast<float>(body_rotation.y),
                                                   static_cast<float>(body_rotation.z),
                                                   static_cast<float>(body_rotation.w));
+        constants.morph = glm::vec4(std::clamp(patch.morph_weight, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f);
         vkCmdPushConstants(command_buffer, g_TerrainPipelineLayout,
             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
             sizeof(constants), &constants);

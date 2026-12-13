@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <Aether/Renderer/PlanetaryProjection.h>
+#include <Aether/Renderer/VulkanBootstrap.h>
 
 #include <cmath>
 
@@ -139,4 +140,61 @@ TEST_CASE("Degenerate pitch-yaw view still yields an orthonormal basis",
         REQUIRE(glm::dot(right, back) == Approx(0.0f).margin(1e-5f));
         REQUIRE(glm::dot(up, back) == Approx(0.0f).margin(1e-5f));
     }
+}
+
+TEST_CASE("Vulkan terrain vertex layout matches the pipeline descriptor",
+          "[renderer][vulkan][layout]") {
+    // The Vulkan pipeline hard-codes attribute locations and offsets; this pins
+    // them to the struct so adding a field cannot silently reinterpret vertex
+    // data. VulkanBootstrap.h is plain C++ (no Vulkan headers), so this runs on
+    // CI without an ICD.
+    using aether::render::VulkanTerrainPatch;
+    using aether::render::VulkanTerrainVertex;
+
+    const VulkanTerrainVertex vertex{};
+    REQUIRE(sizeof(VulkanTerrainVertex) % 4 == 0);
+    const VulkanTerrainVertex* base = &vertex;
+
+    const auto offset_of = [base](auto member) {
+        return static_cast<aether::u32>(
+            reinterpret_cast<const char*>(&(base->*member)) -
+            reinterpret_cast<const char*>(base));
+    };
+    const aether::u32 position_offset = offset_of(&VulkanTerrainVertex::position_local_m);
+    const aether::u32 normal_offset = offset_of(&VulkanTerrainVertex::normal);
+    const aether::u32 direction_offset = offset_of(&VulkanTerrainVertex::direction);
+    const aether::u32 height_offset = offset_of(&VulkanTerrainVertex::normalized_height);
+    const aether::u32 albedo_offset = offset_of(&VulkanTerrainVertex::albedo);
+    const aether::u32 roughness_offset = offset_of(&VulkanTerrainVertex::roughness);
+    const aether::u32 water_offset = offset_of(&VulkanTerrainVertex::water);
+    const aether::u32 morph_offset = offset_of(&VulkanTerrainVertex::morph_offset_m);
+
+    REQUIRE(position_offset == 0);
+    REQUIRE(normal_offset == 12);
+    REQUIRE(direction_offset == 24);
+    REQUIRE(height_offset == 36);
+    REQUIRE(albedo_offset == 40);
+    REQUIRE(roughness_offset == 56);
+    REQUIRE(water_offset == 60);
+    REQUIRE(morph_offset == 64);
+    REQUIRE(sizeof(VulkanTerrainVertex) == 76); // 64 + 12, no trailing padding
+
+    // Every attribute must be 4-byte aligned (VK_FORMAT_R32* requirement) and lie
+    // inside the vertex stride the pipeline declares.
+    for (const aether::u32 attribute : {position_offset, normal_offset, direction_offset,
+                                        height_offset, albedo_offset, roughness_offset,
+                                        water_offset, morph_offset}) {
+        REQUIRE(attribute % 4 == 0);
+        REQUIRE(attribute < sizeof(VulkanTerrainVertex));
+        (void)attribute;
+    }
+
+    // A patch that carries only a morph weight is how the app refreshes LOD
+    // blending without re-uploading geometry; it must be representable.
+    VulkanTerrainPatch weight_only;
+    weight_only.id = 42;
+    weight_only.morph_weight = 0.5f;
+    REQUIRE(weight_only.vertices.empty());
+    REQUIRE(weight_only.indices.empty());
+    REQUIRE(weight_only.morph_weight == Approx(0.5f));
 }

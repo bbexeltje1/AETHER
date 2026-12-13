@@ -246,3 +246,102 @@ TEST_CASE("Adjacent square patches share analytic edge normals",
         REQUIRE(std::abs(glm::length(a) - 1.0) < 1e-12);
     }
 }
+
+TEST_CASE("Geomorph offsets vanish on the parent lattice and are zero for odd resolutions",
+          "[world][terrain][lod][morph]") {
+    PlanetTerrainSettings settings;
+    settings.radius_m = 6'371'000.0;
+    settings.relief_m = 8'848.0;
+    settings.seed = 0x60E5ULL;
+    const auto key = ChunkKey::make(0x60E5ULL, CubeFace::PositiveZ, 4, 5, 9);
+    REQUIRE(key);
+
+    PlanetPatch even;
+    REQUIRE(PlanetPatchBuilder::build(settings, *key, 16, even));
+    REQUIRE(even.morphable);
+
+    // Even rows/columns lie exactly on the parent's lattice, so the child already
+    // draws the parent's value there and the offset must be exactly zero.
+    for (aether::u32 row = 0; row <= 16; row += 2) {
+        for (aether::u32 column = 0; column <= 16; column += 2) {
+            const auto& vertex = even.vertices[row * 17 + column];
+            REQUIRE(vertex.morph_offset_m.x == 0.0);
+            REQUIRE(vertex.morph_offset_m.y == 0.0);
+            REQUIRE(vertex.morph_offset_m.z == 0.0);
+        }
+    }
+
+    // Odd rows/columns sit between parent samples and must actually be pulled
+    // toward the parent's flat triangle; a zero offset there would mean the
+    // geomorph does nothing.
+    aether::usize displaced = 0;
+    for (aether::u32 row = 0; row <= 16; ++row) {
+        for (aether::u32 column = 0; column <= 16; ++column) {
+            if (row % 2 == 0 && column % 2 == 0) continue;
+            const auto& vertex = even.vertices[row * 17 + column];
+            REQUIRE(std::isfinite(vertex.morph_offset_m.x));
+            REQUIRE(std::isfinite(vertex.morph_offset_m.y));
+            REQUIRE(std::isfinite(vertex.morph_offset_m.z));
+            if (glm::length(vertex.morph_offset_m) > 0.0) ++displaced;
+        }
+    }
+    REQUIRE(displaced > 100);
+
+    // Odd resolutions cannot express the parent lattice, so they must fall back
+    // to skirts rather than silently producing a broken morphed surface.
+    PlanetPatch odd;
+    REQUIRE(PlanetPatchBuilder::build(settings, *key, 15, odd));
+    REQUIRE_FALSE(odd.morphable);
+    for (const auto& vertex : odd.vertices) {
+        REQUIRE(glm::length(vertex.morph_offset_m) == 0.0);
+    }
+}
+
+TEST_CASE("Morphed vertices land exactly on the coarser mesh's surface",
+          "[world][terrain][lod][morph]") {
+    PlanetTerrainSettings settings;
+    settings.radius_m = 6'371'000.0;
+    settings.relief_m = 8'848.0;
+    settings.seed = 0x60E5ULL;
+    const auto key = ChunkKey::make(0x60E5ULL, CubeFace::PositiveZ, 3, 2, 5);
+    REQUIRE(key);
+
+    // Same footprint at two resolutions: the fine patch must morph onto the
+    // coarse patch's bilinear surface, which is the property the shader relies
+    // on to hide the LOD crack without a stitching pass.
+    PlanetPatch coarse;
+    PlanetPatch fine;
+    REQUIRE(PlanetPatchBuilder::build(settings, *key, 8, coarse));
+    REQUIRE(PlanetPatchBuilder::build(settings, *key, 16, fine));
+    REQUIRE(fine.morphable);
+    REQUIRE(coarse.vertices.size() == 9 * 9);
+
+    aether::usize checked = 0;
+    for (aether::u32 row = 0; row <= 16; ++row) {
+        for (aether::u32 column = 0; column <= 16; ++column) {
+            const auto& vertex = fine.vertices[row * 17 + column];
+            const aether::u32 base_column = column / 2;
+            const aether::u32 base_row = row / 2;
+            const aether::u32 far_column = std::min(base_column + 1u, 8u);
+            const aether::u32 far_row = std::min(base_row + 1u, 8u);
+            const aether::f64 fx = (column % 2 == 0) ? 0.0 : 0.5;
+            const aether::f64 fy = (row % 2 == 0) ? 0.0 : 0.5;
+            const auto at = [&](aether::u32 c, aether::u32 r) -> const aether::DVec3& {
+                return coarse.vertices[r * 9 + c].position_m;
+            };
+            const aether::DVec3 near_row = at(base_column, base_row) +
+                (at(far_column, base_row) - at(base_column, base_row)) * fx;
+            const aether::DVec3 far_row_point = at(base_column, far_row) +
+                (at(far_column, far_row) - at(base_column, far_row)) * fx;
+            const aether::DVec3 expected = near_row + (far_row_point - near_row) * fy;
+
+            // Weight 1 is the fully-coarse end of the morph.
+            const aether::DVec3 morphed = vertex.position_m + vertex.morph_offset_m;
+            REQUIRE(morphed.x == expected.x);
+            REQUIRE(morphed.y == expected.y);
+            REQUIRE(morphed.z == expected.z);
+            ++checked;
+        }
+    }
+    REQUIRE(checked == 17 * 17);
+}

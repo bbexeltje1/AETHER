@@ -415,3 +415,45 @@ near maps to 0, far to 1, depth is monotonic in distance, a valley beats the rid
 behind it under `LESS_OR_EQUAL`, the aspect/Y-flip convention holds, and a
 gimbal-locked view still produces an orthonormal basis. The Vulkan calls
 themselves are compile/link-gated only — this environment has no ICD.
+
+---
+
+## ADR-0022 — LOD transitions are hidden by per-vertex geomorphing to the parent
+
+**Decision.** `PlanetPatchBuilder` writes a `morph_offset_m` per vertex: the
+displacement from the vertex to the surface that the patch's *parent* (one LOD
+level coarser) draws over the same footprint. The parent samples the same
+deterministic height function on the child's even grid lines, so even vertices
+carry a zero offset and only odd lines are displaced, computed by bilinear
+interpolation of the parent lattice. `PlanetPatch::morphable` marks patches whose
+resolution can express that lattice (even, >= 2); others get zero offsets and
+keep relying on skirts. `patch_morph_weight(key, terrain, view)` in
+`PlanetLodSelector.h` derives the per-patch weight from the same projected-error
+metric that decides refinement, so a patch reaches fullness exactly when it would
+be split again. The Vulkan path carries the offset as vertex attribute 7 and the
+weight in the push-constant block; the app refreshes weights every frame with a
+vertices-free `VulkanTerrainPatch` entry, which the engine treats as a
+weight-only update rather than an upload.
+
+**Why.** Skirts hide the crack cheaply but do not remove it: the silhouette still
+jumps when a patch is replaced, and normals change because the analytic normal's
+epsilon follows cell size. Geomorphing makes the replacement a continuous
+deformation instead of a pop. Computing the target on the CPU keeps the shader a
+single multiply-add and keeps the property testable without a GPU, which matters
+because this repository's CI has no Vulkan ICD.
+
+**Cost.** One `vec3` per vertex (12 bytes: stride 64 -> 76) and one push-constant
+`vec4` (the block is now exactly the 128-byte guaranteed minimum, so the next
+uniform must move to a descriptor set). `PlanetPatchBuilder::build` for a 64x64
+patch with skirts goes from 5.8 ms to ~7.0 ms. The offsets are computed once per
+patch, not per frame; the per-frame cost is one error evaluation per visible
+patch. Normal morphing is intentionally not attempted: normals are recomputed per
+LOD from the height field, so lighting still changes slightly between levels.
+
+**Tests.** Core asserts that even vertices have exactly zero offset and odd ones
+do not, that a fully morphed fine patch lands bit-exactly on the coarse patch's
+bilinear surface for all 289 vertices, that odd resolutions report
+`morphable == false` with zero offsets, and that the weight is bounded, monotonic
+in distance, continuous (never a step), and rejects non-finite input. Renderer
+asserts the new vertex attribute's offset (64) and the 76-byte stride against the
+pipeline's hard-coded descriptor.

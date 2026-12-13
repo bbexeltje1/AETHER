@@ -4,6 +4,7 @@
 #include <Aether/World/PlanetTerrain.h>
 #include <Aether/World/PlanetTerrainBiomeSystem.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -25,6 +26,13 @@ struct PlanetPatchVertex {
     /// 1.0 for water, 0.0 for land. A float keeps GPU vertex layout simple and
     /// lets shoreline interpolation fade specular highlights.
     f32 water = 0.0f;
+
+    /// Displacement from this vertex to the surface the *parent* (coarser) mesh
+    /// draws over the same area. `position_m + weight * morph_offset_m` is the
+    /// geomorph: at weight 0 the patch is fully detailed, at weight 1 its
+    /// geometry coincides with the parent's. Zero when the patch is not
+    /// morphable (see `PlanetPatch::morphable`).
+    DVec3 morph_offset_m{0.0};
 };
 
 struct PlanetPatch {
@@ -32,6 +40,10 @@ struct PlanetPatch {
     u32 resolution = 0;
     std::vector<PlanetPatchVertex> vertices;
     std::vector<u32> indices;
+    /// True when every vertex carries a valid `morph_offset_m`. Morphing needs
+    /// the parent lattice to coincide with this patch's even grid lines, which
+    /// holds for even resolutions only; odd resolutions fall back to skirts.
+    bool morphable = false;
 };
 
 /// CPU reference mesh builder for one cube-sphere quadtree node. The same
@@ -147,6 +159,49 @@ public:
             // A flat sea-level surface has a radial normal; seabed normals would
             // make the ocean look like blue terrain.
             if (vertex.water > 0.5f) vertex.normal = glm::normalize(vertex.direction);
+        }
+        // Geomorph targets. A child patch and its parent sample the same surface
+        // function at exactly the same directions on the even grid lines (parent
+        // lattice == this patch's even vertices), so the child's own position is
+        // already the parent value there. Between those lines the parent draws a
+        // flat triangle, i.e. the bilinear interpolation of its corners; the
+        // offset to that target is what the shader fades by the morph weight.
+        patch.morphable = resolution % 2 == 0 && resolution >= 2;
+        if (patch.morphable) {
+            const u32 side_vertices = resolution + 1;
+            const auto position_at = [&](u32 column, u32 row) -> const DVec3& {
+                return patch.vertices[static_cast<usize>(row) * side_vertices + column].position_m;
+            };
+            for (u32 row = 0; row <= resolution; ++row) {
+                for (u32 column = 0; column <= resolution; ++column) {
+                    PlanetPatchVertex& vertex =
+                        patch.vertices[static_cast<usize>(row) * side_vertices + column];
+                    const u32 base_column = column / 2;
+                    const u32 base_row = row / 2;
+                    const u32 far_column = std::min(base_column + 1, resolution / 2);
+                    const u32 far_row = std::min(base_row + 1, resolution / 2);
+                    const f64 frac_x = (column % 2 == 0) ? 0.0 : 0.5;
+                    const f64 frac_y = (row % 2 == 0) ? 0.0 : 0.5;
+                    const DVec3& p00 = position_at(base_column * 2, base_row * 2);
+                    const DVec3& p10 = position_at(far_column * 2, base_row * 2);
+                    const DVec3& p01 = position_at(base_column * 2, far_row * 2);
+                    const DVec3& p11 = position_at(far_column * 2, far_row * 2);
+                    const DVec3 near_row = p00 + (p10 - p00) * frac_x;
+                    const DVec3 far_row_point = p01 + (p11 - p01) * frac_x;
+                    const DVec3 target = near_row + (far_row_point - near_row) * frac_y;
+                    const DVec3 offset = target - vertex.position_m;
+                    if (!std::isfinite(offset.x) || !std::isfinite(offset.y) ||
+                        !std::isfinite(offset.z)) {
+                        patch.morphable = false;
+                        break;
+                    }
+                    vertex.morph_offset_m = offset;
+                }
+                if (!patch.morphable) break;
+            }
+            if (!patch.morphable) {
+                for (PlanetPatchVertex& vertex : patch.vertices) vertex.morph_offset_m = DVec3(0.0);
+            }
         }
         if (add_skirts) {
             PlanetTerrainSettings skirt_settings = settings;

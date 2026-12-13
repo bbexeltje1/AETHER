@@ -73,7 +73,8 @@ This status is deliberately separate from the legacy outpost test status. The GP
 - Render a seeded spherical body from distant view to local terrain using a measured, bounded quadtree/patch scheme.
 - Establish crack-free patch edges, screen-space LOD policy, frustum/horizon culling, local camera-relative transforms, and basic atmospheric/solar lighting.
 - Current implementation: skirted patches, 64-bit body-local vertices with a quaternion push constant, screen-space error selection, opt-in conservative frustum/horizon culling, deterministic hysteresis, a procedural star field with a sized sun disk, and sun direction from the analytic star.
-- Still open: edge stitching/geomorphing, a depth attachment, atmospheric scattering, and measured frame-time evidence.
+- Implemented: a depth attachment (ADR-0021) and per-vertex geomorphing toward each patch's parent LOD (ADR-0022).
+- Still open: explicit edge stitching for odd resolutions, atmospheric scattering, and measured frame-time evidence.
 - Measure CPU frame time, GPU frame time, memory, visible patches, and streaming latency; do not declare a performance target without reproducible measurements.
 
 ### Gate 4 — Landable region and hybrid editable terrain
@@ -138,9 +139,22 @@ The current code path, from authoritative state to pixels, is:
    moon trip reuses the same `relative_position` + rebase path; it does not load a
    new scene.
 
-**Cost note:** analytic normals need four extra height samples per vertex. A
-level-0 64x64 patch with skirts builds in 5.8 ms on one core; higher LODs have far
-fewer vertices, so the startup root set remains around 70 ms. Flattening water
+**Geomorphing.** `PlanetPatchBuilder` also stores a per-vertex offset toward the
+parent LOD's surface: the parent samples the same deterministic height function on
+the child's even grid lines, so those vertices are already exact and only the
+odd lines need an offset, computed by bilinear interpolation of the parent
+lattice. The shader adds `morph_weight * morph_offset`; `patch_morph_weight`
+drives that weight from the same projected-error metric that selects LOD, so a
+patch becomes fully detailed exactly when it would be split again. This removes
+the crack at LOD boundaries without a stitching pass. Odd resolutions cannot
+express the parent lattice, so they keep `morphable = false` and fall back to
+skirts.
+
+**Cost note:** analytic normals need four extra height samples per vertex, and the
+geomorph offsets need none — they reuse the patch's own positions. A level-0 64x64
+patch with skirts now builds in ~7.0 ms on one core (5.8 ms before the morph
+pass); higher LODs have far fewer vertices, so the startup root set remains
+around 70-90 ms. Flattening water
 vertices costs one branch per vertex and no extra sampling, because the sea-level
 sample comes from the same biome query.
 

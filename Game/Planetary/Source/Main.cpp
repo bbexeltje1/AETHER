@@ -94,7 +94,12 @@ aether::render::VulkanTerrainPatch make_gpu_patch(
              static_cast<float>(vertex.direction.z)},
             static_cast<float>(vertex.height_m / safe_relief),
             {vertex.albedo.x, vertex.albedo.y, vertex.albedo.z, vertex.albedo.w},
-            vertex.roughness, vertex.water});
+            vertex.roughness, vertex.water,
+            // Offset and position share the patch origin, so the subtraction
+            // cancels: the morph vector is translation-invariant.
+            {static_cast<float>(vertex.morph_offset_m.x),
+             static_cast<float>(vertex.morph_offset_m.y),
+             static_cast<float>(vertex.morph_offset_m.z)}});
     }
     gpu.indices = patch.indices;
     return gpu;
@@ -424,8 +429,19 @@ int main() {
                 }
 
                 for (const PlanetPatch* resident : runtime->cache.visible_patches()) {
-                    frame_terrain.visible_patch_ids.push_back(
-                        patch_id(runtime->id, resident->key));
+                    const std::uint64_t id = patch_id(runtime->id, resident->key);
+                    frame_terrain.visible_patch_ids.push_back(id);
+                    // Geomorph weight follows camera distance continuously, so a
+                    // patch that just replaced its parent already matches the
+                    // coarse geometry. Re-sending the patch each frame only
+                    // refreshes the weight; the engine skips the re-upload.
+                    aether::render::VulkanTerrainPatch weight_update;
+                    weight_update.id = id;
+                    weight_update.body_id = runtime->id;
+                    weight_update.morph_weight = static_cast<float>(
+                        aether::world::patch_morph_weight(resident->key, runtime->terrain,
+                                                          lod_view));
+                    frame_terrain.patches.push_back(std::move(weight_update));
                 }
             }
 

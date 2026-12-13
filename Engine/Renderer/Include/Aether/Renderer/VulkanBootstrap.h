@@ -25,6 +25,10 @@ struct VulkanTerrainVertex {
     float roughness = 0.9f;
     /// 1 = water, 0 = land. Interpolates across shorelines.
     float water = 0.0f;
+    /// Displacement toward the parent LOD's coarser surface, in metres, in body
+    /// space. The vertex shader applies `morph_weight * morph_offset_m`; keeping
+    /// the target in the vertex avoids a second height evaluation on the GPU.
+    std::array<float, 3> morph_offset_m{};
 };
 
 /// Resolved double-precision transform of one celestial body for this frame.
@@ -48,6 +52,9 @@ struct VulkanTerrainPatch {
     /// re-upload.
     std::array<double, 3> origin_body_m{};
     std::uint64_t body_id = 0;
+    /// Geomorph weight in [0, 1]: 1 draws the parent's coarse shape, 0 the full
+    /// detail. The app recomputes this per frame; see `patch_morph_weight`.
+    float morph_weight = 0.0f;
 };
 
 struct VulkanCameraState {
