@@ -526,8 +526,14 @@ void Terrain::generate_procedural() {
                            << " m)";
 }
 
-f32 Terrain::flatten_area(const Vec3& center, f32 half_width, f32 half_depth, f32 height) {
+f32 Terrain::flatten_area(const Vec3& center, f32 half_width, f32 half_depth, f32 height,
+                          f32 blend) {
     f32 adjusted = std::clamp(height, settings_.min_height, settings_.max_height);
+    // The shoulder has to read the terrain *before* it is overwritten, or the ramp
+    // blends the pad into itself and produces a straight wall again.
+    const std::vector<f32> original =
+        blend > 0.0f ? gather_heights() : std::vector<f32>{};
+    const u32 verts_per_chunk = settings_.chunk_resolution + 1;
     for (TerrainChunk& current : chunks_) {
         const f32 chunk_x = chunk_world_x(current, settings_.cell_size);
         const f32 chunk_z = chunk_world_z(current, settings_.cell_size);
@@ -543,9 +549,27 @@ f32 Terrain::flatten_area(const Vec3& center, f32 half_width, f32 half_depth, f3
             for (u32 local_x = 0; local_x < verts_per_side; ++local_x) {
                 const f32 world_x = chunk_x + static_cast<f32>(local_x) * settings_.cell_size;
                 const f32 world_z = chunk_z + static_cast<f32>(local_z) * settings_.cell_size;
-                if (std::abs(world_x - center.x) <= half_width &&
-                    std::abs(world_z - center.z) <= half_depth) {
+                const f32 outside_x = std::abs(world_x - center.x) - half_width;
+                const f32 outside_z = std::abs(world_z - center.z) - half_depth;
+                const f32 outside = std::max(outside_x, outside_z);
+                if (outside <= 0.0f) {
                     current.set_height_at(local_x, local_z, adjusted);
+                    touched = true;
+                } else if (outside < blend) {
+                    // Smoothstep, not linear: a linear ramp still has a slope
+                    // discontinuity at both ends, and the wheels find it.
+                    const f32 t = outside / blend;
+                    const f32 eased = t * t * (3.0f - 2.0f * t);
+                    const usize chunk_index =
+                        static_cast<usize>(current.chunk_z()) * settings_.chunk_count_x +
+                        static_cast<usize>(current.chunk_x());
+                    const usize offset =
+                        chunk_index * static_cast<usize>(verts_per_chunk) * verts_per_chunk +
+                        static_cast<usize>(local_z) * verts_per_chunk +
+                        static_cast<usize>(local_x);
+                    const f32 upslope = original[offset];
+                    current.set_height_at(local_x, local_z,
+                                          adjusted + (upslope - adjusted) * eased);
                     touched = true;
                 }
             }

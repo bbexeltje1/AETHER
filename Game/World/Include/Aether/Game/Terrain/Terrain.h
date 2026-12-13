@@ -190,7 +190,19 @@ public:
     void generate_procedural();
     /// Flattens a rectangular area (used for the outpost pad). Returns the pad
     /// height so gameplay can place structures on it.
-    f32 flatten_area(const Vec3& center, f32 half_width, f32 half_depth, f32 height);
+    ///
+    /// `blend` is the width of the graded shoulder outside the pad, in metres.
+    /// A hard-edged flatten is a *cliff*, not a pad: it leaves the surrounding
+    /// terrain untouched one cell outside the rectangle, which on generated hills
+    /// is a near-vertical wall several metres tall. The machine drives along the
+    /// pad and hits that wall, and because a wheeled vehicle resolved against a
+    /// vertical face converts its forward momentum into vertical momentum, it
+    /// ramps up the cliff and launches - the "excavator jumping around" symptom.
+    /// The shoulder ramps the pad height out to the original terrain over `blend`
+    /// metres so there is always a drivable approach. A blend of 0 keeps the old
+    /// hard edge for callers that want a pit wall.
+    f32 flatten_area(const Vec3& center, f32 half_width, f32 half_depth, f32 height,
+                     f32 blend = 0.0f);
     /// Smooths a circular area towards its average height (landing pad blasting).
     void smooth_area(const Vec3& center, f32 radius, f32 strength = 1.0f);
 
