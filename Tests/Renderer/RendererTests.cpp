@@ -520,8 +520,8 @@ TEST_CASE("Dust extinction darkens every surface", "[render][fog]") {
 }
 
 TEST_CASE("Contact shadows darken creases without darkening open ground", "[render]") {
-    // The scene is flat shaded with per-vertex colours and has no shadow map, so
-    // without this a crate or a hab module sat on the sand with no contact at all.
+    // The independent screen-space term adds local contact even when directional
+    // shadow maps are available, without coupling the two effects.
     // The effect reads only the depth buffer, so the property to pin is the shape
     // of the difference it makes: creases darken, open ground does not, and it is
     // a bounded effect rather than a global exposure change.
@@ -817,6 +817,37 @@ TEST_CASE("Camera-invisible scene instances still cast directional shadows", "[r
     std::vector<SceneInstance> hidden_only_in_camera_pass{receiver, hidden_caster};
     no_shadow_scene.render_frame(camera, hidden_only_in_camera_pass, {}, atmosphere, 0.0f, 0.8f);
     CHECK(no_shadow_scene.framebuffer().pixels == no_shadow_baseline);
+}
+
+TEST_CASE("Directional shadows attenuate direct sun but preserve ambient fill",
+          "[render][shadow]") {
+    RenderSettings settings = small_settings(128, 96);
+    settings.directional_shadow_strength = 0.8f;
+    SoftwareRenderer renderer;
+    std::string error;
+    REQUIRE(renderer.initialize(settings, &error));
+
+    MeshData box = unit_box_mesh();
+    const RenderItem receiver{&box, Transform{Vec3(0.0f, -0.1f, 0.0f),
+        Quat(1.0f, 0.0f, 0.0f, 0.0f), Vec3(4.0f, 0.1f, 4.0f)}};
+    RenderItem hidden_caster{&box, Transform{Vec3(0.0f, 1.25f, 0.0f),
+        Quat(1.0f, 0.0f, 0.0f, 0.0f), Vec3(0.35f)}, Vec4(1.0f), false, true};
+    CameraParams camera;
+    camera.position = Vec3(3.0f, 3.5f, 6.0f);
+    camera.target = Vec3(0.0f);
+    DirectionalLight sun;
+    sun.direction = Vec3(-0.35f, -1.0f, -0.25f);
+    sun.intensity = 0.0f;
+    SkyLighting ambient;
+    ambient.sky_color = Vec3(0.8f, 0.8f, 0.8f);
+    ambient.ground_color = Vec3(0.8f, 0.8f, 0.8f);
+    ambient.intensity = 0.8f;
+    const std::vector<RenderItem> receiver_only{receiver};
+    renderer.render(camera, receiver_only, sun, ambient, FogSettings{}, camera.position);
+    const std::vector<u8> ambient_only = renderer.framebuffer().pixels;
+    const std::vector<RenderItem> with_hidden_caster{receiver, hidden_caster};
+    renderer.render(camera, with_hidden_caster, sun, ambient, FogSettings{}, camera.position);
+    CHECK(renderer.framebuffer().pixels == ambient_only);
 }
 
 TEST_CASE("Weather drives rendered fog: a storm hides the outpost",

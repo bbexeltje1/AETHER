@@ -167,17 +167,24 @@ struct ShadingContext {
 
     ShadingLookup lookup;
 
-    /// Lighting for a single normal, from the tables.
-    Vec3 lighting_for(const Vec3& normal) const {
+    /// Direct and ambient terms stay separate so shadowing attenuates the sun
+    /// without incorrectly removing sky/ground fill.
+    Vec3 direct_lighting_for(const Vec3& normal) const {
         const f32 sun_amount = std::max(0.0f, glm::dot(normal, -sun_direction));
+        const usize index = static_cast<usize>(
+            sun_amount * static_cast<f32>(ShadingLookup::kSunEntries - 1));
+        Vec3 direct = lookup.sun[index];
+        if (fog_extinction > 0.0f) direct *= (1.0f - fog_extinction);
+        return direct;
+    }
+
+    Vec3 ambient_lighting_for(const Vec3& normal) const {
         const f32 sky_amount = std::clamp(0.5f + 0.5f * normal.y, 0.0f, 1.0f);
-        const auto index = [](f32 t, u32 count) {
-            return static_cast<usize>(t * static_cast<f32>(count - 1));
-        };
-        Vec3 light = lookup.sun[index(sun_amount, ShadingLookup::kSunEntries)] +
-                     lookup.ambient[index(sky_amount, ShadingLookup::kSunEntries)];
-        if (fog_extinction > 0.0f) light *= (1.0f - fog_extinction);
-        return light;
+        const usize index = static_cast<usize>(
+            sky_amount * static_cast<f32>(ShadingLookup::kSunEntries - 1));
+        Vec3 ambient = lookup.ambient[index];
+        if (fog_extinction > 0.0f) ambient *= (1.0f - fog_extinction);
+        return ambient;
     }
 
     /// Fog and tone map for one fragment. The only per-pixel work left.
@@ -305,10 +312,10 @@ void DepthBuffer::clear() {
 /// Multiplies the framebuffer by a screen-space ambient-occlusion term derived
 /// from the depth buffer.
 ///
-/// Why here and not in the shading model: the renderer is flat shaded with
-/// per-vertex colours and has no shadow map, so the only depth cue at a contact
-/// is the silhouette edge itself. Crevices show up as pixels whose neighbours are
-/// markedly nearer than they are; darkening those is a two-pass box difference on
+/// Why here and not in the shading model: this independent, depth-only contact
+/// term complements directional shadowing without extra geometry. Crevices show
+/// up as pixels whose neighbours are markedly nearer; darkening those is a
+/// two-pass box difference on
 /// `1/z`, which is linear in screen space and therefore cheap to blur.
 ///
 /// `radius` scales with resolution so a 640-wide frame and a 1280-wide frame get
@@ -577,8 +584,12 @@ void SoftwareRenderer::Impl::rasterize_triangle(const ClipVertex (&v)[3],
     // and interpolate the result instead of lighting every pixel separately: it
     // removes the two table lookups and the dot product from the inner loop, which
     // is where the frame time goes.
-    Vec3 vertex_light[3];
-    for (int i = 0; i < 3; ++i) vertex_light[i] = ctx.lighting_for(v[i].normal);
+    Vec3 vertex_direct_light[3];
+    Vec3 vertex_ambient_light[3];
+    for (int i = 0; i < 3; ++i) {
+        vertex_direct_light[i] = ctx.direct_lighting_for(v[i].normal);
+        vertex_ambient_light[i] = ctx.ambient_lighting_for(v[i].normal);
+    }
 
     // Edge functions are affine in x, so stepping them costs one add per pixel
     // instead of two multiplies. `dx0` is the change in w0 for +1 in x.
@@ -620,14 +631,19 @@ void SoftwareRenderer::Impl::rasterize_triangle(const ClipVertex (&v)[3],
             const f32 a1 = cw1 * inv_w[1] * fragment_depth;
             const f32 a2 = w2 * inv_w[2] * fragment_depth;
             const Vec3 world = v[0].world * a0 + v[1].world * a1 + v[2].world * a2;
-            const Vec3 light =
-                vertex_light[0] * a0 + vertex_light[1] * a1 + vertex_light[2] * a2;
+            const Vec3 direct_light = vertex_direct_light[0] * a0 +
+                                      vertex_direct_light[1] * a1 +
+                                      vertex_direct_light[2] * a2;
+            const Vec3 ambient_light = vertex_ambient_light[0] * a0 +
+                                       vertex_ambient_light[1] * a1 +
+                                       vertex_ambient_light[2] * a2;
             const Vec3 albedo = v[0].color * a0 + v[1].color * a1 + v[2].color * a2;
 
             *row_depth = fragment_depth;
             const f32 shadow_visibility = ctx.directional_shadows
                 ? ctx.directional_shadows->visibility(world) : 1.0f;
-            const Vec3 color = ctx.apply_atmosphere(albedo * light * shadow_visibility, world);
+            const Vec3 color = ctx.apply_atmosphere(
+                albedo * (ambient_light + direct_light * shadow_visibility), world);
             // Written straight into the framebuffer: Framebuffer::set lives in
             // another translation unit, and a per-pixel call dominated the frame.
             row_pixels[0] = static_cast<u8>(std::clamp(color.x, 0.0f, 1.0f) * 255.0f + 0.5f);
