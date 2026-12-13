@@ -1886,6 +1886,7 @@ std::vector<TrackedWheelState> TrackedVehicle::wheel_states() const {
     for (u32 index = 0; index < states.size(); ++index) {
         const JPH::Wheel* wheel = wheels[index];
         if (wheel == nullptr) continue;
+        const auto* tracked_wheel = static_cast<const JPH::WheelTV*>(wheel);
         TrackedWheelState& state = states[index];
         state.track_side = impl_->wheel_sides[index];
         state.radius = impl_->wheel_radii[index];
@@ -1894,6 +1895,10 @@ std::vector<TrackedWheelState> TrackedVehicle::wheel_states() const {
         state.normal_force_newtons = wheel->GetSuspensionLambda() /
                                      std::max(impl_->fixed_dt, 1e-5f);
         state.angular_velocity = wheel->GetAngularVelocity();
+        state.combined_longitudinal_friction =
+            tracked_wheel->mCombinedLongitudinalFriction;
+        state.combined_lateral_friction = tracked_wheel->mCombinedLateralFriction;
+        state.longitudinal_impulse = wheel->GetLongitudinalLambda();
         if (!state.in_contact) continue;
         state.contact_position = from_jolt_position(wheel->GetContactPosition());
         state.contact_normal = from_jolt(wheel->GetContactNormal());

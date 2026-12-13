@@ -1,4 +1,5 @@
 #include <Aether/Game/Vehicle/CrawlerExcavator.h>
+#include <Aether/Game/Vehicle/TerrainVehicleGrip.h>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -61,6 +62,21 @@ TEST_CASE("Crawler excavator owns a tracked chassis and articulated Jolt arm",
     CHECK(right_contacts >= 2);
     CHECK(soil_step.soil_contact_patches >= 4);
     CHECK(soil_step.average_soil_sinkage_m > 0.0f);
+    f32 average_contact_friction = 0.0f;
+    u32 friction_contacts = 0;
+    for (const TrackedWheelState& wheel : wheels) {
+        if (!wheel.in_contact) continue;
+        average_contact_friction += wheel.combined_longitudinal_friction;
+        ++friction_contacts;
+    }
+    REQUIRE(friction_contacts >= 4);
+    average_contact_friction /= static_cast<f32>(friction_contacts);
+    CHECK(average_contact_friction > 1.0f);
+    const SurfaceGrip loose_ground_grip = terrain_surface_grip(
+        terrain, Vec3(x, ground, z));
+    CHECK(loose_ground_grip.longitudinal == Approx(
+        material_properties(terrain.material_at_world(x, z)).friction /
+        kTerrainGripReferenceCoefficient));
 
     machine.set_drive_controls(TrackedVehicleControls{0.5f, 0.0f, 0.0f});
     const Vec3 start = physics.get_transform(machine.chassis()).position;

@@ -62,6 +62,9 @@ struct TrackedWheelState {
     f32 normal_force_newtons = 0.0f;
     f32 angular_velocity = 0.0f;
     f32 longitudinal_slip = 0.0f;
+    f32 combined_longitudinal_friction = 0.0f;
+    f32 combined_lateral_friction = 0.0f;
+    f32 longitudinal_impulse = 0.0f;
     f32 radius = 0.0f;
     f32 width = 0.0f;
 };
