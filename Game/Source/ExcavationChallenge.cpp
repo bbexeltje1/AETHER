@@ -874,7 +874,6 @@ struct Challenge {
         update_slump();
         refresh_scene_terrain();
     }
-    }
 };
 
 void rect(SDL_Renderer* renderer, float x, float y, float w, float h,
