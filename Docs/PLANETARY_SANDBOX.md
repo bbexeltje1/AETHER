@@ -74,7 +74,7 @@ This status is deliberately separate from the legacy outpost test status. The GP
 - Establish crack-free patch edges, screen-space LOD policy, frustum/horizon culling, local camera-relative transforms, and basic atmospheric/solar lighting.
 - Current implementation: skirted patches, 64-bit body-local vertices with a quaternion push constant, screen-space error selection, opt-in conservative frustum/horizon culling, deterministic hysteresis, a procedural star field with a sized sun disk, and sun direction from the analytic star.
 - Implemented: a depth attachment (ADR-0021) and per-vertex geomorphing toward each patch's parent LOD (ADR-0022).
-- Still open: explicit edge stitching for odd resolutions, atmospheric scattering, and measured frame-time evidence.
+- Still open: explicit edge stitching for odd resolutions, atmospheric scattering, craft-level (multi-body) landing on the surface contact path, and measured frame-time evidence.
 - Measure CPU frame time, GPU frame time, memory, visible patches, and streaming latency; do not declare a performance target without reproducible measurements.
 
 ### Gate 4 — Landable region and hybrid editable terrain
@@ -139,7 +139,13 @@ The current code path, from authoritative state to pixels, is:
    follows the sampled height field instead of the body's worst-case relief; the
    engine applies that clamp after the callback (the callback is what moves the
    camera), in bounded radial steps so a cliff cannot be tunnelled.
-8. `PhysicsWorld::shift_world` and `LocalFrame` are the local-physics bridge. A
+8. `PlanetSurfaceContact.h` answers "what is under me": it samples the height
+   field for altitude and an analytic normal (continuous across patches and LODs),
+   and resolves contact by placing the point on the surface with only the inward
+   velocity removed, so a fall stops, forward speed survives, and slopes steeper
+   than the limit are reported as sliding. The sandbox runs a small lander through
+   this path and shows its altitude, slope and rest time in the HUD.
+9. `PhysicsWorld::shift_world` and `LocalFrame` are the local-physics bridge. A
    moon trip reuses the same `relative_position` + rebase path; it does not load a
    new scene.
 
