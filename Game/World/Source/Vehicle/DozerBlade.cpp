@@ -42,7 +42,15 @@ DozerBlade::DozerBlade(PhysicsWorld& physics, Terrain& terrain, TerrainPhysicsSy
     BodyDefinition definition;
     definition.debug_name = "dozer_blade";
     definition.motion = BodyMotion::Kinematic;
-    definition.layer = CollisionLayer::Vehicle;
+    // A blade is a tool, not a vehicle: it is carried *by* the machine and must
+    // never resolve contacts against it. As CollisionLayer::Vehicle it collided
+    // with the chassis that owns it (and with every other vehicle body), so the
+    // solver pushed the hull and the blade apart every step they overlapped - a
+    // permanent source of hop and jitter with the blade anywhere near the machine.
+    // The Debris layer is solid against terrain and props (soil, clumps, loose
+    // crates) and is exempt from the vehicle/player pairs in the layer filter,
+    // which is exactly the contract a tool wants.
+    definition.layer = CollisionLayer::Debris;
     definition.transform.position =
         chassis_transform.transform_point(DozerBladeSpec::kBladeRest);
     definition.transform.rotation = chassis_transform.rotation;
