@@ -804,6 +804,19 @@ TEST_CASE("Camera-invisible scene instances still cast directional shadows", "[r
     for (usize i = 0; i < lit_ground.size(); ++i)
         if (lit_ground[i] != shadowed_ground[i]) ++changed_pixels;
     CHECK(changed_pixels > 4);
+
+    RenderSettings no_shadow_settings = small_settings(128, 96);
+    SceneRenderer no_shadow_scene;
+    REQUIRE(no_shadow_scene.initialize(no_shadow_settings, &error));
+    const MeshHandle no_shadow_box = no_shadow_scene.add_mesh(unit_box_mesh());
+    receiver.mesh = no_shadow_box;
+    hidden_caster.mesh = no_shadow_box;
+    std::vector<SceneInstance> receiver_only{receiver};
+    no_shadow_scene.render_frame(camera, receiver_only, {}, atmosphere, 0.0f, 0.8f);
+    const std::vector<u8> no_shadow_baseline = no_shadow_scene.framebuffer().pixels;
+    std::vector<SceneInstance> hidden_only_in_camera_pass{receiver, hidden_caster};
+    no_shadow_scene.render_frame(camera, hidden_only_in_camera_pass, {}, atmosphere, 0.0f, 0.8f);
+    CHECK(no_shadow_scene.framebuffer().pixels == no_shadow_baseline);
 }
 
 TEST_CASE("Weather drives rendered fog: a storm hides the outpost",
