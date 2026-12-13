@@ -18,7 +18,7 @@ The official [Dirt Town YouTube channel](https://www.youtube.com/@dirttowngame) 
 - Wheel-loader loading and gravel handling.
 - Diverting a river with an excavator.
 - Tiltrotator and other tool/attachment demonstrations.
-- The [demo trailer](https://www.youtube.com/watch?v=) and November 2026 developer update (the channel's video listings are the canonical source; do not infer unobserved internals from titles alone).
+- The demo trailer and November 2026 developer update are listed on the [official channel](https://www.youtube.com/@dirttowngame/videos); do not infer unobserved internals from video titles alone.
 
 The [Steam store page](https://store.steampowered.com/app/5275590/Dirt_Town/) describes the whole site as one simulation and says actions persist in the save. It identifies excavation, road construction, hauling, mining, and multiple heavy machines as core gameplay.
 
