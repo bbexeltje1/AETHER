@@ -144,9 +144,11 @@ struct PhysicsStats {
 
 /// The physics world. One instance per running world; owned by the game layer.
 class Vehicle;
+class TrackedVehicle;
 
 class PhysicsWorld {
     friend class Vehicle;
+    friend class TrackedVehicle;
 public:
     explicit PhysicsWorld(const PhysicsWorldSettings& settings = {});
     ~PhysicsWorld();

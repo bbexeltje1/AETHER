@@ -1,6 +1,7 @@
 // AETHER Engine -- Jolt Physics integration.
 #include <Aether/Physics/PhysicsWorld.h>
 #include <Aether/Physics/Vehicle.h>
+#include <Aether/Physics/TrackedVehicle.h>
 
 #include <Aether/Core/Assert.h>
 #include <Aether/Core/Log.h>
@@ -39,6 +40,7 @@
 #include <Jolt/Physics/Vehicle/VehicleConstraint.h>
 #include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
 #include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
+#include <Jolt/Physics/Vehicle/TrackedVehicleController.h>
 #include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
@@ -962,7 +964,7 @@ ConstraintId PhysicsWorld::create_hinged_tool(BodyId id, const Vec3& world_ancho
         settings.mLimitsMin = std::clamp(min_angle_radians, -JPH::JPH_PI, 0.0f);
         settings.mLimitsMax = std::clamp(max_angle_radians, 0.0f, JPH::JPH_PI);
         settings.mMotorSettings = JPH::MotorSettings(3.0f, 0.8f, 0.0f,
-                                                      std::clamp(max_torque_nm, 1.0f, 100000.0f));
+                                                      std::clamp(max_torque_nm, 1.0f, 1000000.0f));
         JPH::TwoBodyConstraint* raw = nullptr;
         if (anchor_slot == nullptr) {
             raw = settings.Create(const_cast<JPH::Body&>(lock1.GetBody()),
@@ -993,7 +995,7 @@ void PhysicsWorld::set_hinged_tool_motor(ConstraintId id, f32 target_velocity_ra
         hinge.SetMotorState(JPH::EMotorState::Off);
         return;
     }
-    const f32 torque = std::clamp(std::abs(max_torque_nm), 1.0f, 100000.0f);
+    const f32 torque = std::clamp(std::abs(max_torque_nm), 1.0f, 1000000.0f);
     hinge.GetMotorSettings().SetTorqueLimit(torque);
     hinge.SetTargetAngularVelocity(std::clamp(target_velocity_rad_s, -8.0f, 8.0f));
     hinge.SetMotorState(enabled ? JPH::EMotorState::Velocity : JPH::EMotorState::Off);
@@ -1595,3 +1597,264 @@ BodyId Vehicle::chassis() const {
 }
 
 }  // namespace aether
+
+// ---------------------------------------------------------------------------
+// Tracked vehicle (crawler) wrapper
+// ---------------------------------------------------------------------------
+
+struct TrackedVehicle::Impl {
+    PhysicsWorld* world = nullptr;
+    BodyId chassis_id = kInvalidBodyId;
+    JPH::Ref<JPH::VehicleConstraint> constraint;
+    JPH::Ref<JPH::VehicleCollisionTesterRay> collision_tester;
+    SurfaceGripProvider surface_grip_provider;
+    std::vector<u32> wheel_sides;
+    std::vector<f32> wheel_radii;
+    f32 fixed_dt = 1.0f / 60.0f;
+    WheelBroadPhaseFilter wheel_broad_phase_filter;
+    WheelObjectLayerFilter wheel_object_layer_filter;
+};
+
+TrackedVehicle::TrackedVehicle(PhysicsWorld& world,
+                               const TrackedVehicleDefinition& definition)
+    : impl_(std::make_unique<Impl>()) {
+    if (definition.chassis == kInvalidBodyId ||
+        definition.wheels.empty() ||
+        definition.left_track_wheels.empty() ||
+        definition.right_track_wheels.empty() ||
+        definition.left_driven_wheel >= definition.wheels.size() ||
+        definition.right_driven_wheel >= definition.wheels.size()) {
+        impl_.reset();
+        return;
+    }
+
+    impl_->world = &world;
+    impl_->chassis_id = definition.chassis;
+    impl_->fixed_dt = world.fixed_timestep();
+
+    PhysicsWorld::Impl& physics = *world.impl_;
+    BodySlot* chassis_slot = physics.slot(definition.chassis);
+    if (chassis_slot == nullptr || chassis_slot->motion != BodyMotion::Dynamic) {
+        impl_.reset();
+        return;
+    }
+
+    JPH::BodyLockWrite body_lock(physics.system.GetBodyLockInterface(), chassis_slot->jolt);
+    if (!body_lock.Succeeded()) {
+        impl_.reset();
+        return;
+    }
+
+    JPH::VehicleConstraintSettings settings;
+    settings.mUp = JPH::Vec3::sAxisY();
+    settings.mForward = JPH::Vec3::sAxisZ();
+    settings.mMaxPitchRollAngle = std::clamp(
+        definition.max_pitch_roll_angle_radians, 0.0f, JPH::JPH_PI);
+
+    auto* controller_settings = new JPH::TrackedVehicleControllerSettings();
+    controller_settings->mEngine.mMaxTorque =
+        std::max(0.0f, definition.engine_max_torque_nm);
+    controller_settings->mEngine.mMinRPM = std::max(1.0f, definition.engine_min_rpm);
+    controller_settings->mEngine.mMaxRPM =
+        std::max(controller_settings->mEngine.mMinRPM + 1.0f,
+                 definition.engine_max_rpm);
+    controller_settings->mEngine.mNormalizedTorque.Clear();
+    controller_settings->mEngine.mNormalizedTorque.AddPoint(0.0f, 0.68f);
+    controller_settings->mEngine.mNormalizedTorque.AddPoint(0.45f, 1.0f);
+    controller_settings->mEngine.mNormalizedTorque.AddPoint(1.0f, 0.70f);
+    controller_settings->mTransmission.mMode = JPH::ETransmissionMode::Auto;
+    controller_settings->mTransmission.mGearRatios = {definition.forward_gear_ratio};
+    controller_settings->mTransmission.mReverseGearRatios = {definition.reverse_gear_ratio};
+    controller_settings->mTransmission.mShiftUpRPM =
+        std::max(definition.engine_min_rpm + 100.0f, definition.engine_max_rpm * 0.82f);
+    controller_settings->mTransmission.mShiftDownRPM =
+        std::max(definition.engine_min_rpm + 50.0f, definition.engine_max_rpm * 0.42f);
+    controller_settings->mTransmission.mClutchStrength = 14.0f;
+
+    auto configure_track = [&](JPH::ETrackSide side,
+                               const std::vector<u32>& wheel_indices,
+                               u32 driven_wheel) -> bool {
+        JPH::VehicleTrackSettings& track =
+            controller_settings->mTracks[static_cast<int>(side)];
+        if (std::find(wheel_indices.begin(), wheel_indices.end(), driven_wheel) ==
+            wheel_indices.end()) return false;
+        track.mDrivenWheel = driven_wheel;
+        track.mInertia = std::max(0.1f, definition.track_inertia);
+        track.mAngularDamping = std::max(0.0f, definition.track_angular_damping);
+        track.mMaxBrakeTorque = std::max(0.0f, definition.max_brake_torque_nm);
+        track.mDifferentialRatio = std::max(0.01f, definition.differential_ratio);
+        for (u32 index : wheel_indices) {
+            if (index >= definition.wheels.size()) return false;
+            track.mWheels.push_back(index);
+            impl_->wheel_sides.resize(definition.wheels.size(), 0);
+            impl_->wheel_sides[index] = side == JPH::ETrackSide::Left ? 0u : 1u;
+        }
+        return true;
+    };
+    if (!configure_track(JPH::ETrackSide::Left, definition.left_track_wheels,
+                         definition.left_driven_wheel) ||
+        !configure_track(JPH::ETrackSide::Right, definition.right_track_wheels,
+                         definition.right_driven_wheel)) {
+        impl_.reset();
+        return;
+    }
+
+    impl_->wheel_radii.reserve(definition.wheels.size());
+    for (const TrackedWheelConfig& wheel : definition.wheels) {
+        if (!std::isfinite(wheel.radius) || !std::isfinite(wheel.width) ||
+            wheel.radius <= 0.0f || wheel.width <= 0.0f ||
+            wheel.suspension_min_length < 0.0f ||
+            wheel.suspension_max_length <= wheel.suspension_min_length ||
+            wheel.suspension_frequency_hz <= 0.0f ||
+            wheel.suspension_damping < 0.0f) {
+            impl_.reset();
+            return;
+        }
+        auto* wheel_settings = new JPH::WheelSettingsTV();
+        wheel_settings->mPosition = to_jolt(wheel.attachment);
+        wheel_settings->mSuspensionDirection = JPH::Vec3::sAxisY().Negated();
+        wheel_settings->mSteeringAxis = JPH::Vec3::sAxisY();
+        wheel_settings->mWheelUp = JPH::Vec3::sAxisY();
+        wheel_settings->mWheelForward = JPH::Vec3::sAxisZ();
+        wheel_settings->mRadius = wheel.radius;
+        wheel_settings->mWidth = wheel.width;
+        wheel_settings->mSuspensionMinLength = wheel.suspension_min_length;
+        wheel_settings->mSuspensionMaxLength = wheel.suspension_max_length;
+        wheel_settings->mSuspensionSpring = JPH::SpringSettings(
+            JPH::ESpringMode::FrequencyAndDamping,
+            wheel.suspension_frequency_hz, wheel.suspension_damping);
+        wheel_settings->mLongitudinalFriction =
+            std::max(0.0f, wheel.longitudinal_friction);
+        wheel_settings->mLateralFriction = std::max(0.0f, wheel.lateral_friction);
+        wheel_settings->mEnableSuspensionForcePoint = true;
+        wheel_settings->mSuspensionForcePoint = to_jolt(
+            wheel.attachment + Vec3(0.0f, -wheel.suspension_max_length, 0.0f));
+        settings.mWheels.push_back(wheel_settings);
+        impl_->wheel_radii.push_back(wheel.radius);
+    }
+
+    impl_->constraint = new JPH::VehicleConstraint(body_lock.GetBody(), settings);
+    impl_->collision_tester = new JPH::VehicleCollisionTesterRay(
+        static_cast<JPH::ObjectLayer>(0), JPH::Vec3::sAxisY());
+    impl_->collision_tester->SetBroadPhaseLayerFilter(&impl_->wheel_broad_phase_filter);
+    impl_->collision_tester->SetObjectLayerFilter(&impl_->wheel_object_layer_filter);
+    impl_->constraint->SetVehicleCollisionTester(impl_->collision_tester);
+
+    Impl* vehicle_impl = impl_.get();
+    impl_->constraint->SetCombineFriction(
+        [vehicle_impl](JPH::uint wheel_index, float& longitudinal, float& lateral,
+                       const JPH::Body& surface_body, const JPH::SubShapeID&) {
+            const f32 body_friction = std::max(0.0f, surface_body.GetFriction());
+            longitudinal = std::sqrt(std::max(0.0f, longitudinal) * body_friction);
+            lateral = std::sqrt(std::max(0.0f, lateral) * body_friction);
+            if (!vehicle_impl->surface_grip_provider ||
+                wheel_index >= vehicle_impl->wheel_sides.size()) return;
+            const JPH::Wheel* wheel = vehicle_impl->constraint->GetWheel(wheel_index);
+            if (wheel == nullptr || !wheel->HasContact()) return;
+            const SurfaceGrip grip = vehicle_impl->surface_grip_provider(
+                from_jolt_position(wheel->GetContactPosition()),
+                vehicle_impl->wheel_sides[wheel_index]);
+            const auto bounded = [](f32 scale) {
+                return std::isfinite(scale) && scale >= 0.0f
+                    ? std::min(scale, 4.0f) : 0.0f;
+            };
+            longitudinal *= bounded(grip.longitudinal);
+            lateral *= bounded(grip.lateral);
+        });
+
+    physics.system.AddConstraint(impl_->constraint);
+    physics.system.AddStepListener(impl_->constraint);
+}
+
+TrackedVehicle::~TrackedVehicle() {
+    if (!impl_ || !impl_->constraint || impl_->world == nullptr) return;
+    JPH::PhysicsSystem& system = impl_->world->impl_->system;
+    system.RemoveStepListener(impl_->constraint);
+    system.RemoveConstraint(impl_->constraint);
+}
+
+bool TrackedVehicle::valid() const {
+    return impl_ != nullptr && impl_->constraint != nullptr;
+}
+
+BodyId TrackedVehicle::chassis() const {
+    return impl_ ? impl_->chassis_id : kInvalidBodyId;
+}
+
+void TrackedVehicle::set_surface_grip_provider(SurfaceGripProvider provider) {
+    if (impl_) impl_->surface_grip_provider = std::move(provider);
+}
+
+void TrackedVehicle::set_controls(const TrackedVehicleControls& controls) {
+    if (!valid()) return;
+    auto* controller = static_cast<JPH::TrackedVehicleController*>(
+        impl_->constraint->GetController());
+    if (controller == nullptr) return;
+
+    const f32 throttle = std::clamp(
+        std::isfinite(controls.throttle) ? controls.throttle : 0.0f, -1.0f, 1.0f);
+    const f32 steering = std::clamp(
+        std::isfinite(controls.steering) ? controls.steering : 0.0f, -1.0f, 1.0f);
+    const f32 brake = std::clamp(
+        std::isfinite(controls.brake) ? controls.brake : 0.0f, 0.0f, 1.0f);
+
+    f32 forward = throttle;
+    f32 left_ratio = 1.0f + steering;
+    f32 right_ratio = 1.0f - steering;
+    if (std::abs(throttle) < 0.02f && std::abs(steering) > 0.02f) {
+        // Counter-rotating tracks pivot the machine around its centre. Jolt
+        // requires a nonzero drive input for the engine to deliver torque.
+        forward = 0.35f;
+        left_ratio = steering > 0.0f ? 1.0f : -1.0f;
+        right_ratio = -left_ratio;
+    }
+    left_ratio = std::clamp(left_ratio, -1.0f, 1.0f);
+    right_ratio = std::clamp(right_ratio, -1.0f, 1.0f);
+    if (std::abs(left_ratio) < 0.025f)
+        left_ratio = std::copysign(0.025f, left_ratio == 0.0f ? 1.0f : left_ratio);
+    if (std::abs(right_ratio) < 0.025f)
+        right_ratio = std::copysign(0.025f, right_ratio == 0.0f ? 1.0f : right_ratio);
+
+    controller->SetDriverInput(forward, left_ratio, right_ratio, brake);
+    if (std::abs(forward) > 0.001f || std::abs(steering) > 0.001f || brake > 0.001f)
+        impl_->world->activate(impl_->chassis_id);
+}
+
+std::vector<TrackedWheelState> TrackedVehicle::wheel_states() const {
+    std::vector<TrackedWheelState> states;
+    if (!valid()) return states;
+    states.resize(impl_->wheel_radii.size());
+    const JPH::Wheels& wheels = impl_->constraint->GetWheels();
+    const JPH::Body* chassis_body = impl_->constraint->GetVehicleBody();
+    for (u32 index = 0; index < states.size(); ++index) {
+        const JPH::Wheel* wheel = wheels[index];
+        if (wheel == nullptr) continue;
+        TrackedWheelState& state = states[index];
+        state.track_side = impl_->wheel_sides[index];
+        state.radius = impl_->wheel_radii[index];
+        state.in_contact = wheel->HasContact();
+        state.normal_force_newtons = wheel->GetSuspensionLambda() /
+                                     std::max(impl_->fixed_dt, 1e-5f);
+        state.angular_velocity = wheel->GetAngularVelocity();
+        if (!state.in_contact) continue;
+        state.contact_position = from_jolt_position(wheel->GetContactPosition());
+        state.contact_normal = from_jolt(wheel->GetContactNormal());
+        state.contact_longitudinal = from_jolt(wheel->GetContactLongitudinal());
+        const JPH::Vec3 relative = chassis_body->GetPointVelocity(
+            wheel->GetContactPosition()) - wheel->GetContactPointVelocity();
+        const f32 ground_speed = relative.Dot(wheel->GetContactLongitudinal());
+        const f32 belt_speed = state.angular_velocity * state.radius;
+        const f32 denominator = std::max({0.5f, std::abs(ground_speed), std::abs(belt_speed)});
+        state.longitudinal_slip = std::clamp((belt_speed - ground_speed) / denominator,
+                                             -3.0f, 3.0f);
+    }
+    return states;
+}
+
+f32 TrackedVehicle::engine_rpm() const {
+    if (!valid()) return 0.0f;
+    const auto* controller = static_cast<const JPH::TrackedVehicleController*>(
+        impl_->constraint->GetController());
+    return controller != nullptr ? controller->GetEngine().GetCurrentRPM() : 0.0f;
+}
+
