@@ -388,8 +388,12 @@ struct Challenge {
             camera.target = camera.position + forward * 30.0f;
             camera.vertical_fov_degrees = field_of_view;
         } else {
-            const f32 distance = in_vehicle() ? 7.0f : 5.0f;
-            camera.position = actor - forward * distance + Vec3(0.0f, in_vehicle() ? 3.0f : 2.5f, 0.0f);
+            // The excavator is much longer than the on-foot character. Keep
+            // enough distance to see the boom and bucket without them filling the
+            // frame, while retaining a closer shoulder view on foot.
+            const f32 distance = in_vehicle() ? 11.0f : 6.0f;
+            camera.position = actor - forward * distance +
+                Vec3(0.0f, in_vehicle() ? 4.4f : 3.0f, 0.0f);
             camera.target = actor + Vec3(0.0f, in_vehicle() ? 0.8f : 1.0f, 0.0f);
             camera.vertical_fov_degrees = field_of_view;
         }
@@ -1426,7 +1430,23 @@ int main(int argc, char** argv) {
                     screen = AppScreen::Paused;
                     continue;
                 }
-                if (key == settings.interact) challenge->player->interact();
+                if (key == settings.interact) {
+                    const bool was_in_vehicle = challenge->in_vehicle();
+                    challenge->player->interact();
+                    // Driving is camera-relative. The on-foot camera starts by
+                    // looking at the excavator from its side, so carry that yaw
+                    // into the cab would make W initially request a sideways turn.
+                    // Align the view with the chassis only on entry; after that
+                    // mouse look can deliberately steer the machine.
+                    if (!was_in_vehicle && challenge->in_vehicle()) {
+                        const Transform chassis = challenge->physics.get_transform(
+                            challenge->excavator);
+                        const Vec3 forward =
+                            chassis.rotation * Vec3(0.0f, 0.0f, 1.0f);
+                        camera_yaw = std::atan2(forward.x, forward.z);
+                        camera_pitch = -0.08f;
+                    }
+                }
                 else if (key == settings.scoop) challenge->scoop();
                 else if (key == settings.dump) challenge->dump();
                 else if (key == settings.camera) first_person = !first_person;
