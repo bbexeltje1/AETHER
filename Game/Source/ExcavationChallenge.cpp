@@ -168,29 +168,19 @@ struct Challenge {
     PhysicsWorld physics;
     Terrain terrain;
     TerrainPhysicsSync terrain_sync;
-    /// The real hinged bucket. The old code called DigScoopDumpLoop directly at
-    /// the chassis centre, so soil vanished from under the machine whether or not
-    /// the bucket was anywhere near the ground. This one only cuts when its edge
-    /// is in the soil.
-    std::unique_ptr<JoltDiggingTool> bucket;
+    /// One owner controls the crawler undercarriage, slew house, articulated arm,
+    /// hydraulics, bucket payload and track/soil feedback.
+    std::unique_ptr<CrawlerExcavator> machine;
     BodyId excavator = kInvalidBodyId;
-    std::unique_ptr<Vehicle> excavator_vehicle;
     std::unique_ptr<PlayerVehicleInteraction> player;
     SceneRenderer scene;
     std::vector<TerrainDraw> terrain_draws;
     MeshHandle excavator_mesh = kInvalidMesh;
-    MeshHandle person_mesh = kInvalidMesh;
+    MeshHandle upper_mesh = kInvalidMesh;
+    MeshHandle boom_mesh = kInvalidMesh;
+    MeshHandle stick_mesh = kInvalidMesh;
     MeshHandle bucket_mesh = kInvalidMesh;
-    MeshHandle arm_mesh = kInvalidMesh;
-    /// The front attachment: a heavy dozer blade on push arms. It is a real
-    /// kinematic Jolt body (soil, clumps and loose props collide with it) driven
-    /// from [ / ] on the keyboard, and it cuts, carries and deposits sand.
-    std::unique_ptr<DozerBlade> blade;
-    MeshHandle blade_mesh = kInvalidMesh;
-    MeshHandle push_arm_mesh = kInvalidMesh;
-    /// Last result the blade reported, so the HUD can show lift/berm and the checks
-    /// can assert on the cut.
-    BladeCutResult blade_state{};
+    MeshHandle person_mesh = kInvalidMesh;
     /// Water simulation cadence. The flow pass is throttled hard - it is a shared
     /// 64-chunk field, and 4 Hz is more than enough for a puddle that takes
     /// seconds to settle.
@@ -217,11 +207,7 @@ struct Challenge {
     WorldSimulation weather;
     ElectricalStats power_stats{};
     f32 battery_joules = 0.0f;
-    /// Turns wheel contact and slip into persistent tracks in the heightfield.
-    /// This is the same component the offline rover demo drives; the playable game
-    /// simply never created one, so the wheels left no mark on the ground and the
-    /// machine felt like it was sliding over a picture of a desert.
-    std::unique_ptr<RoverTerrainInteractor> tracks;
+    /// Persistent track deformation is owned by CrawlerExcavator.
     MeshHandle dump_zone_mesh = kInvalidMesh;
     /// Walking speed on foot, matched to CharacterDefinition::max_speed.
     static constexpr f32 on_foot_speed = 3.5f;
@@ -321,81 +307,23 @@ struct Challenge {
             outpost_colliders = create_outpost_colliders(physics, outpost, colliders);
         }
         terrain_sync.synchronize_after_edits();
-        BodyDefinition vehicle;
-        vehicle.debug_name = "excavation_rover_chassis";
-        vehicle.motion = BodyMotion::Dynamic;
-        vehicle.layer = CollisionLayer::Vehicle;
-        // One description of the machine, shared with the renderer and the tests
-        // (Aether/Game/Vehicle/ExcavatorSpec.h). Chassis box, mass, suspension
-        // geometry, torque and drivetrain all come from there.
-        vehicle.transform.position =
-            Vec3(kTrench.x - 6.0f,
-                 ground_y(kTrench.x - 6.0f, kTrench.z) + ExcavatorSpec::kAxleDrop() + 0.05f,
-                 kTrench.z);
-        // The collider is the shorter hull box, not the drawn one: see
-        // ExcavatorSpec::kHullHalfExtents. The render mesh below keeps the full
-        // drawn hull, so the machine looks unchanged.
-        vehicle.shape = CollisionShapeDescription::make_box(ExcavatorSpec::kHullHalfExtents);
-        vehicle.mass_override_kg = ExcavatorSpec::kMassKg;
-        vehicle.material.friction = 0.8f;
-        // A four-tonne machine should not be damped like a hatchback: linear
-        // damping 0.25 killed rolling resistance only after the fact, and the 0.9
-        // angular damping made it feel like it was moving through syrup.
-        vehicle.material.linear_damping = 0.06f;
-        vehicle.material.angular_damping = 0.35f;
-        excavator = physics.create_body(vehicle);
-        // The bucket hangs off the chassis on a motorised hinge, with the hinge
-        // axis across the machine so it curls towards itself like a backhoe. The
-        // numbers below are measured against the loaded suspension, and all three
-        // of them matter:
-        //
-        //   height   the chassis origin is the box centre at ~1.1 m, and the
-        //            wheels reach 1.45 m below it, so the hull is already within
-        //            0.2 m of the ground. A bucket hung lower than this starts
-        //            buried, the solver shoves it out and the machine cannot pull
-        //            away; here the hull clears by 0.24 m and the cutting edge
-        //            sits just above the surface until it is curled down.
-        //   forward  the chassis box is 1.6 m deep and the bucket box 0.78 m, so
-        //            anything inside z = 2.38 overlaps the hull and wedges the
-        //            hinge solid - it then cannot move at any torque.
-        //   mass     a heavy bucket on a long arm is a pendulum: it shifts the
-        //            combined centre of mass forward and yaws the machine as it
-        //            accelerates, which was strong enough to mask the steering.
-        DiggingToolMount mount;
-        mount.anchor_body = excavator;
-        // Measured against ExcavatorSpec, same as the hull: the anchor sits just
-        // outside the front face of the chassis box and the bucket hangs a bucket
-        // depth further forward. Overlapping the two collision shapes wedges the
-        // hinge solid at any torque, so these cannot be eyeballed independently of
-        // the box extents - when the hull grew from 1.6 m to 1.6 m half-depth the
-        // old anchor at z=1.45 ended up inside it.
-        mount.local_anchor = ExcavatorArmSpec::kHinge;
-        mount.local_axis = Vec3(1.0f, 0.0f, 0.0f);
-        mount.local_bucket_rest = ExcavatorArmSpec::kBucketRest;
-        bucket = std::make_unique<JoltDiggingTool>(physics, terrain, terrain_sync, mount, 0.5f);
-        // A hinge motor runs continuously in Jolt and reacts against the chassis.
-        // Left driving the bucket at rest it applies a steady yaw torque, which
-        // reads as the machine veering on its own. The real tool holds position
-        // until commanded, so park the motor here; scoop() and dump() wind it.
-        bucket->command_hinge(0.0f, ExcavatorArmSpec::kHingeTorqueNm);
-        excavator_vehicle =
-            std::make_unique<Vehicle>(physics, make_excavator_definition(excavator));
-        tracks = std::make_unique<RoverTerrainInteractor>(terrain);
-        // The blade is created here, not in initialize_scene, because it is a
-        // physics body: it has to exist before the first step, and the renderer
-        // only ever reads its pose back out. Push arms are drawn between the arm
-        // roots and the blade, so the linkage cannot disagree with the simulation.
-        blade = std::make_unique<DozerBlade>(physics, terrain, terrain_sync, excavator,
-                                             physics.get_transform(excavator));
-        // Ground water. The terrain is dry at spawn - rain arrives through the
-        // weather system and the water table sits under the working area - but the
-        // layer exists from the first frame so a trench cut below it fills.
+        machine = std::make_unique<CrawlerExcavator>(
+            physics, terrain, terrain_sync,
+            Vec3(kTrench.x, trench_height + 0.86f, kTrench.z));
+        if (!machine->valid()) {
+            std::fprintf(stderr, "failed to create the Jolt crawler excavator\n");
+            return;
+        }
+        excavator = machine->chassis();
+
         seed_groundwater();
         CharacterDefinition character;
         character.position =
-            Vec3(kTrench.x - 14.0f, ground_y(kTrench.x - 14.0f, kTrench.z) + 1.2f, kTrench.z);
+            Vec3(kTrench.x - 14.0f, ground_y(kTrench.x - 14.0f, kTrench.z) + 1.2f,
+                 kTrench.z);
         character.max_speed = 3.5f;
-        player = std::make_unique<PlayerVehicleInteraction>(physics, character, excavator, 3.5f);
+        player = std::make_unique<PlayerVehicleInteraction>(
+            physics, character, excavator, 3.5f);
         initialize_scene();
     }
 
@@ -427,101 +355,72 @@ struct Challenge {
         // changes; it is registered once here so the draw list does not grow an
         // entry per puddle.
         water_mesh = scene.add_mesh(terrain.build_water_mesh());
-        // The hull is built from the same half extents as the collision box, so
-        // the body you see is the body that collides. The wheels are placed from
-        // ExcavatorSpec too: their offsets used to be z +/- 0.95 here against the
-        // suspension's z +/- 1.15, which is why the wheels were drawn buried.
-        MeshBuilder machine;
-        machine.add_box(ExcavatorSpec::kChassisHalfExtents, Transform{}, kDefaultMaterial,
-                        Vec4(0.24f, 0.45f, 0.56f, 1.0f));
-        // Cab, set back over the rear axle so the machine reads as a machine.
-        machine.add_box(Vec3(0.62f, 0.52f, 0.58f),
-                        Transform{Vec3(0.0f, ExcavatorSpec::kChassisHalfExtents.y + 0.52f, -0.55f)},
-                        kDefaultMaterial, Vec4(0.46f, 0.66f, 0.72f, 1.0f));
-        // Rear counterweight, opposite the bucket.
-        machine.add_box(Vec3(0.86f, 0.34f, 0.30f),
-                        Transform{Vec3(0.0f, 0.10f, -ExcavatorSpec::kChassisHalfExtents.z - 0.28f)},
-                        kDefaultMaterial, Vec4(0.30f, 0.32f, 0.34f, 1.0f));
-        // Orange boom arms reaching forward to the bucket hinge.
-        for (const f32 x : {-0.55f, 0.55f}) {
-            machine.add_box(Vec3(0.13f, 0.13f, 0.62f),
-                            Transform{Vec3(x, 0.12f, ExcavatorSpec::kChassisHalfExtents.z + 0.55f)},
-                            kDefaultMaterial, Vec4(0.82f, 0.58f, 0.18f, 1.0f));
+        MeshBuilder undercarriage;
+        undercarriage.add_box(CrawlerExcavatorSpec::kChassisHalfExtents,
+                              Transform{}, kDefaultMaterial,
+                              Vec4(0.22f, 0.40f, 0.50f, 1.0f));
+        for (const f32 side : {-1.0f, 1.0f}) {
+            const f32 x = side * CrawlerExcavatorSpec::kTrackHalfGauge;
+            undercarriage.add_box(Vec3(0.30f, 0.40f, 1.86f),
+                                  Transform{Vec3(x, -0.22f, 0.0f)},
+                                  kDefaultMaterial, Vec4(0.09f, 0.11f, 0.12f, 1.0f));
+            for (const f32 z : {-1.48f, -0.74f, 0.0f, 0.74f, 1.48f}) {
+                Transform roller;
+                roller.position = Vec3(x, -0.08f, z);
+                roller.rotation = glm::angleAxis(glm::radians(90.0f),
+                                                 Vec3(0.0f, 0.0f, 1.0f));
+                undercarriage.add_cylinder(CrawlerExcavatorSpec::kTrackRollerRadius,
+                                           CrawlerExcavatorSpec::kTrackRollerRadius,
+                                           CrawlerExcavatorSpec::kTrackRollerWidth,
+                                           14, roller, kDefaultMaterial,
+                                           Vec4(0.16f, 0.18f, 0.19f, 1.0f));
+            }
         }
-        const std::array<VehicleWheelConfig, 4> wheels = ExcavatorSpec::wheels();
-        for (const VehicleWheelConfig& wheel_config : wheels) {
-            Transform wheel;
-            wheel.position = wheel_config.attachment;
-            wheel.rotation = glm::angleAxis(glm::radians(90.0f), Vec3(0.0f, 0.0f, 1.0f));
-            machine.add_cylinder(wheel_config.radius, wheel_config.radius, wheel_config.width,
-                                 14, wheel, kDefaultMaterial, Vec4(0.10f, 0.12f, 0.13f, 1.0f));
+        excavator_mesh = scene.add_mesh(undercarriage.build());
+
+        MeshBuilder upper;
+        upper.add_box(CrawlerExcavatorSpec::kUpperHalfExtents, Transform{},
+                      kDefaultMaterial, Vec4(0.28f, 0.47f, 0.55f, 1.0f));
+        upper.add_box(Vec3(0.68f, 0.53f, 0.59f),
+                      Transform{Vec3(0.0f, 0.73f, -0.12f)},
+                      kDefaultMaterial, Vec4(0.52f, 0.70f, 0.73f, 1.0f));
+        upper.add_box(Vec3(0.82f, 0.28f, 0.45f),
+                      Transform{Vec3(0.0f, -0.08f, -0.83f)},
+                      kDefaultMaterial, Vec4(0.25f, 0.28f, 0.30f, 1.0f));
+        upper_mesh = scene.add_mesh(upper.build());
+
+        MeshBuilder boom;
+        boom.add_box(Vec3(CrawlerExcavatorSpec::kBoomHalfThickness,
+                          CrawlerExcavatorSpec::kBoomHalfThickness,
+                          CrawlerExcavatorSpec::kBoomHalfLength),
+                     Transform{}, kDefaultMaterial, Vec4(0.88f, 0.57f, 0.16f, 1.0f));
+        boom.add_box(Vec3(0.075f, 0.075f, 1.05f),
+                     Transform{Vec3(0.0f, -0.19f, -0.15f)},
+                     kDefaultMaterial, Vec4(0.62f, 0.64f, 0.65f, 1.0f));
+        boom_mesh = scene.add_mesh(boom.build());
+
+        MeshBuilder stick;
+        stick.add_box(Vec3(CrawlerExcavatorSpec::kStickHalfThickness,
+                           CrawlerExcavatorSpec::kStickHalfThickness,
+                           CrawlerExcavatorSpec::kStickHalfLength),
+                      Transform{}, kDefaultMaterial, Vec4(0.85f, 0.52f, 0.13f, 1.0f));
+        stick.add_box(Vec3(0.06f, 0.06f, 0.78f),
+                      Transform{Vec3(0.0f, -0.14f, -0.18f)},
+                      kDefaultMaterial, Vec4(0.67f, 0.69f, 0.69f, 1.0f));
+        stick_mesh = scene.add_mesh(stick.build());
+
+        MeshBuilder bucket_builder;
+        bucket_builder.add_box(CrawlerExcavatorSpec::kBucketHalfExtents, Transform{},
+                               kDefaultMaterial, Vec4(0.72f, 0.46f, 0.12f, 1.0f));
+        bucket_builder.add_box(Vec3(0.56f, 0.07f, 0.10f),
+                               Transform{Vec3(0.0f, -0.24f, 0.46f)},
+                               kDefaultMaterial, Vec4(0.34f, 0.35f, 0.37f, 1.0f));
+        for (const f32 x : {-0.34f, 0.0f, 0.34f}) {
+            bucket_builder.add_box(Vec3(0.07f, 0.10f, 0.20f),
+                                   Transform{Vec3(x, -0.29f, 0.52f)},
+                                   kDefaultMaterial, Vec4(0.62f, 0.62f, 0.59f, 1.0f));
         }
-        excavator_mesh = scene.add_mesh(machine.build());
-
-        // The bucket is drawn from the simulated body's pose, so it visibly curls
-        // and drags instead of being welded to the chassis. Sized to match the
-        // collision box the tool creates (0.62 x 0.28 x 0.78 half extents).
-        MeshBuilder scoop;
-        scoop.add_box(ExcavatorArmSpec::kBucketHalfExtents, Transform{}, kDefaultMaterial,
-                      Vec4(0.78f, 0.52f, 0.16f, 1.0f));
-        // A lip along the cutting edge, so the bucket reads as a bucket.
-        scoop.add_box(Vec3(0.62f, 0.07f, 0.10f),
-                      Transform{ExcavatorArmSpec::kLipLocal}, kDefaultMaterial,
-                      Vec4(0.55f, 0.36f, 0.11f, 1.0f));
-        bucket_mesh = scene.add_mesh(scoop.build());
-
-        // A slim arm from the hinge back to the bucket, in bucket-local space. The
-        // bucket is drawn from the simulated hinge pose, so without this it orbits
-        // the hull at the end of nothing and reads as a floating box. The offset is
-        // almost pure -Z, so an axis-aligned box along Z is an honest
-        // approximation and cannot drift out of alignment.
-        MeshBuilder arm;
-        const Vec3 arm_from = ExcavatorArmSpec::kHinge - ExcavatorArmSpec::kBucketRest;
-        arm.add_box(Vec3(0.09f, 0.09f, std::abs(arm_from.z) * 0.5f),
-                    Transform{arm_from * 0.5f}, kDefaultMaterial,
-                    Vec4(0.66f, 0.47f, 0.16f, 1.0f));
-        arm_mesh = scene.add_mesh(arm.build());
-
-        // The dozer blade, drawn from the simulated body's pose like the bucket.
-        // A mouldboard: a wide box with a darker cutting edge along the bottom and
-        // a ribbed back, so it reads as steel rather than a slab at this poly
-        // budget. Sizes come from DozerBladeSpec, which is also the collision box.
-        MeshBuilder dozer;
-        dozer.add_box(DozerBladeSpec::kBladeHalfExtents, Transform{},
-                      kDefaultMaterial, Vec4(0.86f, 0.55f, 0.14f, 1.0f));
-        // Cutting edge: a darker strip along the bottom face, proud of the mouldboard
-        // by a couple of centimetres so it catches its own highlight.
-        dozer.add_box(Vec3(DozerBladeSpec::kBladeHalfExtents.x,
-                           DozerBladeSpec::kBladeHalfExtents.y * 0.18f, 0.06f),
-                      Transform{Vec3(0.0f, -DozerBladeSpec::kBladeHalfExtents.y * 0.9f,
-                                     DozerBladeSpec::kBladeHalfExtents.z + 0.04f)},
-                      kDefaultMaterial, Vec4(0.34f, 0.35f, 0.37f, 1.0f));
-        // Two stiffener ribs on the back, so the blade face is not one flat plane
-        // and the light separates it from the hull behind it.
-        for (const f32 x : {-0.72f, 0.72f}) {
-            dozer.add_box(Vec3(0.09f, DozerBladeSpec::kBladeHalfExtents.y * 0.9f, 0.05f),
-                          Transform{Vec3(x, 0.0f,
-                                         -DozerBladeSpec::kBladeHalfExtents.z - 0.05f)},
-                          kDefaultMaterial, Vec4(0.70f, 0.44f, 0.11f, 1.0f));
-        }
-        blade_mesh = scene.add_mesh(dozer.build());
-
-        // Push arms and the lift rams. Both are unit-length boxes along +Z so the
-        // instance transform can be built from the two endpoints the simulation
-        // reports: root on the hull, blade on the mouldboard. There is no baked
-        // angle to drift out of alignment.
-        {
-            MeshBuilder arms;
-            // A push arm is a deep fabricated girder, not a rod: a thin one at this
-            // length reads as a stick holding the blade out in the air.
-            arms.add_box(Vec3(0.13f, 0.20f, 0.5f), Transform{}, kDefaultMaterial,
-                         Vec4(0.62f, 0.63f, 0.65f, 1.0f));
-            // A trunnion where it meets the blade, so the joint reads as a joint.
-            arms.add_box(Vec3(0.15f, 0.15f, 0.10f),
-                         Transform{Vec3(0.0f, 0.0f, 0.5f)}, kDefaultMaterial,
-                         Vec4(0.30f, 0.31f, 0.33f, 1.0f));
-            push_arm_mesh = scene.add_mesh(arms.build());
-        }
+        bucket_mesh = scene.add_mesh(bucket_builder.build());
 
         MeshBuilder person;
         const Vec4 suit(0.72f, 0.62f, 0.44f, 1.0f);
@@ -610,7 +509,7 @@ struct Challenge {
                 const RaycastHit obstacle = physics.raycast_all(
                     ray, ray_length,
                     in_vehicle() ? excavator : kInvalidBodyId,
-                    bucket && bucket->valid() ? bucket->bucket_body() : kInvalidBodyId);
+                    machine && machine->valid() ? machine->bucket_body() : kInvalidBodyId);
                 if (obstacle.hit)
                     camera.position = obstacle.position + obstacle.normal * 0.25f;
             }
@@ -632,58 +531,20 @@ struct Challenge {
 
     std::vector<SceneInstance> scene_instances(bool first_person) const {
         std::vector<SceneInstance> instances;
-        if (excavator_mesh != kInvalidMesh && !(in_vehicle() && first_person)) {
-            SceneInstance vehicle;
-            vehicle.mesh = excavator_mesh;
-            vehicle.transform = physics.get_transform(excavator);
-            instances.push_back(vehicle);
-        }
-        if (bucket && bucket->valid() && bucket_mesh != kInvalidMesh) {
-            const Transform bucket_pose = bucket->bucket_transform();
-            SceneInstance scoop;
-            scoop.mesh = bucket_mesh;
-            scoop.transform = bucket_pose;
-            instances.push_back(scoop);
-            // Same pose: the arm is a rigid extension of the bucket back to the
-            // hinge, so it follows the curl exactly.
-            if (arm_mesh != kInvalidMesh) {
-                SceneInstance arm;
-                arm.mesh = arm_mesh;
-                arm.transform = bucket_pose;
-                instances.push_back(arm);
-            }
-        }
-        if (blade && blade->valid()) {
-            if (blade_mesh != kInvalidMesh) {
-                SceneInstance dozer;
-                dozer.mesh = blade_mesh;
-                dozer.transform = blade->blade_transform();
-                instances.push_back(dozer);
-            }
-            if (push_arm_mesh != kInvalidMesh) {
-                // One box per side, stretched and aimed from the hull root to the
-                // back of the blade. Both endpoints come from the simulation, so
-                // the arm is drawn exactly where the linkage is.
-                const Transform blade_pose = blade->blade_transform();
-                for (u32 side = 0; side < 2; ++side) {
-                    const Vec3 from = blade->arm_root(side);
-                    const Vec3 to = blade_pose.transform_point(
-                        Vec3(side == 0 ? -DozerBladeSpec::kArmHalfTrack
-                                       : DozerBladeSpec::kArmHalfTrack,
-                             0.0f, -DozerBladeSpec::kBladeHalfExtents.z));
-                    const Vec3 delta = to - from;
-                    const f32 length = glm::length(delta);
-                    if (length < 1e-4f) continue;
-                    SceneInstance arm;
-                    arm.mesh = push_arm_mesh;
-                    arm.transform.position = from + delta * 0.5f;
-                    arm.transform.rotation =
-                        glm::rotation(Vec3(0.0f, 0.0f, 1.0f), delta / length);
-                    // The unit box is 1 m long; scale Z to the actual span.
-                    arm.transform.scale = Vec3(1.0f, 1.0f, length);
-                    instances.push_back(arm);
-                }
-            }
+        if (machine && machine->valid()) {
+            const bool show_machine = !(in_vehicle() && first_person);
+            const auto add_machine_part = [&](MeshHandle mesh, BodyId body) {
+                if (!show_machine || mesh == kInvalidMesh || body == kInvalidBodyId) return;
+                SceneInstance part;
+                part.mesh = mesh;
+                part.transform = physics.get_transform(body);
+                instances.push_back(part);
+            };
+            add_machine_part(excavator_mesh, machine->chassis());
+            add_machine_part(upper_mesh, machine->upper_body());
+            add_machine_part(boom_mesh, machine->boom_body());
+            add_machine_part(stick_mesh, machine->stick_body());
+            add_machine_part(bucket_mesh, machine->bucket_body());
         }
         if (!in_vehicle() && !first_person && person_mesh != kInvalidMesh) {
             SceneInstance human;
@@ -747,77 +608,40 @@ struct Challenge {
     Vec3 player_position() const { return player->character_state().position; }
     bool in_vehicle() const { return player->mode() == PlayerControlMode::Vehicle; }
 
-    /// Fill of the bucket, 0..1. The HUD shows this because the whole scoop now
-    /// depends on the bucket's own payload instead of a global counter.
     f32 bucket_fill() const {
-        if (!bucket || !bucket->valid()) return 0.0f;
-        return std::clamp(bucket->payload().current_fill_volume / 0.5f, 0.0f, 1.0f);
+        return machine && machine->valid() ? machine->bucket_fill_ratio() : 0.0f;
     }
 
-    /// True when the bucket edge is in the soil, i.e. dragging it would cut.
     bool bucket_in_soil() const {
-        if (!bucket || !bucket->valid()) return false;
-        const Vec3 edge = bucket->cutting_edge_position();
-        return terrain.contains(edge.x, edge.z) &&
-               edge.y <= terrain.height_at_world(edge.x, edge.z) + 0.12f;
+        return machine && machine->valid() && machine->bucket_in_soil();
     }
 
-    /// SPACE: curl the bucket in and let the cutting edge bite as the machine
-    /// moves. Soil only leaves the ground while the edge is actually in it.
     void scoop() {
-        if (!in_vehicle() || !bucket || !bucket->valid()) return;
-        // Enough torque to raise the bucket's own weight and bite: at 1 m of
-        // leverage a 55 kg bucket needs ~540 N*m just to hold itself up.
-        bucket->command_hinge(-1.3f, ExcavatorArmSpec::kHingeTorqueNm);
+        if (!in_vehicle() || !machine || !machine->valid()) return;
         scooping = true;
+        machine->set_scoop_active(true);
     }
 
-    /// Releasing the scoop key stops driving the hinge, so the bucket holds.
-    void stop_scooping() { scooping = false; }
-
-    /// Q: roll the bucket out so the payload tips over the edge and falls.
-    void dump() {
-        if (!in_vehicle() || !bucket || !bucket->valid()) return;
-        // Only worth doing near the dump zone, which is what makes the run a
-        // delivery rather than a shovel-anywhere sandbox.
-        const Vec3 position = vehicle_position();
-        if (glm::distance(Vec2(position.x, position.z), Vec2(kDumpZone.x, kDumpZone.z)) > 8.0f)
-            return;
-        bucket->command_hinge(1.3f, ExcavatorArmSpec::kHingeTorqueNm);
+    void stop_scooping() {
         scooping = false;
+        if (machine) machine->set_scoop_active(false);
     }
 
-    /// Curl beyond which the bucket would tip its load back out over its own lip.
-    ///
-    /// The tool spills once the hinge passes the soil's angle of repose while the
-    /// scoop is not cutting. Holding SPACE used to drive the curl straight through
-    /// that angle, so a full bucket emptied itself mid-lift and the machine could
-    /// not carry anything to the dump zone. Stopping the curl at a working angle
-    /// keeps the load where physics put it.
-    static constexpr f32 kMaxScoopCurl = 0.80f;
+    void dump() {
+        if (!in_vehicle() || !machine || !machine->valid()) return;
+        const Vec3 position = vehicle_position();
+        if (glm::distance(Vec2(position.x, position.z),
+                          Vec2(kDumpZone.x, kDumpZone.z)) > 8.0f) return;
+        scooping = false;
+        machine->set_scoop_active(false);
+        machine->request_dump(Vec3(kDumpZone.x, trench_height, kDumpZone.z));
+    }
 
-    /// Called every fixed step. Advances the bucket, applies the cut when the
-    /// hinge is being driven, and accounts for soil that leaves the bucket.
-    void update_bucket(f32 dt) {
-        if (!bucket || !bucket->valid()) return;
-        const bool cutting = scooping && bucket_in_soil();
-        if (scooping) {
-            // Only drive the hinge while there is room to curl; past this the
-            // bucket holds its position and keeps its payload.
-            const f32 curl = bucket->hinge_angle();
-            if (curl <= -kMaxScoopCurl) bucket->command_hinge(0.0f, ExcavatorArmSpec::kHingeTorqueNm);
-            else bucket->command_hinge(-1.3f, ExcavatorArmSpec::kHingeTorqueNm);
-        }
-        const ExcavationStepResult step = bucket->update(dt, cutting);
-        excavated += step.excavated_volume;
-        deposited += step.volume_settled;
-        completed = deposited >= kTargetVolume;
-        // Remember where soil was disturbed. Slumping is applied around this point
-        // on a slow cadence rather than as a second full-map pass: a fresh cut or a
-        // dumped heap is the only place a slope can exceed the material's repose
-        // angle, so settling anywhere else is wasted work.
-        if (step.excavated_volume > 0.0f) mark_disturbed(bucket->cutting_edge_position());
-        else if (step.volume_settled > 0.0f) mark_disturbed(bucket->bucket_transform().position);
+    ExcavatorHydraulicControls arm_controls{};
+
+    void set_arm_controls(const ExcavatorHydraulicControls& controls) {
+        arm_controls = controls;
+        if (machine) machine->set_hydraulic_controls(arm_controls);
     }
 
     /// Where soil was last cut or deposited, and whether anything is settling.
@@ -923,43 +747,6 @@ struct Challenge {
 
     /// [ and ] move the blade. Both are held, not toggled: the hydraulics are
     /// slow, and watching the blade sink into the ground is the point.
-    f32 blade_direction = 0.0f;
-    /// G toggles grade float.
-    bool blade_float_toggle = false;
-
-    /// Drives the blade and feeds its soil resistance back into the machine.
-    void update_blade(f32 dt) {
-        if (!blade || !blade->valid()) return;
-        if (in_vehicle() && blade_direction != 0.0f) blade->command_lift(blade_direction, dt);
-        if (blade_float_toggle) {
-            blade->set_float(!blade->floating());
-            blade_float_toggle = false;
-        }
-        // The chassis pose the blade rides on. Passed in, not read back, so the
-        // blade cannot lag the machine by a substep and show daylight between the
-        // push arms and the hull.
-        const Transform chassis = physics.get_transform(excavator);
-        const Vec3 velocity = physics.get_linear_velocity(excavator);
-        const Vec3 forward = glm::normalize(chassis.rotation * Vec3(0.0f, 0.0f, 1.0f));
-        const f32 ground_speed = glm::dot(velocity, forward);
-        blade_state = blade->update(dt, chassis, ground_speed);
-        if (!blade_state.in_soil) return;
-        // Push resistance against velocity, applied at the blade so a deep cut also
-        // lifts the nose: that is what makes the machine labour instead of sliding.
-        // The force accumulator is cleared every step, so this is applied per tick.
-        if (blade_state.resistance_newtons > 0.0f) {
-            physics.apply_force(excavator, forward * -blade_state.resistance_newtons);
-            const Vec3 lever = blade->blade_transform().position - chassis.position;
-            physics.apply_torque(excavator,
-                                 glm::cross(lever, forward * -blade_state.resistance_newtons));
-        }
-        // Whatever comes over the blade counts as moved soil, so the challenge
-        // cannot be completed by bulldozing and the HUD does not lie about it.
-        excavated += blade_state.cut_volume;
-        deposited += blade_state.deposit_volume;
-        if (blade_state.cut_volume > 0.0f) mark_disturbed(blade->blade_transform().position);
-    }
-
     /// Everything the audio bed needs, read once per frame.
     ///
     /// Returns the engine load, the surface under the machine and how hard it is
@@ -979,13 +766,10 @@ struct Challenge {
         if (in_vehicle()) {
             const Vec3 velocity = physics.get_linear_velocity(excavator);
             const f32 speed = glm::length(velocity);
-            // Load is not just speed: the blade and the bucket both count, because
-            // both are the engine doing work. A machine crawling while cutting is
-            // "loaded" and idling at full speed is not.
-            const f32 working = std::clamp(
-                (blade_state.in_soil ? 0.55f : 0.0f) + (scooping ? 0.45f : 0.0f) +
-                    blade_state.resistance_newtons / 18000.0f,
-                0.0f, 1.0f);
+            const f32 working = machine
+                ? std::clamp(machine->hydraulic_load() +
+                             (machine->bucket_in_soil() ? 0.25f : 0.0f), 0.0f, 1.0f)
+                : 0.0f;
             feed.engine_load = std::clamp(0.15f + speed / 9.0f * 0.45f + working * 0.55f,
                                           0.0f, 1.0f);
             feed.surface_intensity = std::clamp(speed / 6.0f, 0.0f, 1.0f);
@@ -1069,48 +853,43 @@ struct Challenge {
 
     void update(const Vec3& desired_velocity, const ViewAngles& view, float dt) {
         if (in_vehicle()) {
-            // Screen-relative driving, not world- or chassis-relative.
-            //
-            // WASD used to be interpreted against the chassis' own heading, so D
-            // meant "turn the machine right" no matter where the camera was
-            // pointing. With a mouse the player expects the opposite: the camera
-            // is the aim, W goes where they are looking, and A/D steer the machine
-            // towards that aim. Interpreting the stick against the chassis also
-            // made the machine feel stuck, because every input only re-aimed it.
             const Transform chassis = physics.get_transform(excavator);
             const Vec3 heading = glm::normalize(chassis.rotation * Vec3(0.0f, 0.0f, 1.0f));
             const SteeringHint hint = drive_towards(desired_velocity, heading, view.right());
-            VehicleControls controls;
+            TrackedVehicleControls controls;
             controls.throttle = hint.throttle;
             controls.steering = hint.steering;
             controls.brake = hint.brake;
-            excavator_vehicle->set_controls(controls);
+            machine->set_drive_controls(controls);
+            machine->set_hydraulic_controls(arm_controls);
         } else {
             player->move_on_foot(desired_velocity * on_foot_speed, dt);
+            scooping = false;
+            if (machine) machine->set_scoop_active(false);
         }
-        if (!in_vehicle()) scooping = false;
+        if (machine && machine->valid()) machine->before_physics_step(dt);
         physics.step();
-        if (in_vehicle() && tracks) {
-            const RoverTerrainUpdate wheeled = tracks->update(*excavator_vehicle, dt);
-            track_segments += wheeled.track_segments;
+        if (machine && machine->valid()) {
+            const CrawlerExcavatorStep machine_step = machine->after_physics_step(dt);
+            track_segments += machine_step.track_segments;
+            excavated += machine_step.excavated_volume_m3;
+            deposited += machine_step.deposited_volume_m3;
+            completed = deposited >= kTargetVolume;
+            if (machine_step.excavated_volume_m3 > 0.0f)
+                mark_disturbed(machine->cutting_edge_position());
+            else if (machine_step.deposited_volume_m3 > 0.0f)
+                mark_disturbed(machine->bucket_transform().position);
+            if (!in_vehicle()) machine->reset_track_history();
         }
-        if (!in_vehicle() && tracks) tracks->reset();
-        update_bucket(dt);
-        update_blade(dt);
-        // Weather drives solar output, solar output drives the battery, and the
-        // battery state is what the outpost's lights read. This is the same chain
-        // the offline world runs; skipping it left the settlement a static prop.
         weather.update(dt);
         outpost.power.set_solar_efficiency(weather.solar_efficiency());
         outpost.power.update(dt);
         power_stats = outpost.power.stats();
         battery_joules = power_stats.total_stored_joules;
-        // Settle freshly disturbed soil, then re-mesh whatever changed. Without the
-        // re-mesh the cut was simulated but never redrawn: the hole only appeared
-        // after a restart, so digging looked like it did nothing.
         update_water(dt);
         update_slump();
         refresh_scene_terrain();
+    }
     }
 };
 
@@ -1159,7 +938,7 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     SDL_RenderDebugText(window_renderer, 28.0f, 8.0f, "CUT / LOAD");
     SDL_RenderDebugText(window_renderer, 265.0f, 8.0f, "DELIVERED");
     SDL_RenderDebugText(window_renderer, 28.0f, 68.0f, challenge.in_vehicle()
-        ? "EXCAVATOR: WASD drive | SPACE scoop | Q dump | E exit | C camera"
+        ? "CRAWLER: WASD drive | SPACE dig | Q dump | I/K boom | J/L stick | U/O bucket | Z/X swing | E exit"
         : (challenge.player->can_enter()
             ? "ON FOOT: WASD move | E ENTER EXCAVATOR | C camera"
             : "ON FOOT: WASD move | Walk to the excavator | C camera"));
@@ -1798,7 +1577,6 @@ int main(int argc, char** argv) {
                 else if (key == settings.scoop) challenge->scoop();
                 else if (key == settings.dump) challenge->dump();
                 else if (key == settings.camera) first_person = !first_person;
-                else if (key == settings.blade_float) challenge->blade_float_toggle = true;
             } else if (screen == AppScreen::Paused && key == settings.pause) {
                 screen = AppScreen::Playing;
             } else if (screen == AppScreen::Options && key == SDL_SCANCODE_ESCAPE) {
@@ -1815,11 +1593,16 @@ int main(int argc, char** argv) {
         previous = now;
         if (screen == AppScreen::Playing && challenge != nullptr) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
-            // Blade controls are level-triggered, not edge-triggered, so they are
-            // read from the key state rather than from the event queue: holding ]
-            // raises the blade continuously instead of one step per key repeat.
-            challenge->blade_direction = (keys[settings.blade_up] ? 1.0f : 0.0f) -
-                                         (keys[settings.blade_down] ? 1.0f : 0.0f);
+            ExcavatorHydraulicControls arm;
+            arm.boom = (keys[SDL_SCANCODE_I] ? 1.0f : 0.0f) -
+                       (keys[SDL_SCANCODE_K] ? 1.0f : 0.0f);
+            arm.stick = (keys[SDL_SCANCODE_J] ? 1.0f : 0.0f) -
+                        (keys[SDL_SCANCODE_L] ? 1.0f : 0.0f);
+            arm.bucket = (keys[SDL_SCANCODE_O] ? 1.0f : 0.0f) -
+                         (keys[SDL_SCANCODE_U] ? 1.0f : 0.0f);
+            arm.swing = (keys[SDL_SCANCODE_X] ? 1.0f : 0.0f) -
+                        (keys[SDL_SCANCODE_Z] ? 1.0f : 0.0f);
+            challenge->set_arm_controls(arm);
             MoveInput input;
             input.lateral = (keys[settings.right] ? 1.0f : 0.0f) -
                             (keys[settings.left] ? 1.0f : 0.0f);
