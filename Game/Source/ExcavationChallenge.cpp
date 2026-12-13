@@ -555,7 +555,7 @@ struct Challenge {
         // like nor a useful thing to simulate: the water that matters is the water
         // the machine digs into.
         const f32 table = trench_height - 1.6f;
-        const Vec3 centre(kTrench.x + 8.0f, 0.0f, kTrench.z);
+        const Vec3 centre = sandbox_spawn + Vec3(8.0f, 0.0f, 0.0f);
         // Fill every local minimum that sits below the table. Water put on high
         // ground would just run off on the first pass, at the cost of a full-field
         // pass for nothing.
