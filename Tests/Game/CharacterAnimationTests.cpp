@@ -54,6 +54,42 @@ TEST_CASE("Procedural character rig keeps articulated body visible in first pers
     scene.shutdown();
 }
 
+TEST_CASE("Character rig animation responds to locomotion, look direction, and airborne state", "[game][character][animation]") {
+    PhysicsWorld physics;
+    SceneRenderer scene;
+    RenderSettings settings;
+    settings.width = 32;
+    settings.height = 32;
+    std::string error;
+    REQUIRE(scene.initialize(settings, &error));
+    CharacterRig rig;
+    REQUIRE(rig.initialize(scene));
+
+    CharacterState state;
+    state.position = Vec3(0.0f, 0.9f, 0.0f);
+    state.grounded = true;
+    rig.update(physics, state, 0.0f, 0.0f, 1.0f / 60.0f);
+    std::vector<SceneInstance> still;
+    rig.append_instances(still, false);
+
+    state.velocity = Vec3(2.0f, 0.0f, 0.0f);
+    rig.update(physics, state, 0.0f, 0.0f, 0.1f);
+    std::vector<SceneInstance> walking;
+    rig.append_instances(walking, false);
+    CHECK(glm::length(walking[3].transform.position - still[3].transform.position) > 0.05f);
+
+    state.velocity = Vec3(0.0f);
+    state.grounded = false;
+    rig.update(physics, state, 1.0f, 0.4f, 1.0f / 60.0f);
+    std::vector<SceneInstance> airborne;
+    rig.append_instances(airborne, false);
+    const Vec3 still_head_forward = still[2].transform.rotation * Vec3(0.0f, 0.0f, 1.0f);
+    const Vec3 looking_head_forward = airborne[2].transform.rotation * Vec3(0.0f, 0.0f, 1.0f);
+    CHECK(glm::dot(still_head_forward, looking_head_forward) < 0.95f);
+    CHECK(airborne[11].transform.position.y > still[11].transform.position.y + 0.05f);
+    scene.shutdown();
+}
+
 TEST_CASE("Character rig places boots on sloped ground and raises them in air", "[game][character][animation]") {
     PhysicsWorld physics;
     BodyDefinition ramp;
