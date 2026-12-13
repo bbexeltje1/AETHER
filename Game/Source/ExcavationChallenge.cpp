@@ -1,8 +1,4 @@
-#include <Aether/Game/Environment/WorldSimulation.h>
 #include <Aether/Game/Vehicle/CrawlerExcavator.h>
-#include <Aether/Game/Outpost/OutpostBuilder.h>
-#include <Aether/Game/Outpost/OutpostColliders.h>
-#include <Aether/Game/Outpost/OutpostView.h>
 #include <Aether/Game/Terrain/Terrain.h>
 #include <Aether/Game/Terrain/TerrainPhysicsSync.h>
 #include <Aether/Game/Character/PlayerVehicleInteraction.h>
@@ -39,15 +35,8 @@ constexpr int kHeight = 760;
 constexpr float kScale = 8.0f;
 constexpr float kTargetVolume = 0.35f;
 constexpr Vec3 kTrench(40.0f, 0.0f, 43.0f);
-constexpr Vec3 kDumpZone(54.0f, 0.0f, 43.0f);
-/// The settlement the soil is being cut for. Kept a drive away from the trench so
-/// the map reads as a place rather than a sandbox.
-/// The outpost sits on the same axis as the trench and the dump pad, due east of
-/// the spawn. Everything the player needs to see on the first frame - the machine,
-/// the drop zone and the settlement - is then in a single line ahead of them.
-constexpr Vec3 kOutpost(76.0f, 0.0f, 43.0f);
 
-enum class AppScreen { MainMenu, Playing, Paused, Options };
+ { MainMenu, Playing, Paused, Options };
 enum class OptionsTab { Graphics, Audio, Controls };
 enum class RebindAction { None, Forward, Backward, Left, Right, Interact, Scoop, Dump, Pause, Camera };
 
@@ -177,23 +166,8 @@ struct Challenge {
     /// Sand the machine is standing in, for the HUD: "wet" changes both the tint
     /// under the wheels and the traction.
     bool on_wet_ground = false;
-    /// The outpost the player is digging for. Without it the world was an empty
-    /// plane with two objects on it, which is why the playable game looked so
-    /// much worse than the offline render of the same terrain.
-    Outpost outpost;
-    OutpostView outpost_view;
-    /// Static bodies generated from the outpost's authored PropCollision data.
-    /// Kept so the checks can report how many structures are solid.
-    OutpostColliderReport outpost_colliders;
-    /// Weather, and the outpost's power network. Both existed and neither was
-    /// stepped by the playable game: the offline world ran them, the game did not,
-    /// so the settlement was scenery with no simulation behind it.
-    WorldSimulation weather;
-    ElectricalStats power_stats{};
-    f32 battery_joules = 0.0f;
-    /// Persistent track deformation is owned by CrawlerExcavator.
-    MeshHandle dump_zone_mesh = kInvalidMesh;
-    /// Walking speed on foot, matched to CharacterDefinition::max_speed.
+    Vec3 sandbox_spawn{0.0f};
+
     static constexpr f32 on_foot_speed = 3.5f;
     /// True while SPACE is held, i.e. while the bucket is being curled in.
     bool scooping = false;
@@ -223,77 +197,14 @@ struct Challenge {
           terrain_sync(terrain, physics),
           scene_width(std::max(64, render_width)), scene_height(std::max(64, render_height)) {
         terrain.generate_procedural();
-        // The working area is levelled rather than assumed flat. With generated
-        // hills a hard-coded y = 0 put the excavator inside a slope and the
-        // player underground, and a flat trench cut at the wrong height would
-        // either float above the hills or be buried in them.
-        // Only the working strip is levelled, and it is blended outwards afterwards.
-        // Flattening a large rectangle leaves a squared-off shelf whose edge reads
-        // as a bright straight line across the terrain - it looked like a rendering
-        // fault. A narrow pad plus a wide smoothing pass reads as a graded yard.
-        //
-        // The flatten is *graded*, not hard-edged. A hard-edged pad is a cliff: the
-        // generated hills stand several metres above the pad height 0.5 m outside
-        // the rectangle, and smoothing cannot remove a cliff it can only diffuse
-        // (forty passes still left 52 degrees). The excavator drives along the pad,
-        // meets that wall with the chassis box, and because a wheeled vehicle
-        // resolved against a vertical face trades forward momentum for vertical, it
-        // ramps the cliff and launches - the machine "jumping around" while the
-        // driver is holding forward. The shoulder ramps out over 12 m, which is a
-        // grade a dozer can climb.
-        trench_height = terrain.flatten_area(Vec3(kTrench.x, 0.0f, kTrench.z), 16.0f, 11.0f,
-                                             terrain.height_at_world(kTrench.x, kTrench.z),
-                                             kPadBlend);
-        terrain.flatten_area(Vec3(kDumpZone.x, 0.0f, kDumpZone.z), 3.5f, 4.0f, trench_height,
-                             kPadBlend);
-        // The dump zone has to be reachable and visible from the trench: drop it
-        // onto the same level so the run is a drive, not a climb.
-        for (u32 pass = 0; pass < 4; ++pass) {
-            terrain.smooth_area(Vec3(kTrench.x, 0.0f, kTrench.z), 34.0f, 0.55f);
-        }
-
-        // An outpost gives the world scale and a reason for the trench: this is
-        // the settlement the soil is being cut for. It sits on its own levelled
-        // pad, away from the working area, so the drive between them is the
-        // interesting part of the map.
-        OutpostLayoutSettings layout;
-        layout.pad_center = Vec3(kOutpost.x, 0.0f, kOutpost.z);
-        layout.pad_height = terrain.height_at_world(kOutpost.x, kOutpost.z);
-        // The pad must not touch the trench. When the two levelled areas overlapped,
-        // the second flatten cut a 2 m cliff straight through the working area and
-        // the boundary showed up as a black scar across the map.
-        terrain.flatten_area(layout.pad_center, 16.0f, 16.0f, layout.pad_height, kPadBlend);
-        for (u32 pass = 0; pass < 4; ++pass) {
-            terrain.smooth_area(layout.pad_center, 36.0f, 0.55f);
-        }
-        terrain.flatten_area(layout.pad_center, 13.0f, 13.0f, layout.pad_height);
-        layout.pad_height = terrain.height_at_world(kOutpost.x, kOutpost.z);
-        // Scattered props stand on the real ground. Without this the rock and debris
-        // ring (which reaches 34 m out, past the levelled pad) was placed at pad
-        // height and half of it floated above the dunes.
-        layout.ground_height = [](f32 x, f32 z, void* user) {
-            return static_cast<Terrain*>(user)->height_at_world(x, z);
-        };
-        layout.ground_height_user = &terrain;
-        outpost = build_outpost(layout);
-        // Give the settlement real collision before anything is spawned into it.
-        //
-        // PropCollision was authored and validated all along, but the only code
-        // that ever read it drew a debug wireframe in the offline renderer; the
-        // playable game created exactly one body (the excavator below), so every
-        // building, the landing pad and the scattered crates and rocks were camera
-        // geometry you drove and walked straight through. Static bodies cost no
-        // per-step work and are what makes the outpost a place rather than a
-        // backdrop.
-        {
-            OutpostColliderSettings colliders;
-            colliders.spawn_point = Vec3(kTrench.x - 14.0f, 0.0f, kTrench.z);
-            outpost_colliders = create_outpost_colliders(physics, outpost, colliders);
-        }
+        // Keep the natural generated terrain. Spawn at the selected working location
+        // without outpost pads, roads, delivery markers, or static structure colliders.
+        trench_height = terrain.height_at_world(kTrench.x, kTrench.z);
+        sandbox_spawn = Vec3(kTrench.x, trench_height, kTrench.z);
         terrain_sync.synchronize_after_edits();
         machine = std::make_unique<CrawlerExcavator>(
             physics, terrain, terrain_sync,
-            Vec3(kTrench.x, trench_height + 0.80f, kTrench.z));
+            sandbox_spawn + Vec3(0.0f, 0.80f, 0.0f));
         if (!machine->valid()) {
             std::fprintf(stderr, "failed to create the Jolt crawler excavator\n");
             return;
@@ -302,9 +213,9 @@ struct Challenge {
 
         seed_groundwater();
         CharacterDefinition character;
-        character.position =
-            Vec3(kTrench.x - 14.0f, ground_y(kTrench.x - 14.0f, kTrench.z) + 1.2f,
-                 kTrench.z);
+        const f32 player_x = std::max(1.0f, sandbox_spawn.x - 6.0f);
+        character.position = Vec3(player_x, ground_y(player_x, sandbox_spawn.z) + 1.2f,
+                                  sandbox_spawn.z);
         character.max_speed = 3.5f;
         player = std::make_unique<PlayerVehicleInteraction>(
             physics, character, excavator, 3.5f);
