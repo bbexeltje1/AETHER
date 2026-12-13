@@ -109,6 +109,16 @@ TEST_CASE("Virtual character supports sprint, jump, and render interpolation", "
     CHECK(world.get_interpolated_character_position(character,
           std::numeric_limits<f32>::infinity()).x == Approx(start.x));
     CHECK(world.get_character_state(character).velocity.x <= Approx(5.0f));
+    CharacterMovementInput huge_sprint;
+    huge_sprint.desired_horizontal_velocity = Vec3(std::numeric_limits<f32>::max(), 0.0f,
+                                                   std::numeric_limits<f32>::max());
+    huge_sprint.sprint = true;
+    REQUIRE(world.move_character(character, huge_sprint, world.fixed_timestep()));
+    world.step();
+    const CharacterState bounded = world.get_character_state(character);
+    CHECK(is_finite(bounded.velocity));
+    CHECK(glm::length(Vec2(bounded.velocity.x, bounded.velocity.z)) > 0.1f);
+    CHECK(glm::length(Vec2(bounded.velocity.x, bounded.velocity.z)) <= 5.0f);
 
     CharacterMovementInput jump;
     jump.jump = true;

@@ -569,8 +569,10 @@ bool PhysicsWorld::move_character(CharacterId id, const CharacterMovementInput& 
     Vec3 desired = input.desired_horizontal_velocity;
     desired.y = 0.0f;
     const f32 speed_limit = input.sprint ? state.sprint_speed : state.max_speed;
-    const f32 speed = glm::length(desired);
-    if (speed > speed_limit && speed > 1e-5f) desired *= speed_limit / speed;
+    const f64 desired_speed = std::sqrt(static_cast<f64>(desired.x) * desired.x +
+                                        static_cast<f64>(desired.z) * desired.z);
+    if (desired_speed > static_cast<f64>(speed_limit) && desired_speed > 1e-5)
+        desired *= static_cast<f32>(static_cast<f64>(speed_limit) / desired_speed);
 
     JPH::Vec3 velocity = character.GetLinearVelocity();
     const bool grounded = character.GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
