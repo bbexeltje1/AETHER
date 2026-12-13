@@ -135,3 +135,105 @@ TEST_CASE("Crawler excavator bucket cuts terrain and transfers soil into its pay
     CHECK(result.bucket_fill_m3 > 0.0f);
     CHECK(height_after < height_before);
 }
+
+
+TEST_CASE("crawler differential steering pivots the chassis on A and D input",
+          "[game][excavator][tracked][controls]") {
+    PhysicsWorldSettings world_settings;
+    world_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    world_settings.fixed_timestep = 1.0f / 60.0f;
+    PhysicsWorld physics(world_settings);
+
+    TerrainSettings terrain_settings;
+    terrain_settings.chunk_resolution = 16;
+    terrain_settings.chunk_count_x = 4;
+    terrain_settings.chunk_count_z = 4;
+    terrain_settings.cell_size = 1.0f;
+    terrain_settings.height_scale = 0.0f;
+    Terrain terrain(terrain_settings);
+    terrain.generate_procedural();
+    TerrainPhysicsSync terrain_sync(terrain, physics);
+
+    const f32 x = terrain.settings().world_size_x() * 0.5f;
+    const f32 z = terrain.settings().world_size_z() * 0.5f;
+    const f32 ground = terrain.height_at_world(x, z);
+    CrawlerExcavator machine(physics, terrain, terrain_sync,
+                             Vec3(x, ground + 0.80f, z));
+    REQUIRE(machine.valid());
+
+    constexpr f32 dt = 1.0f / 60.0f;
+    for (u32 step = 0; step < 180; ++step) {
+        machine.before_physics_step(dt);
+        physics.step();
+        machine.after_physics_step(dt);
+    }
+
+    const Vec3 forward_before =
+        physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
+    machine.set_drive_controls(TrackedVehicleControls{0.0f, 0.9f, 0.0f});
+    for (u32 step = 0; step < 150; ++step) {
+        machine.before_physics_step(dt);
+        physics.step();
+        machine.after_physics_step(dt);
+    }
+    const Vec3 forward_after =
+        physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
+    CHECK(glm::length(Vec2(forward_after.x - forward_before.x,
+                           forward_after.z - forward_before.z)) > 0.05f);
+}
+
+TEST_CASE("a loaded bucket can move upward out of soil and emits visible soil clumps",
+          "[game][excavator][digging][recovery]") {
+    PhysicsWorldSettings world_settings;
+    world_settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    world_settings.fixed_timestep = 1.0f / 60.0f;
+    PhysicsWorld physics(world_settings);
+
+    TerrainSettings terrain_settings;
+    terrain_settings.chunk_resolution = 16;
+    terrain_settings.chunk_count_x = 4;
+    terrain_settings.chunk_count_z = 4;
+    terrain_settings.cell_size = 1.0f;
+    terrain_settings.height_scale = 0.0f;
+    Terrain terrain(terrain_settings);
+    terrain.generate_procedural();
+    TerrainPhysicsSync terrain_sync(terrain, physics);
+
+    const f32 x = terrain.settings().world_size_x() * 0.5f;
+    const f32 z = terrain.settings().world_size_z() * 0.5f;
+    const f32 ground = terrain.height_at_world(x, z);
+    CrawlerExcavator machine(physics, terrain, terrain_sync,
+                             Vec3(x, ground + 0.80f, z));
+    REQUIRE(machine.valid());
+
+    Transform bucket = machine.bucket_transform();
+    constexpr Vec3 tooth_local(0.0f, -0.29f, 0.52f);
+    const Vec3 target_tooth(x, ground - 0.05f, z);
+    bucket.position = target_tooth - bucket.rotation * tooth_local;
+    physics.reset_transform(machine.bucket_body(), bucket);
+    physics.set_linear_velocity(machine.bucket_body(), Vec3(0.0f, -1.0f, 0.0f));
+    machine.set_scoop_active(true);
+
+    constexpr f32 dt = 1.0f / 60.0f;
+    CrawlerExcavatorStep cut;
+    for (u32 step = 0; step < 140; ++step) {
+        cut = machine.after_physics_step(dt);
+    }
+    CHECK(machine.bucket_fill_ratio() > 0.85f);
+    CHECK(machine.loose_soil_clump_count() > 0);
+    CHECK(machine.loose_soil_clump_transforms().size() ==
+          machine.loose_soil_clump_count());
+
+    // Command a linkage movement, then give the tooth upward velocity. The soil
+    // adapter must not apply the old whole-velocity impulse against extraction.
+    machine.set_scoop_active(false);
+    ExcavatorHydraulicControls controls;
+    controls.stick = 1.0f;
+    machine.set_hydraulic_controls(controls);
+    for (u32 step = 0; step < 8; ++step) machine.before_physics_step(dt);
+    physics.set_linear_velocity(machine.bucket_body(), Vec3(0.0f, 1.0f, 0.0f));
+    const Vec3 velocity_before = physics.get_linear_velocity(machine.bucket_body());
+    machine.after_physics_step(dt);
+    const Vec3 velocity_after = physics.get_linear_velocity(machine.bucket_body());
+    CHECK(velocity_after.y >= velocity_before.y - 1e-4f);
+}
