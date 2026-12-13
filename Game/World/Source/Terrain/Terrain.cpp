@@ -19,6 +19,15 @@ constexpr int kSaveVersion = 1;
 
 // Chunk origins are expressed in world metres from the chunk's grid coordinates.
 // A chunk spans `resolution` cells, each `cell_size` metres wide.
+/// Distance from `point` to the segment `a`-`b`, in 2D.
+f32 distance_to_segment(const Vec2& point, const Vec2& a, const Vec2& b) {
+    const Vec2 ab = b - a;
+    const f32 length_squared = glm::dot(ab, ab);
+    if (length_squared <= 1e-12f) return glm::distance(point, a);
+    const f32 t = std::clamp(glm::dot(point - a, ab) / length_squared, 0.0f, 1.0f);
+    return glm::distance(point, a + ab * t);
+}
+
 f32 chunk_world_x(const TerrainChunk& current, f32 cell_size) {
     return static_cast<f32>(current.chunk_x()) * static_cast<f32>(current.resolution()) *
            cell_size;
@@ -628,7 +637,7 @@ TerrainChunk* Terrain::chunk_for_edit(f32 world_x, f32 world_z) {
 TerrainEditResult Terrain::apply_brush(const Vec3& center, f32 radius, f32 height_change,
                                        bool require_loose_material,
                                        TerrainMaterial material_override, bool has_override,
-                                       bool account_loose_pool) {
+                                       bool account_loose_pool, bool depth_limited) {
     TerrainEditResult result;
     if (radius <= 0.0f || height_change == 0.0f) return result;
 
@@ -676,6 +685,25 @@ TerrainEditResult Terrain::apply_brush(const Vec3& center, f32 radius, f32 heigh
                     const f32 falloff = 1.0f - std::pow(distance / radius, 2.0f);
 
                     f32 change = height_change * falloff;
+                    if (depth_limited && change < 0.0f) {
+                        // Treat `change` as a target depth below the surface this
+                        // vertex's neighbours already sit at. The reference is the
+                        // tallest of the four orthogonal neighbours (the local
+                        // ground), so a repeated pass over the same rut converges
+                        // instead of digging deeper every frame, while a rut that
+                        // silts up can be cut again. A strict per-vertex limit is
+                        // not enough: a wheel running along a line pushes every
+                        // crossed cell down and the run sinks a little each pass.
+                        const f32 self = current.height_at(local_x, local_z);
+                        f32 reference = self;
+                        if (local_x > 0) reference = std::max(reference, current.height_at(local_x - 1, local_z));
+                        if (local_x + 1 < verts_per_side) reference = std::max(reference, current.height_at(local_x + 1, local_z));
+                        if (local_z > 0) reference = std::max(reference, current.height_at(local_x, local_z - 1));
+                        if (local_z + 1 < verts_per_side) reference = std::max(reference, current.height_at(local_x, local_z + 1));
+                        const f32 target = reference + change;
+                        if (self <= target) continue;
+                        change = target - self;
+                    }
                     // Depositing (raising the surface) requires material in the
                     // chunk's loose pool. The sign here used to be inverted, so
                     // deposits ignored the pool entirely and created terrain out
@@ -765,18 +793,99 @@ TerrainEditResult Terrain::compact(const Vec3& center, f32 radius, f32 strength)
 
 TerrainEditResult Terrain::vehicle_track(const Vec3& from, const Vec3& to, f32 width,
                                          f32 depth) {
-    TerrainEditResult total;
+    // Measure the surrounding ground now: this is the surface the rut is cut into,
+    // before this call changes it. Samples along the whole run share it so a long
+    // segment cannot step its own reference down as it goes.
+    f32 reference = 0.0f;
+    u32 samples = 0;
     const f32 distance = glm::distance(Vec2(from.x, from.z), Vec2(to.x, to.z));
     const u32 steps = std::max<u32>(1, static_cast<u32>(std::ceil(distance / 0.5f)));
+    // Sample perpendicular to the direction of travel, one cell beyond the rut's
+    // rim: sampling along the axis would read the rut this same pass is about to
+    // cut, and sampling exactly on the rim reads it through bilinear interpolation
+    // (a rut 0.3 m wide in 1 m cells, sampled at 0.3 m, is already 70% cut), which
+    // leaves the rut deepening by that fraction every pass instead of converging.
+    Vec2 direction(to.x - from.x, to.z - from.z);
+    const f32 length = glm::length(direction);
+    direction = length > 1e-6f ? direction / length : Vec2(0.0f, 1.0f);
+    const Vec2 perpendicular(-direction.y, direction.x);
+    const f32 rim = width + settings_.cell_size;
     for (u32 i = 0; i <= steps; ++i) {
         const f32 t = static_cast<f32>(i) / static_cast<f32>(steps);
         const Vec3 point = from + (to - from) * t;
-        const TerrainEditResult step = apply_brush(point, width, -std::abs(depth), false,
-                                                   TerrainMaterial::Compacted, true);
-        total.volume_moved += step.volume_moved;
-        total.chunks_touched += step.chunks_touched;
-        total.applied = total.applied || step.applied;
+        const f32 left = height_at_world(point.x + perpendicular.x * rim,
+                                         point.z + perpendicular.y * rim);
+        const f32 right = height_at_world(point.x - perpendicular.x * rim,
+                                          point.z - perpendicular.y * rim);
+        reference += (left + right) * 0.5f;
+        ++samples;
     }
+    if (samples == 0) return {};
+    return vehicle_track(from, to, width, depth, reference / static_cast<f32>(samples));
+}
+
+TerrainEditResult Terrain::vehicle_track(const Vec3& from, const Vec3& to, f32 width,
+                                         f32 depth, f32 reference_height) {
+    TerrainEditResult total;
+    const f32 target = -std::abs(depth);
+    if (!(width > 0.0f) || target == 0.0f) return total;
+    const f32 distance = glm::distance(Vec2(from.x, from.z), Vec2(to.x, to.z));
+    const usize columns = static_cast<usize>(settings_.chunk_count_x);
+    const usize rows = static_cast<usize>(settings_.chunk_count_z);
+    // One pass over every vertex in the rut's bounding box: a per-sample brush caps
+    // the height, so overlapping samples still only cut to the target. Doing it in
+    // one pass also means the reference surface each vertex is measured against has
+    // not been cut yet by a neighbouring sample of the same track.
+    for (usize cz = 0; cz < rows; ++cz) {
+        for (usize cx = 0; cx < columns; ++cx) {
+            TerrainChunk& current = chunks_[cz * columns + cx];
+            const f32 ox = chunk_world_x(current, settings_.cell_size);
+            const f32 oz = chunk_world_z(current, settings_.cell_size);
+            const u32 side = settings_.chunk_resolution + 1;
+            // Reference heights come from a snapshot taken before this pass. Read
+            // live, each vertex would measure against a neighbour this same rut has
+            // already cut, and the rut would cascade downward along its own length
+            // 3 cm at a time until the wheel fell through the pad.
+            const std::vector<f32> before = current.heights();
+            f32 removed = 0.0f;
+            bool touched = false;
+            for (u32 lz = 0; lz < side; ++lz) {
+                for (u32 lx = 0; lx < side; ++lx) {
+                    const f32 wx = ox + static_cast<f32>(lx) * settings_.cell_size;
+                    const f32 wz = oz + static_cast<f32>(lz) * settings_.cell_size;
+                    const f32 distance_to_axis = distance_to_segment(
+                        Vec2(wx, wz), Vec2(from.x, from.z), Vec2(to.x, to.z));
+                    if (distance_to_axis > width) continue;
+                    // Round-bottomed rut, full depth on the axis, zero at the rim.
+                    const f32 rim = distance_to_axis / width;
+                    const f32 falloff = std::sqrt(std::max(0.0f, 1.0f - rim * rim));
+                    // Measure against the neighbours outside the rut, not the
+                    // neighbours inside it: two crossing tracks would otherwise
+                    // each use the other's cut as their reference and dig a pit.
+                    const usize index = static_cast<usize>(lz) * side + lx;
+                    const f32 self = before[index];
+                    // Never below the untouched ground, never above the current
+                    // surface (a rut does not raise ground it has already cut).
+                    const f32 floor_height = std::min(
+                        self, std::max(settings_.min_height, reference_height +
+                                                            target * falloff));
+                    if (self <= floor_height) continue;
+                    const f32 change = floor_height - self;
+                    current.set_height_at(lx, lz, floor_height);
+                    if (lx < settings_.chunk_resolution && lz < settings_.chunk_resolution) {
+                        current.set_material_at(lx, lz, TerrainMaterial::Compacted);
+                    }
+                    removed += -change * settings_.cell_size * settings_.cell_size;
+                    touched = true;
+                }
+            }
+            if (!touched) continue;
+            current.mark_dirty();
+            total.chunks_touched++;
+            total.volume_moved += removed;
+        }
+    }
+    total.applied = total.chunks_touched > 0;
     total.dominant_material = TerrainMaterial::Compacted;
     return total;
 }
@@ -829,47 +938,191 @@ TerrainEditResult Terrain::apply_wind_erosion(f32 delta_seconds, const Vec3& win
     return result;
 }
 
-void Terrain::relax_edges(u32 iterations) {
-    for (u32 iteration = 0; iteration < iterations; ++iteration) {
-        for (TerrainChunk& current : chunks_) {
-            const u32 side = current.resolution() + 1;
-            const std::vector<f32> heights = current.heights();
-            std::vector<f32> delta(heights.size(), 0.0f);
-            for (u32 z = 1; z + 1 < side; ++z) {
-                for (u32 x = 1; x + 1 < side; ++x) {
-                    const usize index = static_cast<usize>(z) * side + x;
-                    const f32 max_talus = glm::radians(
-                        material_properties(current.material_at(x, z)).max_talus_angle_degrees);
-                    const f32 allowed_step = std::tan(std::min(max_talus, glm::radians(89.0f))) *
-                                             settings_.cell_size;
-                    constexpr i32 dx[4] = {-1, 1, 0, 0};
-                    constexpr i32 dz[4] = {0, 0, -1, 1};
-                    for (u32 n = 0; n < 4; ++n) {
-                        const u32 nx = static_cast<u32>(static_cast<i32>(x) + dx[n]);
-                        const u32 nz = static_cast<u32>(static_cast<i32>(z) + dz[n]);
-                        if (nx == 0 || nz == 0 || nx + 1 >= side || nz + 1 >= side) continue;
-                        const usize neighbour = static_cast<usize>(nz) * side + nx;
-                        const f32 difference = heights[index] - heights[neighbour];
-                        const f32 excess = std::abs(difference) - allowed_step;
-                        if (excess <= 0.0f) continue;
-                        const f32 transfer = excess * 0.0625f;
-                        const f32 sign = difference > 0.0f ? 1.0f : -1.0f;
-                        delta[index] -= sign * transfer;
-                        delta[neighbour] += sign * transfer;
-                    }
-                }
+u32 Terrain::relax_edges(u32 iterations) { return relax_field(0.0f, 0.0f, -1.0f, iterations); }
+
+u32 Terrain::relax_region(const Vec3& centre, f32 radius, u32 iterations) {
+    if (!(radius > 0.0f) || !std::isfinite(radius)) return 0;
+    return relax_field(centre.x, centre.z, radius, iterations);
+}
+
+u32 Terrain::relax_field(f32 centre_x, f32 centre_z, f32 radius, u32 iterations) {
+    const u32 steps_x = settings_.chunk_count_x * settings_.chunk_resolution;
+    const u32 steps_z = settings_.chunk_count_z * settings_.chunk_resolution;
+    if (steps_x < 2 || steps_z < 2 || iterations == 0) return 0;
+
+    // Talus relaxation over the *global* height field.
+    //
+    // The old version iterated each chunk's interior (local 1 .. resolution-1),
+    // so no vertex on a chunk border was ever relaxed and the four cells touching
+    // a seam kept their full slope. Real soil does not know where the chunk grid
+    // is, so a spoil heap that happened to straddle a boundary stayed pointed
+    // there while the rest of it slumped - and a heap entirely inside one chunk
+    // slumped while the identical heap on a seam did not.
+    //
+    // Working in global coordinates against a snapshot also makes the result
+    // independent of chunk iteration order, which the per-chunk version was not:
+    // it read the live array, so a cell relaxed from the west saw its eastern
+    // neighbour's pre- or post-relaxation height depending on visit order.
+    const std::vector<f32> snapshot = gather_heights();
+    const u32 side = settings_.chunk_resolution + 1;
+    const u32 columns = settings_.chunk_count_x;
+    const u32 rows = settings_.chunk_count_z;
+    const u32 resolution = settings_.chunk_resolution;
+    const f32 cell = settings_.cell_size;
+
+    // The final vertex of the world (gx == steps_x) lives in the last chunk at
+    // local index `resolution`, so the chunk index has to be clamped before use:
+    // dividing steps_x by the resolution otherwise yields chunk_count_x, one past
+    // the end. The old code never had to get this right because it skipped
+    // borders entirely.
+    auto split = [&](i64 gx, i64 gz, usize& chunk_index, u32& local_x, u32& local_z) {
+        const u32 cx = std::min<u32>(static_cast<u32>(gx) / resolution, columns - 1);
+        const u32 cz = std::min<u32>(static_cast<u32>(gz) / resolution, rows - 1);
+        chunk_index = static_cast<usize>(cz) * columns + cx;
+        local_x = static_cast<u32>(gx) - cx * resolution;
+        local_z = static_cast<u32>(gz) - cz * resolution;
+    };
+    auto read = [&](i64 gx, i64 gz) -> f32 {
+        usize chunk_index = 0;
+        u32 lx = 0;
+        u32 lz = 0;
+        split(gx, gz, chunk_index, lx, lz);
+        lx = std::min(lx, resolution);
+        lz = std::min(lz, resolution);
+        return snapshot[chunk_index * side * side + static_cast<usize>(lz) * side + lx];
+    };
+    // Material decides the repose angle: rock barely moves, sand cascades. The
+    // material grid is per cell, so a corner vertex reuses the last cell rather
+    // than reading past it.
+    auto repose_step = [&](i64 gx, i64 gz) -> f32 {
+        usize chunk_index = 0;
+        u32 lx = 0;
+        u32 lz = 0;
+        split(gx, gz, chunk_index, lx, lz);
+        lx = std::min(lx, resolution - 1);
+        lz = std::min(lz, resolution - 1);
+        const TerrainMaterial material = chunks_[chunk_index].material_at(lx, lz);
+        const f32 max_talus =
+            glm::radians(material_properties(material).max_talus_angle_degrees);
+        return std::tan(std::min(max_talus, glm::radians(89.0f))) * cell;
+    };
+
+    // Vertex window. One vertex of margin on each side so a moving edge vertex can
+    // still see its neighbour outside the region.
+    u32 gx0 = 0;
+    u32 gz0 = 0;
+    u32 gx1 = steps_x;
+    u32 gz1 = steps_z;
+    if (radius > 0.0f) {
+        const f32 min_x = centre_x - radius;
+        const f32 max_x = centre_x + radius;
+        const f32 min_z = centre_z - radius;
+        const f32 max_z = centre_z + radius;
+        if (max_x < 0.0f || max_z < 0.0f ||
+            min_x > settings_.world_size_x() || min_z > settings_.world_size_z()) {
+            return 0; // entirely outside the terrain
+        }
+        const f32 inv = 1.0f / cell;
+        gx0 = static_cast<u32>(std::max(0.0f, std::floor(min_x * inv))) > 1
+                  ? static_cast<u32>(std::max(0.0f, std::floor(min_x * inv))) - 1
+                  : 0;
+        gz0 = static_cast<u32>(std::max(0.0f, std::floor(min_z * inv))) > 1
+                  ? static_cast<u32>(std::max(0.0f, std::floor(min_z * inv))) - 1
+                  : 0;
+        gx1 = std::min<u32>(steps_x,
+                            static_cast<u32>(std::ceil(std::max(0.0f, max_x) * inv)) + 1);
+        gz1 = std::min<u32>(steps_z,
+                            static_cast<u32>(std::ceil(std::max(0.0f, max_z) * inv)) + 1);
+    }
+
+    // Every chunk keeps its own copy of the vertices on its border, and the renderer
+    // and heightfield both read that copy. Writing only the one chunk `split`
+    // happens to pick leaves the other side of every seam holding the pre-relaxation
+    // height, which shows up as a vertical wall along the chunk grid. Write all
+    // copies of the vertex: two on a border, four on a corner.
+    auto write_vertex = [&](u32 gx, u32 gz, f32 height) {
+        const u32 cx = std::min<u32>(gx / resolution, columns - 1);
+        const u32 cz = std::min<u32>(gz / resolution, rows - 1);
+        const u32 lx = gx - cx * resolution;
+        const u32 lz = gz - cz * resolution;
+        const u32 x_lo = lx == 0 && cx > 0 ? cx - 1 : cx;
+        const u32 z_lo = lz == 0 && cz > 0 ? cz - 1 : cz;
+        for (u32 zc = z_lo; zc <= cz; ++zc) {
+            for (u32 xc = x_lo; xc <= cx; ++xc) {
+                TerrainChunk& chunk = chunks_[static_cast<usize>(zc) * columns + xc];
+                chunk.set_height_at(gx - xc * resolution, gz - zc * resolution, height);
             }
-            for (u32 z = 1; z + 1 < side; ++z) {
-                for (u32 x = 1; x + 1 < side; ++x) {
-                    const usize index = static_cast<usize>(z) * side + x;
-                    if (std::abs(delta[index]) > 1e-6f)
-                        current.set_height_at(x, z, std::clamp(heights[index] + delta[index],
-                                                               settings_.min_height,
-                                                               settings_.max_height));
+        }
+    };
+
+    std::vector<f32> delta(static_cast<usize>(steps_x + 1) * (steps_z + 1), 0.0f);
+    std::vector<u8> moved(static_cast<usize>(columns) * rows, 0);
+    constexpr i32 dx[4] = {-1, 1, 0, 0};
+    constexpr i32 dz[4] = {0, 0, -1, 1};
+
+    for (u32 iteration = 0; iteration < iterations; ++iteration) {
+        std::fill(delta.begin(), delta.end(), 0.0f);
+        for (u32 gz = gz0; gz <= gz1; ++gz) {
+            for (u32 gx = gx0; gx <= gx1; ++gx) {
+                const usize index = static_cast<usize>(gz) * (steps_x + 1) + gx;
+                const f32 self = read(gx, gz);
+                const f32 allowed_step = repose_step(gx, gz);
+                for (u32 n = 0; n < 4; ++n) {
+                    const i64 nx = static_cast<i64>(gx) + dx[n];
+                    const i64 nz = static_cast<i64>(gz) + dz[n];
+                    if (nx < 0 || nz < 0 || nx > static_cast<i64>(steps_x) ||
+                        nz > static_cast<i64>(steps_z)) {
+                        continue;
+                    }
+                    const f32 difference = self - read(nx, nz);
+                    const f32 excess = std::abs(difference) - allowed_step;
+                    if (excess <= 0.0f) continue;
+                    // A sixteenth of the excess per neighbour per pass. Spread
+                    // over four neighbours this shifts at most a quarter of one
+                    // cell's overhang per iteration, which is stable; a larger
+                    // share oscillates between passes.
+                    const f32 transfer = excess * 0.0625f;
+                    const f32 sign = difference > 0.0f ? 1.0f : -1.0f;
+                    delta[index] -= sign * transfer;
+                    const usize neighbour =
+                        static_cast<usize>(nz) * (steps_x + 1) + static_cast<usize>(nx);
+                    delta[neighbour] += sign * transfer;
                 }
             }
         }
+
+        for (u32 gz = gz0; gz <= gz1; ++gz) {
+            for (u32 gx = gx0; gx <= gx1; ++gx) {
+                const f32 change = delta[static_cast<usize>(gz) * (steps_x + 1) + gx];
+                if (std::abs(change) <= 1e-6f) continue;
+                const f32 before = read(gx, gz);
+                const f32 after =
+                    std::clamp(before + change, settings_.min_height, settings_.max_height);
+                if (after == before) continue;
+                // Read `before` from the snapshot, but write over the live value:
+                // a previous iteration may already have moved this vertex.
+                write_vertex(gx, gz, after);
+                usize chunk_index = 0;
+                u32 lx = 0;
+                u32 lz = 0;
+                split(gx, gz, chunk_index, lx, lz);
+                moved[chunk_index] = 1;
+                if (gx % resolution == 0 && gx > 0) moved[chunk_index - 1] = 1;
+                if (gz % resolution == 0 && gz > 0) moved[chunk_index - columns] = 1;
+                if (gx % resolution == 0 && gx > 0 && gz % resolution == 0 && gz > 0)
+                    moved[chunk_index - columns - 1] = 1;
+            }
+        }
     }
+
+    u32 touched = 0;
+    for (usize i = 0; i < moved.size(); ++i) {
+        if (moved[i]) {
+            chunks_[i].mark_dirty();
+            ++touched;
+        }
+    }
+    return touched;
 }
 
 bool Terrain::contains(f32 world_x, f32 world_z) const {

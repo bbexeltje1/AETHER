@@ -239,8 +239,13 @@ public:
     RaycastHit raycast(const Ray& ray, f32 max_distance,
                        CollisionLayer layer = CollisionLayer::Static,
                        BodyId ignore = kInvalidBodyId) const;
+    /// Ray test against every layer, ignoring up to two bodies.
+    ///
+    /// The second ignore exists for the vehicle camera, which must not be pushed
+    /// forward by the chassis it is following or by its own bucket.
     RaycastHit raycast_all(const Ray& ray, f32 max_distance,
-                           BodyId ignore = kInvalidBodyId) const;
+                           BodyId ignore = kInvalidBodyId,
+                           BodyId ignore_second = kInvalidBodyId) const;
     /// Calls the visitor for each body whose AABB overlaps the sphere.
     void query_sphere(const Vec3& center, f32 radius,
                       const std::function<void(BodyId)>& visitor) const;

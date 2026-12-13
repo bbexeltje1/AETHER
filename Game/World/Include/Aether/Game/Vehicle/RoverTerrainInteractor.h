@@ -18,8 +18,8 @@ struct RoverTerrainInteractionSettings {
     // A loaded wheel on loose ground presses a few centimetres. The old 0.004 m
     // nominal depth was invisible on any surface, and 0.035 m maximum meant the
     // route was pinned at the clamp rather than following wheel load.
-    f32 nominal_track_depth_m = 0.03f;
-    f32 max_track_depth_m = 0.09f;
+    f32 nominal_track_depth_m = 0.012f;
+    f32 max_track_depth_m = 0.03f;
     f32 slip_depth_gain = 0.5f;
 };
 

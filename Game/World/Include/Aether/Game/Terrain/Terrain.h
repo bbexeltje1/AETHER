@@ -181,13 +181,40 @@ public:
     TerrainEditResult deposit_payload(const Vec3& center, f32 radius, f32 requested_volume,
                                      TerrainMaterial material);
     /// Vehicles: draws a track between two points. Persistent by design.
+    ///
+    /// `depth` is the rut's target depth below the surrounding surface, not an
+    /// amount removed per call. A wheeled vehicle retreads the same ground at 60 Hz
+    /// and each retread used to cut the full depth again, so a stopped-but-slipping
+    /// wheel sank through the pad. The rut is now cut once, along its full length,
+    /// against the surface measured before the cut, and later passes only remove
+    /// what has since been filled in.
     TerrainEditResult vehicle_track(const Vec3& from, const Vec3& to, f32 width,
                                     f32 depth);
+    /// As vehicle_track, but the rut floor is placed relative to `reference_height`,
+    /// the ground level before any rut was cut there, instead of relative to the
+    /// current (already rutted) surface. Without it a wheel that stays on one spot
+    /// and slips keeps finding fresh ground to press, and the rut deepens until it
+    /// becomes a pit the machine falls into.
+    TerrainEditResult vehicle_track(const Vec3& from, const Vec3& to, f32 width, f32 depth,
+                                    f32 reference_height);
     /// Wind erosion: slowly lifts loose material from exposed cells.
     TerrainEditResult apply_wind_erosion(f32 delta_seconds, const Vec3& wind,
                                          f32 intensity);
     /// Let the surface relax toward a natural slope for {iterations} passes.
-    void relax_edges(u32 iterations = 1);
+    /// Talus relaxation over the whole map. Returns the number of chunks that
+    /// actually moved. Intended for tools, tests and the editor; the running game
+    /// uses relax_region so a slump cannot cost a full-map re-mesh.
+    u32 relax_edges(u32 iterations = 1);
+
+    /// Talus relaxation within `radius` metres of `centre`, in world space.
+    ///
+    /// Every vertex whose height exceeds the local repose slope against a
+    /// neighbour sheds part of the excess, which is what makes a just-cut trench
+    /// face or a dumped spoil heap settle into a natural angle instead of standing
+    /// as a vertical wall. Scoped to a region because the full map costs ~3 ms and
+    /// dirties all 64 chunks, and soil only slumps where something disturbed it.
+    /// Returns the number of chunks that moved.
+    u32 relax_region(const Vec3& centre, f32 radius, u32 iterations = 1);
 
     /// Samples the terrain height at a world position (bilinear).
     f32 height_at_world(const Vec3& world_position) const;
@@ -251,6 +278,10 @@ private:
     /// sharing a border disagree about that border).
     std::vector<f32> gather_heights() const;
 
+    /// Shared implementation of relax_edges/relax_region. A negative radius means
+    /// the whole map.
+    u32 relax_field(f32 centre_x, f32 centre_z, f32 radius, u32 iterations);
+
     TerrainSettings settings_;
     std::vector<TerrainChunk> chunks_;
     usize last_rebuild_triangles_ = 0;
@@ -259,9 +290,18 @@ private:
 
     TerrainChunk* chunk_for_edit(f32 world_x, f32 world_z);
     /// Applies a brush: positive height_change adds material, negative removes.
+    ///
+    /// `depth_limited` treats |height_change| as a *target* depth below the
+    /// untouched surface rather than a per-call removal. A wheel passes over the
+    /// same ground every frame, so a rut that removes its depth on every call dug
+    /// without bound: the surface under a driven wheel fell 12 cm in one step, the
+    /// wheel lost contact, and the machine dropped into the trench it had just
+    /// cut for itself. With the limit, the first pass cuts the rut and later
+    /// passes only re-cut what something else filled in.
     TerrainEditResult apply_brush(const Vec3& center, f32 radius, f32 height_change,
                                   bool require_loose_material, TerrainMaterial material_override,
-                                  bool has_override, bool account_loose_pool = true);
+                                  bool has_override, bool account_loose_pool = true,
+                                  bool depth_limited = false);
 };
 
 }  // namespace aether::game

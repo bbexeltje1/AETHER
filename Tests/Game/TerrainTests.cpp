@@ -712,6 +712,29 @@ TEST_CASE("Vehicle tracks draw a continuous compacted line between two points",
     REQUIRE(terrain.material_at_world(12.0f, 8.0f) == TerrainMaterial::Compacted);
 }
 
+TEST_CASE("A rut is cut once, not once per physics step", "[game][terrain][vehicle]") {
+    // Regression: vehicle_track removed its full depth on every call, and the
+    // rover interactor calls it for every wheel every fixed step. A wheel that
+    // stayed on one spot and slipped dug the pad away underneath itself: 12 cm in
+    // a single step, the wheel lost contact, and the machine fell into the pit and
+    // rolled. Tracks are drawn from wheel contact points, so the same ground is
+    // retreaded constantly.
+    TerrainSettings settings = small_settings();
+    Terrain terrain(settings);
+    for (usize i = 0; i < terrain.chunk_count(); ++i) {
+        for (f32& height : terrain.chunk(i).heights()) height = 0.0f;
+    }
+    const f32 depth = 0.03f;
+    terrain.vehicle_track(Vec3(2.0f, 0.0f, 8.0f), Vec3(6.0f, 0.0f, 8.0f), 0.3f, depth);
+    const f32 after_first = terrain.height_at_world(4.0f, 8.0f);
+    REQUIRE(after_first == Approx(-depth).margin(0.01f));
+    for (u32 pass = 0; pass < 40; ++pass) {
+        terrain.vehicle_track(Vec3(2.0f, 0.0f, 8.0f), Vec3(6.0f, 0.0f, 8.0f), 0.3f, depth);
+    }
+    // Stable to well inside a millimetre: the rut has a floor, it is not a drill.
+    REQUIRE(terrain.height_at_world(4.0f, 8.0f) == Approx(after_first).margin(0.001f));
+}
+
 TEST_CASE("Wind erosion lifts loose sand but leaves rock alone", "[game][terrain]") {
     TerrainSettings settings = small_settings();
     settings.chunk_count_x = 1;
@@ -789,6 +812,91 @@ TEST_CASE("Relaxation removes single-vertex spikes", "[game][terrain]") {
     REQUIRE(terrain.chunk(0).height_at(4, 4) >= 0.0f);
     // Neighbours rose but nothing exploded.
     REQUIRE(terrain.chunk(0).height_at(5, 4) < 5.0f);
+}
+
+namespace {
+
+// 2x2 chunks of 8 cells at 1 m: a 16 x 16 m field whose seams run along x = 8
+// and z = 8. Heights are zeroed so a test can place exactly one spike.
+void flatten(Terrain& terrain) {
+    for (usize i = 0; i < terrain.chunk_count(); ++i) {
+        for (f32& height : terrain.chunk(i).heights()) height = 0.0f;
+        terrain.chunk(i).clear_dirty();
+    }
+}
+
+// Writes a height at a *global* vertex coordinate (0 .. 16 on this layout).
+// Clearing the dirty flag afterwards makes relaxation the only thing in a test
+// that can mark a chunk, so the dirty assertions mean what they say.
+void set_global_height(Terrain& terrain, u32 gx, u32 gz, f32 height) {
+    const u32 resolution = terrain.chunk(0).resolution();
+    const u32 chunk_x = std::min(gx / resolution, 1u);
+    const u32 chunk_z = std::min(gz / resolution, 1u);
+    TerrainChunk& chunk = terrain.chunk(static_cast<usize>(chunk_z) * 2u + chunk_x);
+    chunk.set_height_at(gx - chunk_x * resolution, gz - chunk_z * resolution, height);
+    chunk.clear_dirty();
+}
+
+f32 global_height(const Terrain& terrain, u32 gx, u32 gz) {
+    const u32 resolution = terrain.chunk(0).resolution();
+    const u32 chunk_x = std::min(gx / resolution, 1u);
+    const u32 chunk_z = std::min(gz / resolution, 1u);
+    return terrain.chunk(static_cast<usize>(chunk_z) * 2u + chunk_x)
+        .height_at(gx - chunk_x * resolution, gz - chunk_z * resolution);
+}
+
+} // namespace
+
+TEST_CASE("Region relaxation covers a chunk seam, unlike the old interior-only pass",
+          "[game][terrain]") {
+    // Regression: relaxation used to skip local indices 0 and `resolution`, i.e.
+    // exactly the vertices shared by two chunks. A spoil heap straddling a seam
+    // stayed pointed on the seam while the identical heap inside one chunk
+    // slumped. Regional relaxation works on the global field, so the seam vertex
+    // must move like any other.
+    TerrainSettings settings = small_settings();
+    Terrain terrain(settings);
+    flatten(terrain);
+    set_global_height(terrain, 8, 4, 5.0f); // on the x = 8 chunk border
+    const u32 touched = terrain.relax_region(Vec3(8.0f, 0.0f, 4.0f), 3.0f, 4);
+    REQUIRE(touched > 0);
+    REQUIRE(global_height(terrain, 8, 4) < 5.0f);
+    REQUIRE(global_height(terrain, 7, 4) > 0.0f);  // west neighbour rose
+    REQUIRE(global_height(terrain, 9, 4) > 0.0f);  // east neighbour in the next chunk rose
+}
+
+TEST_CASE("Region relaxation only dirties chunks it moved", "[game][terrain]") {
+    TerrainSettings settings = small_settings();
+    Terrain terrain(settings);
+    flatten(terrain);
+    set_global_height(terrain, 2, 2, 5.0f); // entirely inside chunk (0,0)
+    set_global_height(terrain, 13, 13, 5.0f); // entirely inside chunk (1,1), far away
+    const u32 touched = terrain.relax_region(Vec3(2.0f, 0.0f, 2.0f), 3.0f, 4);
+    REQUIRE(touched == 1); // only chunk (0,0) moved
+    REQUIRE(terrain.chunk(0).dirty());
+    REQUIRE_FALSE(terrain.chunk(1).dirty());
+    REQUIRE_FALSE(terrain.chunk(2).dirty());
+    REQUIRE_FALSE(terrain.chunk(3).dirty());
+    // The untouched heap keeps its full height: relaxation is scoped, not global.
+    REQUIRE(global_height(terrain, 13, 13) == Approx(5.0f));
+}
+
+TEST_CASE("Region relaxation outside the map is a no-op", "[game][terrain]") {
+    // The 16 x 16 m field; the four queries land off each side.
+    TerrainSettings settings = small_settings();
+    Terrain terrain(settings);
+    flatten(terrain);
+    set_global_height(terrain, 8, 8, 5.0f);
+    REQUIRE(terrain.relax_region(Vec3(-40.0f, 0.0f, 8.0f), 3.0f, 4) == 0);
+    REQUIRE(terrain.relax_region(Vec3(40.0f, 0.0f, 8.0f), 3.0f, 4) == 0);
+    REQUIRE(terrain.relax_region(Vec3(8.0f, 0.0f, -40.0f), 3.0f, 4) == 0);
+    REQUIRE(terrain.relax_region(Vec3(8.0f, 0.0f, 40.0f), 3.0f, 4) == 0);
+    // A degenerate radius must not touch anything either.
+    REQUIRE(terrain.relax_region(Vec3(8.0f, 0.0f, 8.0f), 0.0f, 4) == 0);
+    for (usize i = 0; i < terrain.chunk_count(); ++i) {
+        REQUIRE_FALSE(terrain.chunk(i).dirty());
+    }
+    REQUIRE(global_height(terrain, 8, 8) == Approx(5.0f));
 }
 
 TEST_CASE("Chunk meshes are valid and match the requested resolution",

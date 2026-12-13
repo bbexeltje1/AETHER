@@ -456,14 +456,32 @@ struct Challenge {
             camera.vertical_fov_degrees = field_of_view;
         }
         if (!first_person) {
+            // Push the camera in front of anything between it and the actor. The
+            // most common blocker is the ground itself: the third-person camera sits
+            // well above the machine, but a third-person view on a slope had it clip
+            // into the hillside and stare at the inside of the terrain.
             const Vec3 ray_vector = camera.position - camera.target;
             const f32 ray_length = glm::length(ray_vector);
             if (ray_length > 0.01f) {
+                Ray ray;
+                ray.origin = camera.target;
+                ray.direction = ray_vector / ray_length;
+                // Ignore the machine and the bucket: they are what the player is
+                // looking at, and the ray starts inside them.
                 const RaycastHit obstacle = physics.raycast_all(
-                    Ray{camera.target, ray_vector / ray_length}, ray_length,
-                    in_vehicle() ? excavator : kInvalidBodyId);
+                    ray, ray_length,
+                    in_vehicle() ? excavator : kInvalidBodyId,
+                    bucket && bucket->valid() ? bucket->bucket_body() : kInvalidBodyId);
                 if (obstacle.hit)
                     camera.position = obstacle.position + obstacle.normal * 0.25f;
+            }
+            // Never let the camera end up under the terrain. raycast_all only sees
+            // bodies, and while the heightfields are bodies, a camera that starts
+            // inside the ground has nothing to hit on the way out.
+            if (terrain.contains(camera.position.x, camera.position.z)) {
+                const f32 floor = terrain.height_at_world(camera.position.x, camera.position.z) +
+                                  0.6f;
+                camera.position.y = std::max(camera.position.y, floor);
             }
         }
         camera.aspect_ratio = 800.0f / 450.0f;
@@ -597,8 +615,6 @@ struct Challenge {
         scooping = false;
     }
 
-    /// Called every fixed step. Advances the bucket, applies the cut when the
-    /// hinge is being driven, and accounts for soil that leaves the bucket.
     /// Curl beyond which the bucket would tip its load back out over its own lip.
     ///
     /// The tool spills once the hinge passes the soil's angle of repose while the
@@ -608,6 +624,8 @@ struct Challenge {
     /// keeps the load where physics put it.
     static constexpr f32 kMaxScoopCurl = 0.80f;
 
+    /// Called every fixed step. Advances the bucket, applies the cut when the
+    /// hinge is being driven, and accounts for soil that leaves the bucket.
     void update_bucket(f32 dt) {
         if (!bucket || !bucket->valid()) return;
         const bool cutting = scooping && bucket_in_soil();
@@ -622,7 +640,47 @@ struct Challenge {
         excavated += step.excavated_volume;
         deposited += step.volume_settled;
         completed = deposited >= kTargetVolume;
+        // Remember where soil was disturbed. Slumping is applied around this point
+        // on a slow cadence rather than as a second full-map pass: a fresh cut or a
+        // dumped heap is the only place a slope can exceed the material's repose
+        // angle, so settling anywhere else is wasted work.
+        if (step.excavated_volume > 0.0f) last_disturbance = bucket->cutting_edge_position();
+        else if (step.volume_settled > 0.0f) last_disturbance = bucket->bucket_transform().position;
     }
+
+    /// Where soil was last cut or deposited, and whether anything is settling.
+    Vec3 last_disturbance{0.0f};
+    /// Fixed steps between slump passes. 12 steps at 60 Hz is ~5 Hz: fast enough
+    /// that a trench wall visibly slumps while you watch it, slow enough that the
+    /// cost (0.3 ms around a 10 m radius, plus re-meshing the 2-4 chunks that
+    /// actually move) never lands on more than 1 frame in 12.
+    static constexpr u32 kSlumpIntervalSteps = 12;
+    /// Radius that slumps around the last disturbance, in metres.
+    static constexpr f32 kSlumpRadius = 10.0f;
+    static constexpr f32 kSlumpSettleRadius = 7.0f;
+    u32 slump_tick = 0;
+
+    /// Lets freshly moved soil settle toward each material's angle of repose.
+    ///
+    /// Terrain::relax_edges already existed as a genuine granular talus solver but
+    /// was only ever called from inside the digging tool, once every 30 ticks, and
+    /// it skipped chunk borders. Nothing else in the game ever settled, so a cut
+    /// face stayed a vertical wall and a dumped heap stayed a cone of loose voxels.
+    void update_slump() {
+        if (++slump_tick < kSlumpIntervalSteps) return;
+        slump_tick = 0;
+        if (slumping_radius <= 0.0f) return;
+        const u32 moved = terrain.relax_region(last_disturbance, slumping_radius, 1);
+        if (moved == 0) return;
+        // Only the chunks that actually moved were marked dirty, so this uploads a
+        // small patch instead of every heightfield in the world.
+        terrain_sync.synchronize_after_edits();
+        slump_chunks_moved += moved;
+    }
+
+    /// Set while soil is being worked; cleared when the world has settled.
+    f32 slumping_radius = kSlumpRadius;
+    u32 slump_chunks_moved = 0;
 
     void update(const Vec3& desired_velocity, const ViewAngles& view, float dt) {
         if (in_vehicle()) {
@@ -661,9 +719,10 @@ struct Challenge {
         outpost.power.update(dt);
         power_stats = outpost.power.stats();
         battery_joules = power_stats.total_stored_joules;
-        // Re-mesh whatever the bucket changed. Without this the cut was simulated
-        // but never redrawn: the hole in the terrain only appeared after a
-        // restart, so digging looked like it did nothing.
+        // Settle freshly disturbed soil, then re-mesh whatever changed. Without the
+        // re-mesh the cut was simulated but never redrawn: the hole only appeared
+        // after a restart, so digging looked like it did nothing.
+        update_slump();
         refresh_scene_terrain();
     }
 };

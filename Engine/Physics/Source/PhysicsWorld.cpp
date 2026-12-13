@@ -1195,7 +1195,7 @@ RaycastHit PhysicsWorld::raycast(const Ray& ray, f32 max_distance, CollisionLaye
 }
 
 RaycastHit PhysicsWorld::raycast_all(const Ray& ray, f32 max_distance,
-                                     BodyId ignore) const {
+                                     BodyId ignore, BodyId ignore_second) const {
     RaycastHit hit;
     if (max_distance <= 0.0f) return hit;
     const Vec3 direction = glm::normalize(ray.direction);
@@ -1203,15 +1203,21 @@ RaycastHit PhysicsWorld::raycast_all(const Ray& ray, f32 max_distance,
     JPH::RayCastResult result;
     JPH::BroadPhaseLayerFilter broad_phase_filter;
     auto* ignore_slot = ignore != kInvalidBodyId ? impl_->slot(ignore) : nullptr;
+    auto* ignore_slot_second =
+        ignore_second != kInvalidBodyId ? impl_->slot(ignore_second) : nullptr;
     struct IgnoreFilter final : JPH::BodyFilter {
         const BodySlot* slot = nullptr;
+        const BodySlot* slot_second = nullptr;
         [[nodiscard]] bool ShouldCollide(const JPH::BodyID& id) const override {
-            return slot == nullptr || id != slot->jolt;
+            if (slot != nullptr && id == slot->jolt) return false;
+            if (slot_second != nullptr && id == slot_second->jolt) return false;
+            return true;
         }
         [[nodiscard]] bool ShouldCollideLocked(const JPH::Body&) const override { return true; }
     };
     IgnoreFilter body_filter;
     body_filter.slot = ignore_slot;
+    body_filter.slot_second = ignore_slot_second;
     if (!impl_->system.GetNarrowPhaseQuery().CastRay(jolt_ray, result, broad_phase_filter,
                                                      JPH::ObjectLayerFilter(), body_filter)) {
         return hit;
