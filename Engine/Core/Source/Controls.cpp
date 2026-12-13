@@ -104,6 +104,74 @@ SteeringHint steering_from_move(const Vec3& desired_world_direction,
     return hint;
 }
 
+SteeringHint drive_towards(const Vec3& desired_world_direction,
+                           const Vec3& heading_forward,
+                           const Vec3& driver_right,
+                           f32 turn_gain,
+                           f32 brake_deadzone) {
+    SteeringHint hint;
+    const f32 heading_length_squared = glm::dot(heading_forward, heading_forward);
+    if (heading_length_squared <= 1e-12f) return hint;
+    const Vec3 heading = heading_forward * (1.0f / std::sqrt(heading_length_squared));
+
+    Vec3 right(driver_right.x, 0.0f, driver_right.z);
+    const f32 right_length = glm::length(right);
+    right = right_length <= 1e-6f
+                ? glm::cross(heading, Vec3(0.0f, 1.0f, 0.0f))
+                : right * (1.0f / right_length);
+
+    const Vec3 planar(desired_world_direction.x, 0.0f, desired_world_direction.z);
+    const f32 magnitude = glm::length(planar);
+    if (magnitude <= brake_deadzone) {
+        // No input: brake, do not creep. The old camera-space mapping never
+        // zeroed the throttle, so an unattended machine idled forward forever.
+        hint.brake = 0.25f;
+        return hint;
+    }
+    const Vec3 direction = planar * (1.0f / magnitude);
+
+    // How far the request is off the nose, measured the way the player reads it:
+    // positive is "towards my right".
+    const f32 alignment = glm::dot(direction, heading);
+    const f32 sideways = glm::dot(direction, right);
+
+    // Steering is the angular error, signed the way the player reads it: positive
+    // means "the request is to my right, turn right".
+    //
+    // atan2(sideways, alignment) looks natural and is wrong on the exact tie: at a
+    // 90-degree request, floating-point noise decides whether it returns +pi/2 or
+    // -pi/2, and since it is halfway it can pick the far side. The cross product
+    // sign is unambiguous - it names the side the request is on - and its
+    // magnitude falls to zero as the request lines up, which is exactly the
+    // behaviour wanted. Published as cross(direction, heading) against the
+    // right-handed Y-up basis.
+    //
+    // Sign check, because this is easy to get backwards and the tests caught it.
+    // The engine's right-hand rule is `right = forward x up`, so whatever the
+    // player faces, "to their right" is forward x up. Working the same product
+    // the other way round names the side the request is on:
+    //
+    //   facing +Z, asked for the player's right (= -X):
+    //     cross(direction, heading) = cross(-X, +Z) = +Y  -> positive -> turn right
+    //
+    // so the positive case is the player's right and no flip is needed.
+    const Vec3 across = glm::cross(direction, heading);
+    const f32 error = std::atan2(glm::dot(across, Vec3(0.0f, 1.0f, 0.0f)), alignment);
+    hint.steering = std::clamp(error * turn_gain, -1.0f, 1.0f);
+
+    // Drive forward whenever the request is ahead of the machine, and reverse
+    // only when it is more than 90 degrees behind, so a request beside the
+    // machine makes it pivot rather than shuffle backwards.
+    if (alignment >= -0.05f) {
+        hint.throttle = 1.0f;
+    } else {
+        hint.throttle = -0.7f;
+        // Reversing mirrors the wheel: the nose has to swing the other way.
+        hint.steering = -hint.steering;
+    }
+    return hint;
+}
+
 f32 slope_ahead(f32 centre_height, f32 ahead_height, f32 probe_distance_m) {
     if (probe_distance_m <= 1e-6f) return 0.0f;
     return std::atan2(ahead_height - centre_height, probe_distance_m);

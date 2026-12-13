@@ -263,3 +263,78 @@ TEST_CASE("slope ahead reports uphill as positive", "[controls]") {
     CHECK(nearly_equal(slope_ahead(10.0f, 11.0f, 1.0f), static_cast<f32>(kPi) / 4.0f, 1e-5f));
     CHECK(nearly_equal(slope_ahead(10.0f, 99.0f, 0.0f), 0.0f)); // no distance
 }
+
+TEST_CASE("looking right and pressing forward drives towards the camera, not the nose",
+          "[controls][m2]") {
+    // The bug this pins: WASD was interpreted against the chassis' own heading, so
+    // D meant "turn the machine right" wherever the player was looking. With a
+    // mouse the player expects the camera to be the aim.
+    ViewAngles view;
+    view.yaw = 0.0f;                                  // facing +Z
+    MoveInput forward_input;
+    forward_input.forward = 1.0f;
+    const Vec3 desired = forward_input.to_world(view); // = +Z
+
+    // Machine pointing along +X (90 degrees off the requested direction).
+    const Vec3 heading(1.0f, 0.0f, 0.0f);
+    const Vec3 driver_right = view.right();
+    const SteeringHint hint = drive_towards(desired, heading, driver_right);
+
+    // With `right = forward x up`, a machine facing +X has its own right along
+    // +Z, so the request (+Z) is to the machine's right and it must steer right
+    // while driving. Getting this side wrong is what the tests are for.
+    CHECK(hint.steering > 0.2f);
+    CHECK(hint.throttle > 0.5f);
+}
+
+TEST_CASE("a machine already facing the request drives straight", "[controls][m2]") {
+    ViewAngles view;
+    MoveInput forward_input;
+    forward_input.forward = 1.0f;
+    const Vec3 desired = forward_input.to_world(view);
+    const SteeringHint hint = drive_towards(desired, desired, view.right());
+    CHECK(std::abs(hint.steering) < 1e-3f);
+    CHECK(hint.throttle > 0.9f);
+    CHECK(hint.brake == 0.0f);
+}
+
+TEST_CASE("the turn is symmetric: asking right and asking left mirror", "[controls][m2]") {
+    ViewAngles view;
+    MoveInput right_input;
+    right_input.lateral = 1.0f;
+    MoveInput left_input;
+    left_input.lateral = -1.0f;
+    const Vec3 nose(0.0f, 0.0f, 1.0f);
+    const SteeringHint right = drive_towards(right_input.to_world(view), nose, view.right());
+    const SteeringHint left = drive_towards(left_input.to_world(view), nose, view.right());
+    CHECK(right.steering > 0.2f);
+    CHECK(left.steering < -0.2f);
+    CHECK(std::abs(right.steering + left.steering) < 1e-4f);
+}
+
+TEST_CASE("asking straight backwards selects reverse and mirrors the wheel",
+          "[controls][m2]") {
+    ViewAngles view;
+    MoveInput back;
+    back.forward = -1.0f;
+    const Vec3 nose(0.0f, 0.0f, 1.0f);
+    MoveInput back_right;
+    back_right.forward = -1.0f;
+    back_right.lateral = 0.5f;
+    const SteeringHint hint = drive_towards(back_right.to_world(view), nose, view.right());
+    CHECK(hint.throttle < 0.0f);
+    // Reversing to the player's right swings the nose to the player's left.
+    CHECK(hint.steering < 0.0f);
+    const SteeringHint straight_back = drive_towards(back.to_world(view), nose, view.right());
+    CHECK(straight_back.throttle < 0.0f);
+}
+
+TEST_CASE("no input brakes instead of idling forward", "[controls][m2]") {
+    ViewAngles view;
+    MoveInput idle;
+    const SteeringHint hint = drive_towards(idle.to_world(view), Vec3(0.0f, 0.0f, 1.0f),
+                                            view.right());
+    CHECK(hint.throttle == 0.0f);
+    CHECK(hint.brake > 0.0f);
+    CHECK(hint.idle());
+}

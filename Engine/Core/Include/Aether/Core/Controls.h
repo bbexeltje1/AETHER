@@ -80,6 +80,22 @@ struct SteeringHint {
     bool idle() const;
 };
 
+/// Why a driver's "forward" is the camera's forward, not the vehicle's nose.
+///
+/// The two mappings look similar and behave completely differently, which is why
+/// getting this wrong is a recurring bug:
+///
+///   * `steering_from_move`, below, is for a keyboard-only machine. A and D mean
+///     "turn the vehicle", so the request is interpreted against the vehicle's
+///     own heading and the vehicle follows its nose wherever it points.
+///   * `drive_towards`, at the bottom, is for a mouse-look game. The player aims
+///     the camera and presses W to go that way, so A and D mean "strafe in view
+///     space" and the vehicle must turn towards the camera. Using the first for a
+///     mouse-look game makes A and D appear to do nothing useful: pressing D
+///     turns the machine right regardless of where the player is looking, so the
+///     steering stops being a way to direct the vehicle and becomes a way to
+///     re-aim it.
+///
 /// Converts a world-space movement request into steering for a vehicle whose
 /// heading is `heading_forward` (a unit vector on the ground plane).
 ///
@@ -95,6 +111,28 @@ SteeringHint steering_from_move(const Vec3& desired_world_direction,
                                 const Vec3& heading_forward,
                                 const Vec3& driver_right,
                                 f32 brake_deadzone = 0.01f);
+
+/// Control for a mouse-look vehicle: turn towards the direction the player is
+/// asking for, and drive forward at the same time.
+///
+/// `desired` is a camera-relative move request (see `MoveInput::to_world`), so W
+/// means "away from the camera" and D means "towards the camera's right". The
+/// result steers the machine towards that direction, scaled by how far it is off
+/// the nose, which is how driving in a third-person game is expected to work:
+/// point the camera where you want to go and hold W.
+///
+/// Two details are load-bearing:
+///
+///   * When there is no input, the throttle is zero and the brake is lightly
+///     applied, so the machine stops instead of idling forward.
+///   * Reverse is entered by asking for a direction more than 90 degrees behind
+///     the nose. The steering is mirrored so that pulling the stick back and to
+///     the right still swings the machine's tail the way the player expects.
+SteeringHint drive_towards(const Vec3& desired_world_direction,
+                           const Vec3& heading_forward,
+                           const Vec3& driver_right,
+                           f32 turn_gain = 1.6f,
+                           f32 brake_deadzone = 0.01f);
 
 /// Terrain pitch probe for a vehicle: the up-slope of the ground ahead, in
 /// radians, positive when the nose points uphill.
