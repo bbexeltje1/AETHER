@@ -228,7 +228,7 @@ struct Challenge {
         settings.height = static_cast<u32>(scene_height);
         settings.supersample = 1;
         settings.exposure = 1.05f;
-        // Contact shadows. Without them the outpost and the machine sit on the
+        // Contact shadows. Without them the machine sits on the
         // sand with no ground contact at all, which is most of why the scene read
         // as flat. This is a depth-buffer effect: no extra geometry, no shadow
         // map, no remeshing.
@@ -341,22 +341,8 @@ struct Challenge {
                        Vec4(1.0f, 0.85f, 0.35f, 1.0f));
         person_mesh = scene.add_mesh(person.build());
 
-        // The drop zone: a flat plate just above the ground, so it does not
-        // z-fight with the terrain and reads as a pad rather than a hole.
-        MeshBuilder pad;
-        pad.add_box(Vec3(3.2f, 0.04f, 3.2f), Transform{}, kDefaultMaterial,
-                    Vec4(0.16f, 0.62f, 0.34f, 1.0f));
-        pad.add_box(Vec3(2.2f, 0.05f, 2.2f), Transform{}, kDefaultMaterial,
-                    Vec4(0.22f, 0.78f, 0.44f, 1.0f));
-        dump_zone_mesh = scene.add_mesh(pad.build());
 
-        // Register and place every outpost prop. This is the same code the
-        // offline renderer uses, so the game and the reference frame show the
-        // same settlement.
-        outpost_view.build_meshes(outpost, scene);
-    }
-
-    void refresh_scene_terrain() {
+ {
         if (terrain_draws.size() != terrain.chunk_count()) return;
         for (usize i = 0; i < terrain.chunk_count(); ++i) {
             if (terrain.chunk(i).dirty()) {
@@ -447,25 +433,8 @@ struct Challenge {
             human.transform.position = player_position() - Vec3(0.0f, kCharacterFeetOffset, 0.0f);
             instances.push_back(human);
         }
-        // Outpost props. Cheap: one pass over placements.
-        //
-        // NOTE: build_instances() begins with out.clear(), because its contract is
-        // "fill this list with the outpost". Appending into the live list silently
-        // destroyed the excavator, the bucket and the player - 54 instances were
-        // reported and none of them were the two things the player controls. Fill
-        // a separate list and append it in place.
-        std::vector<SceneInstance> props;
-        outpost_view.build_instances(outpost, props);
-        instances.insert(instances.end(), props.begin(), props.end());
-        // A marked drop zone, so the delivery target is visible from the cab
-        // instead of being a coordinate the player has to guess at.
-        if (dump_zone_mesh != kInvalidMesh) {
-            SceneInstance marker;
-            marker.mesh = dump_zone_mesh;
-            marker.transform.position = Vec3(kDumpZone.x, trench_height + 0.05f, kDumpZone.z);
-            instances.push_back(marker);
-        }
-        return instances;
+
+
     }
 
     static PhysicsWorldSettings make_physics_settings() {
@@ -494,7 +463,7 @@ struct Challenge {
         // the playable game a featureless white field with two objects in it -
         // every landmark, every reason to drive anywhere, was removed by one
         // number. The offline renderer (which produced the frame that looked
-        // much better than the game) has always used 9.0f plus an outpost.
+        // much better than the gameplay sandbox uses a biome-shaped planetary terrain field.
         settings.height_scale = 9.0f;
         return settings;
     }
@@ -563,7 +532,7 @@ struct Challenge {
     /// lake", it is "you dug below the water table and the trench you were standing
     /// in is now filling". So the table is set a little under the levelled yard and
     /// the water is put in the basins that already exist in the generated terrain,
-    /// which gives some damp hollows to find while driving to the outpost.
+    /// which gives some damp hollows to find while driving around the terrain sandbox.
     void seed_groundwater() {
         // Confined to the working area. Filling every basin on the map put half a
         // kilometre of water in the hills, which is neither what a desert looks
@@ -618,15 +587,6 @@ struct Challenge {
     void update_water(f32 dt) {
         if (++water_tick < kWaterIntervalSteps) return;
         water_tick = 0;
-        // Rain from the weather system. The outpost's own weather already runs; the
-        // water layer was the only consumer missing, so a storm darkened the solar
-        // output and left the ground bone dry. `dust_density` is the storm envelope,
-        // so rain scales with the storm rather than with visibility.
-        const f32 rain = weather.storm_intensity() * 0.6f;
-        if (rain > 0.0f) {
-            const Vec3 around = in_vehicle() ? vehicle_position() : player_position();
-            terrain.add_water(around, 26.0f, rain * 0.35f * dt);
-        }
         // Three passes: a trench fills in about a second of simulated time, and the
         // whole field is 64 chunks of 17x17 vertices, so this is cheap enough at
         // 4 Hz that it does not need to be cheaper.
@@ -778,11 +738,6 @@ struct Challenge {
                 mark_disturbed(machine->bucket_transform().position);
             if (!in_vehicle()) machine->reset_track_history();
         }
-        weather.update(dt);
-        outpost.power.set_solar_efficiency(weather.solar_efficiency());
-        outpost.power.update(dt);
-        power_stats = outpost.power.stats();
-        battery_joules = power_stats.total_stored_joules;
         update_water(dt);
         update_slump();
         refresh_scene_terrain();
@@ -864,18 +819,6 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     std::snprintf(performance, sizeof(performance), "Software scene render: %.1f ms",
                   frame_result.stats.total_time_ms);
     SDL_RenderDebugText(window_renderer, 28.0f, 114.0f, performance);
-    // The outpost's power state, and the weather driving it. Numbers, not vibes:
-    // the battery falls at night and recovers in daylight.
-    char power_line[96];
-    std::snprintf(power_line, sizeof(power_line), "OUTPOST %.0f%% charge | solar %.0f%% | %s",
-                  challenge.power_stats.total_capacity_joules > 0.0f
-                      ? 100.0f * challenge.battery_joules /
-                            challenge.power_stats.total_capacity_joules
-                      : 0.0f,
-                  100.0f * challenge.weather.solar_efficiency(),
-                  challenge.power_stats.powered_bus_count > 0 ? "ONLINE" : "DARK");
-    rect(window_renderer, 20.0f, 164.0f, 300.0f, 16.0f, 12, 16, 18);
-    SDL_RenderDebugText(window_renderer, 28.0f, 168.0f, power_line);
     // Water. The layer is invisible without this unless you happen to be in it.
     {
         char water_line[96];
@@ -957,20 +900,17 @@ bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& o
         if (ImGui::Begin("AETHER Main Menu", nullptr, flags)) {
             ImGui::TextColored(ImVec4(0.96f, 0.58f, 0.24f, 1.0f), "A E T H E R");
             ImGui::SameLine();
-            ImGui::TextDisabled("/ OUTPOST");
+            ImGui::TextDisabled("/ TERRAIN SANDBOX");
             ImGui::Spacing();
-            ImGui::TextWrapped("A remote outpost. A harsh world. Make the landing zone livable.");
+            ImGui::TextWrapped("A procedural world. Operate the crawler and reshape the ground.");
             ImGui::Dummy(ImVec2(0.0f, 34.0f));
             if (menu_button("BEGIN EXCAVATION", audio, ImVec2(-1.0f, 56.0f))) {
                 challenge = std::make_unique<Challenge>(settings.render_width,
                                                         settings.render_height);
-                // Point the camera down the level axis on the first frame. Derived
-                // from the layout, so moving the spawn cannot leave the player
-                // staring at a hillside with the whole level off to one side.
-                const Vec3 spawn = challenge->player_position();
-                if (std::abs(kOutpost.x - spawn.x) + std::abs(kOutpost.z - spawn.z) > 1.0f) {
-                    camera_yaw = std::atan2(kOutpost.x - spawn.x, kOutpost.z - spawn.z);
-                }
+                // Face the excavator when the terrain sandbox opens.
+                const Vec3 player = challenge->player_position();
+                const Vec3 vehicle = challenge->vehicle_position();
+                camera_yaw = std::atan2(vehicle.x - player.x, vehicle.z - player.z);
                 screen = AppScreen::Playing;
             }
             if (menu_button("OPTIONS", audio, ImVec2(-1.0f, 48.0f))) {
@@ -1363,7 +1303,7 @@ int main(int argc, char** argv) {
     audio.initialize();
     audio.set_gains(settings.master_volume, settings.music_volume, settings.effects_volume);
 
-    SDL_Window* window = SDL_CreateWindow("AETHER: OUTPOST", settings.width, settings.height,
+    SDL_Window* window = SDL_CreateWindow("AETHER: TERRAIN SANDBOX", settings.width, settings.height,
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, nullptr) : nullptr;
     if (window == nullptr || renderer == nullptr) {
@@ -1550,7 +1490,7 @@ int main(int argc, char** argv) {
         } else {
             SDL_SetRenderDrawColor(renderer, 5, 12, 18, 255);
             SDL_RenderClear(renderer);
-            // Restrained menu backdrop accents match the warm outpost hazard palette.
+            // Restrained menu backdrop accents use the terrain tool's warm accent.
             SDL_SetRenderDrawColor(renderer, 210, 121, 47, 255);
             SDL_RenderLine(renderer, 0.0f, static_cast<float>(settings.height) - 5.0f,
                            static_cast<float>(settings.width), static_cast<float>(settings.height) - 5.0f);
