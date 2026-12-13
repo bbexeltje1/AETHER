@@ -1,0 +1,167 @@
+#pragma once
+
+#include <Aether/World/ChunkKey.h>
+#include <Aether/World/PlanetTerrain.h>
+
+#include <array>
+#include <cmath>
+#include <limits>
+#include <utility>
+#include <vector>
+
+namespace aether::world {
+
+struct PlanetPatchVertex {
+    DVec3 position_m{0.0}; // Relative to the planet centre; retain double precision until rebasing.
+    DVec3 normal{0.0};
+    DVec3 direction{0.0};
+    f64 height_m = 0.0;
+};
+
+struct PlanetPatch {
+    ChunkKey key;
+    u32 resolution = 0;
+    std::vector<PlanetPatchVertex> vertices;
+    std::vector<u32> indices;
+};
+
+/// CPU reference mesh builder for one cube-sphere quadtree node. The same
+/// deterministic surface function can later feed compute-generated GPU patches.
+class PlanetPatchBuilder {
+public:
+    static constexpr u32 kMaxResolution = 256;
+
+    static bool build(const PlanetTerrainSettings& settings, const ChunkKey& key,
+                      u32 resolution, PlanetPatch& output, bool add_skirts = false) {
+        if (!key.valid() || resolution == 0 || resolution > kMaxResolution) return false;
+        const PlanetTerrain terrain(settings);
+        if (!terrain.valid()) return false;
+
+        PlanetPatch patch;
+        patch.key = key;
+        patch.resolution = resolution;
+        const u64 side = static_cast<u64>(resolution) + 1;
+        const u64 vertex_count = side * side;
+        const u64 index_count = static_cast<u64>(resolution) * resolution * 6;
+        if (vertex_count > std::numeric_limits<u32>::max()) return false;
+        patch.vertices.reserve(static_cast<usize>(vertex_count));
+        patch.indices.reserve(static_cast<usize>(index_count));
+
+        const u64 tile_count = u64{1} << key.level;
+        const u64 denominator = tile_count * resolution;
+        for (u32 row = 0; row <= resolution; ++row) {
+            for (u32 column = 0; column <= resolution; ++column) {
+                const u64 grid_x = static_cast<u64>(key.x) * resolution + column;
+                const u64 grid_y = static_cast<u64>(key.y) * resolution + row;
+                const f64 u = 2.0 * static_cast<f64>(grid_x) / static_cast<f64>(denominator) - 1.0;
+                const f64 v = 2.0 * static_cast<f64>(grid_y) / static_cast<f64>(denominator) - 1.0;
+                const DVec3 direction = face_direction(key.face, u, v);
+
+                f64 height = 0.0;
+                if (!terrain.sample_height(direction, height)) return false;
+                const f64 radius = settings.radius_m + height;
+                if (!std::isfinite(radius) || radius <= 0.0) return false;
+                patch.vertices.push_back(PlanetPatchVertex{direction * radius, DVec3(0.0),
+                                                            direction, height});
+            }
+        }
+
+        const auto index = [side](u32 x, u32 y) {
+            return static_cast<u32>(static_cast<u64>(y) * side + x);
+        };
+        for (u32 row = 0; row < resolution; ++row) {
+            for (u32 column = 0; column < resolution; ++column) {
+                const u32 a = index(column, row);
+                const u32 b = index(column + 1, row);
+                const u32 c = index(column, row + 1);
+                const u32 d = index(column + 1, row + 1);
+                append_outward_triangle(patch, a, b, d);
+                append_outward_triangle(patch, a, d, c);
+            }
+        }
+        calculate_vertex_normals(patch);
+        if (add_skirts) append_skirts(patch, settings);
+        output = std::move(patch);
+        return true;
+    }
+
+private:
+    static void append_skirts(PlanetPatch& patch, const PlanetTerrainSettings& settings) {
+        const u32 resolution = patch.resolution;
+        const u32 side = resolution + 1;
+        const f64 angular_width = 1.7 / static_cast<f64>(u64{1} << patch.key.level);
+        const f64 sagitta_bound = settings.radius_m * angular_width * angular_width / 8.0;
+        const f64 required_depth = std::max(settings.relief_m * 2.0 + 1.0, sagitta_bound + 1.0);
+        const f64 skirt_depth = std::min(required_depth, settings.radius_m * 0.5);
+
+        std::array<std::vector<u32>, 4> edges;
+        for (u32 i = 0; i <= resolution; ++i) {
+            edges[0].push_back(i);                         // north
+            edges[1].push_back(i * side + resolution);    // east
+            edges[2].push_back(resolution * side + resolution - i); // south, reversed
+            edges[3].push_back((resolution - i) * side);  // west, reversed
+        }
+        for (const auto& edge : edges) {
+            std::vector<u32> skirt_indices;
+            skirt_indices.reserve(edge.size());
+            for (u32 source : edge) {
+                PlanetPatchVertex skirt = patch.vertices[source];
+                skirt.position_m -= skirt.direction * skirt_depth;
+                skirt_indices.push_back(static_cast<u32>(patch.vertices.size()));
+                patch.vertices.push_back(skirt);
+            }
+            for (u32 i = 0; i < resolution; ++i) {
+                const u32 a = edge[i];
+                const u32 b = edge[i + 1];
+                const u32 skirt_a = skirt_indices[i];
+                const u32 skirt_b = skirt_indices[i + 1];
+                append_outward_triangle(patch, a, b, skirt_b);
+                append_outward_triangle(patch, a, skirt_b, skirt_a);
+            }
+        }
+    }
+
+    static DVec3 face_direction(CubeFace face, f64 u, f64 v) {
+        DVec3 cube(0.0);
+        switch (face) {
+        case CubeFace::PositiveX: cube = DVec3(1.0, v, -u); break;
+        case CubeFace::NegativeX: cube = DVec3(-1.0, v, u); break;
+        case CubeFace::PositiveY: cube = DVec3(u, 1.0, -v); break;
+        case CubeFace::NegativeY: cube = DVec3(u, -1.0, v); break;
+        case CubeFace::PositiveZ: cube = DVec3(u, v, 1.0); break;
+        case CubeFace::NegativeZ: cube = DVec3(-u, v, -1.0); break;
+        }
+        return glm::normalize(cube);
+    }
+
+    static void append_outward_triangle(PlanetPatch& patch, u32 a, u32 b, u32 c) {
+        const DVec3& pa = patch.vertices[a].position_m;
+        const DVec3& pb = patch.vertices[b].position_m;
+        const DVec3& pc = patch.vertices[c].position_m;
+        const DVec3 cross = glm::cross(pb - pa, pc - pa);
+        if (glm::dot(cross, pa + pb + pc) >= 0.0) {
+            patch.indices.insert(patch.indices.end(), {a, b, c});
+        } else {
+            patch.indices.insert(patch.indices.end(), {a, c, b});
+        }
+    }
+
+    static void calculate_vertex_normals(PlanetPatch& patch) {
+        for (usize i = 0; i < patch.indices.size(); i += 3) {
+            const u32 a = patch.indices[i];
+            const u32 b = patch.indices[i + 1];
+            const u32 c = patch.indices[i + 2];
+            const DVec3 face = glm::cross(patch.vertices[b].position_m - patch.vertices[a].position_m,
+                                          patch.vertices[c].position_m - patch.vertices[a].position_m);
+            patch.vertices[a].normal += face;
+            patch.vertices[b].normal += face;
+            patch.vertices[c].normal += face;
+        }
+        for (PlanetPatchVertex& vertex : patch.vertices) {
+            const f64 normal_length = glm::length(vertex.normal);
+            vertex.normal = normal_length > 1e-18 ? vertex.normal / normal_length : vertex.direction;
+        }
+    }
+};
+
+} // namespace aether::world
