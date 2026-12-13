@@ -20,6 +20,7 @@
 #include <volk.h>
 #endif
 #include <Aether/Core/CelestialMath.h>
+#include <Aether/Renderer/PlanetaryProjection.h>
 #include <Aether/Renderer/VulkanBootstrap.h>
 #include <vk_mem_alloc.h>
 #include <vector>
@@ -112,6 +113,19 @@ static float g_TerrainSunIntensity = 3.0f;
 static VkPipeline g_SkyPipeline = VK_NULL_HANDLE;
 static VkPipelineLayout g_SkyPipelineLayout = VK_NULL_HANDLE;
 static aether::render::VulkanCameraState g_CameraState;
+
+// Depth attachment owned by the engine, not by the ImGui helper: the helper
+// builds a color-only render pass, so the pass is rebuilt here with a D32
+// depth attachment that terrain depth-tests and depth-writes against.
+static const VkFormat g_DepthFormat = VK_FORMAT_D32_SFLOAT;
+static VkClearValue g_ClearValues[2]{};
+static VkImage g_DepthImage = VK_NULL_HANDLE;
+static VmaAllocation g_DepthAllocation = VK_NULL_HANDLE;
+static VkImageView g_DepthImageView = VK_NULL_HANDLE;
+static VkExtent2D g_DepthExtent{0, 0};
+// Kept so the ImGui main pipeline can be recreated against the rebuilt render
+// pass; the backend copies this struct into its own init info.
+static ImGui_ImplVulkan_PipelineInfo g_ImGuiPipelineInfo;
 
 #ifdef APP_USE_VULKAN_DEBUG_REPORT
 static bool                     g_DebugReportEnabled = false;
@@ -350,6 +364,172 @@ static void SetupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface
     ImGui_ImplVulkanH_CreateOrResizeWindow(g_Instance, g_PhysicalDevice, g_Device, wd, g_QueueFamily, g_Allocator, width, height, g_MinImageCount, 0);
 }
 
+// ---------------------------------------------------------------------------
+// Depth attachment and the planetary render pass.
+//
+// The ImGui helper builds a color-only render pass and framebuffers. Terrain
+// needs a depth buffer, so the pass is rebuilt here with a D32 attachment and
+// the framebuffers are recreated against it. Everything that depends on the
+// pass (ImGui's main pipeline, the sky pipeline, the terrain pipeline) is
+// recreated after every rebuild, including on swap-chain resize.
+// ---------------------------------------------------------------------------
+static void DestroyDepthAttachment()
+{
+    if (g_DepthImageView != VK_NULL_HANDLE) {
+        vkDestroyImageView(g_Device, g_DepthImageView, g_Allocator);
+        g_DepthImageView = VK_NULL_HANDLE;
+    }
+    if (g_DepthImage != VK_NULL_HANDLE) {
+        vmaDestroyImage(g_VmaAllocator, g_DepthImage, g_DepthAllocation);
+        g_DepthImage = VK_NULL_HANDLE;
+        g_DepthAllocation = VK_NULL_HANDLE;
+    }
+    g_DepthExtent = {0, 0};
+}
+
+static bool CreateDepthAttachment(VkExtent2D extent)
+{
+    DestroyDepthAttachment();
+    if (extent.width == 0 || extent.height == 0) return false;
+    VkImageCreateInfo image_info{};
+    image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = g_DepthFormat;
+    image_info.extent = {extent.width, extent.height, 1};
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VmaAllocationCreateInfo allocation_info{};
+    allocation_info.usage = VMA_MEMORY_USAGE_AUTO;
+    allocation_info.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    VkResult result = vmaCreateImage(g_VmaAllocator, &image_info, &allocation_info,
+                                     &g_DepthImage, &g_DepthAllocation, nullptr);
+    if (result != VK_SUCCESS) {
+        g_DepthImage = VK_NULL_HANDLE;
+        g_DepthAllocation = VK_NULL_HANDLE;
+        return false;
+    }
+    VkImageViewCreateInfo view_info{};
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = g_DepthImage;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = g_DepthFormat;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    result = vkCreateImageView(g_Device, &view_info, g_Allocator, &g_DepthImageView);
+    if (result != VK_SUCCESS) {
+        g_DepthImageView = VK_NULL_HANDLE;
+        DestroyDepthAttachment();
+        return false;
+    }
+    g_DepthExtent = extent;
+    return true;
+}
+
+// Replaces wd->RenderPass (created color-only by the ImGui helper) with a pass
+// that also carries the depth attachment, and recreates the framebuffers.
+static bool RebuildDepthRenderPass(ImGui_ImplVulkanH_Window* wd)
+{
+    if (wd->RenderPass != VK_NULL_HANDLE) {
+        vkDestroyRenderPass(g_Device, wd->RenderPass, g_Allocator);
+        wd->RenderPass = VK_NULL_HANDLE;
+    }
+    VkAttachmentDescription attachments[2]{};
+    attachments[0] = wd->AttachmentDesc;
+    if (attachments[0].format == VK_FORMAT_UNDEFINED)
+        attachments[0].format = wd->SurfaceFormat.format;
+    attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    attachments[1].format = g_DepthFormat;
+    attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+    attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference color_reference{};
+    color_reference.attachment = 0;
+    color_reference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference depth_reference{};
+    depth_reference.attachment = 1;
+    depth_reference.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color_reference;
+    subpass.pDepthStencilAttachment = &depth_reference;
+
+    VkSubpassDependency dependencies[2]{};
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].dstSubpass = 0;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].srcAccessMask = 0;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[1].dstSubpass = 0;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dependencies[1].srcAccessMask = 0;
+    dependencies[1].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+
+    VkRenderPassCreateInfo pass_info{};
+    pass_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    pass_info.attachmentCount = 2;
+    pass_info.pAttachments = attachments;
+    pass_info.subpassCount = 1;
+    pass_info.pSubpasses = &subpass;
+    pass_info.dependencyCount = 2;
+    pass_info.pDependencies = dependencies;
+    VkResult result = vkCreateRenderPass(g_Device, &pass_info, g_Allocator, &wd->RenderPass);
+    if (result != VK_SUCCESS) {
+        wd->RenderPass = VK_NULL_HANDLE;
+        return false;
+    }
+
+    const VkImageView depth_view = g_DepthImageView;
+    for (uint32_t i = 0; i < wd->ImageCount; ++i) {
+        ImGui_ImplVulkanH_Frame* frame = &wd->Frames[i];
+        if (frame->Framebuffer != VK_NULL_HANDLE) {
+            vkDestroyFramebuffer(g_Device, frame->Framebuffer, g_Allocator);
+            frame->Framebuffer = VK_NULL_HANDLE;
+        }
+        const VkImageView views[2] = {frame->BackbufferView, depth_view};
+        VkFramebufferCreateInfo framebuffer_info{};
+        framebuffer_info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        framebuffer_info.renderPass = wd->RenderPass;
+        framebuffer_info.attachmentCount = 2;
+        framebuffer_info.pAttachments = views;
+        framebuffer_info.width = static_cast<uint32_t>(wd->Width);
+        framebuffer_info.height = static_cast<uint32_t>(wd->Height);
+        framebuffer_info.layers = 1;
+        result = vkCreateFramebuffer(g_Device, &framebuffer_info, g_Allocator,
+                                     &frame->Framebuffer);
+        if (result != VK_SUCCESS) {
+            frame->Framebuffer = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+    return true;
+}
+
+// Rebuilds depth image, render pass, and framebuffers together; callers then
+// recreate every pipeline built against the pass.
+static bool RebuildPlanetaryRenderTargets(ImGui_ImplVulkanH_Window* wd)
+{
+    const VkExtent2D extent{static_cast<uint32_t>(wd->Width),
+                            static_cast<uint32_t>(wd->Height)};
+    if (!CreateDepthAttachment(extent)) return false;
+    return RebuildDepthRenderPass(wd);
+}
+
 static void CleanupVulkan()
 {
     vkDestroyDescriptorPool(g_Device, g_DescriptorPool, g_Allocator);
@@ -429,9 +609,22 @@ static bool CreateTerrainGpuBuffer(const void* data, VkDeviceSize bytes,
     return true;
 }
 
-static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& scene,
-                                   VkRenderPass render_pass)
+// The terrain pipeline and its layout are recreated whenever the render pass is
+// rebuilt (swap-chain resize or the depth attachment being re-created), so they
+// are owned separately from the uploaded patch buffers.
+static void DestroyTerrainPipeline()
 {
+    if (g_TerrainPipeline != VK_NULL_HANDLE)
+        vkDestroyPipeline(g_Device, g_TerrainPipeline, g_Allocator);
+    if (g_TerrainPipelineLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(g_Device, g_TerrainPipelineLayout, g_Allocator);
+    g_TerrainPipeline = VK_NULL_HANDLE;
+    g_TerrainPipelineLayout = VK_NULL_HANDLE;
+}
+
+static bool CreateTerrainPipeline(VkRenderPass render_pass)
+{
+    DestroyTerrainPipeline();
     const auto vert_bytes = ReadShaderFile(AETHER_TERRAIN_VERT_SPV);
     const auto frag_bytes = ReadShaderFile(AETHER_TERRAIN_FRAG_SPV);
     VkShaderModule vert = CreateShaderModule(vert_bytes);
@@ -518,6 +711,18 @@ static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& sce
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     blend.attachmentCount = 1;
     blend.pAttachments = &blend_attachment;
+    // The render pass carries a D32 depth attachment, so terrain is depth-tested
+    // and depth-written instead of relying on painter order alone. The projection
+    // maps near to 0 and far to 1, so a closer fragment has a smaller value.
+    VkPipelineDepthStencilStateCreateInfo depth_stencil{};
+    depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth_stencil.depthTestEnable = VK_TRUE;
+    depth_stencil.depthWriteEnable = VK_TRUE;
+    depth_stencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    depth_stencil.depthBoundsTestEnable = VK_FALSE;
+    depth_stencil.stencilTestEnable = VK_FALSE;
+    depth_stencil.minDepthBounds = 0.0f;
+    depth_stencil.maxDepthBounds = 1.0f;
     VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic{};
     dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
@@ -532,6 +737,7 @@ static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& sce
     pipeline_info.pViewportState = &viewport;
     pipeline_info.pRasterizationState = &raster;
     pipeline_info.pMultisampleState = &multisample;
+    pipeline_info.pDepthStencilState = &depth_stencil;
     pipeline_info.pColorBlendState = &blend;
     pipeline_info.pDynamicState = &dynamic;
     pipeline_info.layout = g_TerrainPipelineLayout;
@@ -541,7 +747,13 @@ static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& sce
                                        g_Allocator, &g_TerrainPipeline);
     vkDestroyShaderModule(g_Device, vert, g_Allocator);
     vkDestroyShaderModule(g_Device, frag, g_Allocator);
-    if (result != VK_SUCCESS) return false;
+    return result == VK_SUCCESS;
+}
+
+static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& scene,
+                                   VkRenderPass render_pass)
+{
+    if (!CreateTerrainPipeline(render_pass)) return false;
 
     g_TerrainCameraDistanceM = scene.camera_distance_m;
     g_CameraState = scene.camera;
@@ -718,7 +930,6 @@ static glm::mat4 BuildPlanetaryViewProjection(uint32_t width, uint32_t height)
     const double primary_distance = glm::length(camera_world - primary_position);
     const float altitude = std::max(0.1f, static_cast<float>(
         primary_distance - active_body.radius_m - active_body.relief_m));
-    const float near_m = std::max(0.1f, std::min(100.0f, altitude * 0.01f));
     double far_extent = primary_distance + active_body.radius_m +
                         active_body.relief_m * 2.0;
     for (const auto& [id, body] : g_TerrainBodies) {
@@ -730,28 +941,17 @@ static glm::mat4 BuildPlanetaryViewProjection(uint32_t width, uint32_t height)
                               glm::length(camera_world - body_position) + body.radius_m +
                                   body.relief_m * 2.0);
     }
-    const float far_m = static_cast<float>(far_extent);
 
-    const float f = 1.0f / std::tan(55.0f * 3.14159265358979323846f / 360.0f);
-    const float aspect = static_cast<float>(width) / static_cast<float>(std::max(1u, height));
-    glm::mat4 projection(0.0f);
-    projection[0][0] = f / aspect;
-    projection[1][1] = -f; // Vulkan framebuffer Y axis.
-    projection[2][2] = far_m / (near_m - far_m);
-    projection[2][3] = -1.0f;
-    projection[3][2] = (far_m * near_m) / (near_m - far_m);
-
-    const float cp = std::cos(g_CameraState.pitch_radians);
-    const glm::vec3 forward(std::sin(g_CameraState.yaw_radians) * cp,
-        std::sin(g_CameraState.pitch_radians), -std::cos(g_CameraState.yaw_radians) * cp);
-    const glm::vec3 right = glm::normalize(glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f)));
-    const glm::vec3 up = glm::normalize(glm::cross(right, forward));
-    glm::mat4 view_rotation(1.0f);
-    view_rotation[0][0] = right.x; view_rotation[1][0] = right.y; view_rotation[2][0] = right.z;
-    view_rotation[0][1] = up.x;    view_rotation[1][1] = up.y;    view_rotation[2][1] = up.z;
-    view_rotation[0][2] = -forward.x; view_rotation[1][2] = -forward.y;
-    view_rotation[2][2] = -forward.z;
-    return projection * view_rotation;
+    // The depth convention lives in a plain header so it can be unit-tested
+    // without a GPU; this renderer has no Vulkan ICD on CI.
+    aether::render::PlanetaryProjectionSettings projection_settings;
+    projection_settings.width = width;
+    projection_settings.height = height;
+    projection_settings.surface_altitude_m = altitude;
+    projection_settings.far_extent_m = static_cast<float>(far_extent);
+    return aether::render::make_planetary_projection(projection_settings) *
+           aether::render::make_pitch_yaw_view_rotation(g_CameraState.yaw_radians,
+                                                        g_CameraState.pitch_radians);
 }
 
 static void RenderTerrain(VkCommandBuffer command_buffer, uint32_t width, uint32_t height)
@@ -767,10 +967,9 @@ static void RenderTerrain(VkCommandBuffer command_buffer, uint32_t width, uint32
     vkCmdSetViewport(command_buffer, 0, 1, &vk_viewport);
     vkCmdSetScissor(command_buffer, 0, 1, &scissor);
     vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, g_TerrainPipeline);
-    // The sandbox render pass has no depth attachment yet, so draw far patches
-    // before near ones. For a convex planet this gives correct occlusion; it is
-    // also exactly the ordering a depth pass would preserve. Replace this with a
-    // real depth attachment when the render pass gains one.
+    // Depth testing against the D32 attachment resolves occlusion, so the sort
+    // only affects performance: near-to-far lets early depth rejection discard
+    // hidden fragments. Ties break on the id to keep frames reproducible.
     std::vector<std::pair<double, uint64_t>> draw_order;
     draw_order.reserve(g_TerrainDrawPatchIds.size());
     for (const uint64_t id : g_TerrainDrawPatchIds) {
@@ -795,8 +994,8 @@ static void RenderTerrain(VkCommandBuffer command_buffer, uint32_t width, uint32
     }
     std::sort(draw_order.begin(), draw_order.end(),
               [](const auto& a, const auto& b) {
-                  if (a.first != b.first) return a.first > b.first;
-                  return a.second > b.second;
+                  if (a.first != b.first) return a.first < b.first;
+                  return a.second < b.second;
               });
     for (const auto& [distance2, id] : draw_order) {
         (void)distance2;
@@ -858,16 +1057,22 @@ static void DestroyTerrainResources()
     g_TerrainGpuPatches.clear();
     g_TerrainDrawPatchIds.clear();
     g_TerrainUploadCompletions.clear();
-    if (g_TerrainPipeline != VK_NULL_HANDLE) vkDestroyPipeline(g_Device, g_TerrainPipeline, g_Allocator);
-    if (g_TerrainPipelineLayout != VK_NULL_HANDLE)
-        vkDestroyPipelineLayout(g_Device, g_TerrainPipelineLayout, g_Allocator);
-    g_TerrainPipeline = VK_NULL_HANDLE;
-    g_TerrainPipelineLayout = VK_NULL_HANDLE;
+    DestroyTerrainPipeline();
 }
 
 
-static bool CreateSkyResources(VkRenderPass render_pass)
+static void DestroySkyPipeline()
 {
+    if (g_SkyPipeline != VK_NULL_HANDLE) vkDestroyPipeline(g_Device, g_SkyPipeline, g_Allocator);
+    if (g_SkyPipelineLayout != VK_NULL_HANDLE)
+        vkDestroyPipelineLayout(g_Device, g_SkyPipelineLayout, g_Allocator);
+    g_SkyPipeline = VK_NULL_HANDLE;
+    g_SkyPipelineLayout = VK_NULL_HANDLE;
+}
+
+static bool CreateSkyPipeline(VkRenderPass render_pass)
+{
+    DestroySkyPipeline();
     const auto vert_bytes = ReadShaderFile(AETHER_SKY_VERT_SPV);
     const auto frag_bytes = ReadShaderFile(AETHER_SKY_FRAG_SPV);
     VkShaderModule vert = CreateShaderModule(vert_bytes);
@@ -961,13 +1166,14 @@ static bool CreateSkyResources(VkRenderPass render_pass)
     return result == VK_SUCCESS;
 }
 
+static bool CreateSkyResources(VkRenderPass render_pass)
+{
+    return CreateSkyPipeline(render_pass);
+}
+
 static void DestroySkyResources()
 {
-    if (g_SkyPipeline != VK_NULL_HANDLE) vkDestroyPipeline(g_Device, g_SkyPipeline, g_Allocator);
-    if (g_SkyPipelineLayout != VK_NULL_HANDLE)
-        vkDestroyPipelineLayout(g_Device, g_SkyPipelineLayout, g_Allocator);
-    g_SkyPipeline = VK_NULL_HANDLE;
-    g_SkyPipelineLayout = VK_NULL_HANDLE;
+    DestroySkyPipeline();
 }
 
 static void RenderSky(VkCommandBuffer command_buffer, uint32_t width, uint32_t height)
@@ -996,6 +1202,11 @@ static void RenderSky(VkCommandBuffer command_buffer, uint32_t width, uint32_t h
 
 static void FrameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* draw_data)
 {
+    // Attachment 0 is the swap-chain image, attachment 1 the depth buffer. The
+    // color value is filled in by the caller; depth clears to the far plane.
+    g_ClearValues[0] = wd->ClearValue;
+    g_ClearValues[1].depthStencil.depth = 1.0f;
+    g_ClearValues[1].depthStencil.stencil = 0;
     VkSemaphore image_acquired_semaphore  = wd->FrameSemaphores[wd->SemaphoreIndex].ImageAcquiredSemaphore;
     VkSemaphore render_complete_semaphore = wd->FrameSemaphores[wd->SemaphoreIndex].RenderCompleteSemaphore;
     VkResult err = vkAcquireNextImageKHR(g_Device, wd->Swapchain, UINT64_MAX, image_acquired_semaphore, VK_NULL_HANDLE, &wd->FrameIndex);
@@ -1030,8 +1241,8 @@ static void FrameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* draw_data)
         info.framebuffer = fd->Framebuffer;
         info.renderArea.extent.width = wd->Width;
         info.renderArea.extent.height = wd->Height;
-        info.clearValueCount = 1;
-        info.pClearValues = &wd->ClearValue;
+        info.clearValueCount = 2;
+        info.pClearValues = g_ClearValues;
         vkCmdBeginRenderPass(fd->CommandBuffer, &info, VK_SUBPASS_CONTENTS_INLINE);
     }
 
@@ -1201,6 +1412,14 @@ int aether::render::run_vulkan_window(
     style.ScaleAllSizes(main_scale);        // Bake a fixed style scale. (until we have a solution for dynamic style scaling, changing this requires resetting Style + calling this again)
     style.FontScaleDpi = main_scale;        // Set initial font scale. (in docking branch: using io.ConfigDpiScaleFonts=true automatically overrides this for every window depending on the current monitor)
 
+    // Replace the color-only pass from the ImGui helper with the depth-capable
+    // one before any pipeline is built against it.
+    if (!RebuildPlanetaryRenderTargets(wd))
+    {
+        fprintf(stderr, "AETHER: could not create the depth attachment or render pass.\n");
+        return 1;
+    }
+
     // Setup Platform/Renderer backends
     ImGui_ImplSDL3_InitForVulkan(window);
     ImGui_ImplVulkan_InitInfo init_info = {};
@@ -1219,6 +1438,9 @@ int aether::render::run_vulkan_window(
     init_info.PipelineInfoMain.Subpass = 0;
     init_info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     init_info.CheckVkResultFn = check_vk_result;
+    // Remember the ImGui pipeline description so it can be recreated after a
+    // swap-chain rebuild (the render pass handle changes).
+    g_ImGuiPipelineInfo = init_info.PipelineInfoMain;
     ImGui_ImplVulkan_Init(&init_info);
     if (!CreateSkyResources(wd->RenderPass))
         fprintf(stderr, "AETHER: sky pipeline unavailable; continuing without it.\n");
@@ -1299,6 +1521,22 @@ int aether::render::run_vulkan_window(
             ImGui_ImplVulkan_SetMinImageCount(g_MinImageCount);
             ImGui_ImplVulkanH_CreateOrResizeWindow(g_Instance, g_PhysicalDevice, g_Device, wd, g_QueueFamily, g_Allocator, fb_width, fb_height, g_MinImageCount, 0);
             g_MainWindowData.FrameIndex = 0;
+            // The helper rebuilt the pass and framebuffers color-only; restore the
+            // depth attachment and recreate every pipeline against the new pass.
+            if (RebuildPlanetaryRenderTargets(wd))
+            {
+                g_ImGuiPipelineInfo.RenderPass = wd->RenderPass;
+                ImGui_ImplVulkan_CreateMainPipeline(&g_ImGuiPipelineInfo);
+                if (!CreateSkyPipeline(wd->RenderPass))
+                    fprintf(stderr, "AETHER: sky pipeline unavailable after resize.\n");
+                if (!CreateTerrainPipeline(wd->RenderPass))
+                    fprintf(stderr, "AETHER: terrain pipeline unavailable after resize.\n");
+            }
+            else
+            {
+                fprintf(stderr, "AETHER: depth attachment rebuild failed; stopping.\n");
+                done = true;
+            }
             g_SwapChainRebuild = false;
         }
 
@@ -1338,6 +1576,7 @@ int aether::render::run_vulkan_window(
     check_vk_result(err);
     DestroyTerrainResources();
     DestroySkyResources();
+    DestroyDepthAttachment();
     ImGui_ImplVulkan_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();

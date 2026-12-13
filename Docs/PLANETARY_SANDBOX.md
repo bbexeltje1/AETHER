@@ -47,8 +47,8 @@ The renderer must progress from a verified SDL3/Vulkan window and minimal mesh t
 ### Current implementation status
 
 - **Gate 1 — Implemented, runtime verification pending:** an optional `AetherPlanetaryGame` target creates an SDL3 window, Vulkan instance/device/swapchain, VMA allocator, volk loader, and Dear ImGui overlay. Shaders compile through a CMake/glslang target. The target is opt-in (`AETHER_BUILD_PLANETARY_APP=ON`) so headless builds keep working. Real GPU/driver evidence still has to be recorded on Windows and Linux.
-- **Gate 2 — Foundation complete:** `WorldPosition`, `FloatingOrigin`, `DVec3`/`DQuat`/`DTransform`, `LocalFrame`, `CelestialSystem`, stable body/chunk ids, deterministic noise, a bounded prioritized chunk queue, and a cancellation-aware planet streamer exist with 120 core test cases. `PhysicsWorld::shift_world` rebases Jolt bodies and hinge anchors without activating sleeping bodies. The general worker queue is still FIFO internally; the streaming queue on top of it is bounded and prioritized.
-- **Gate 3 — First GPU slice implemented:** deterministic cube-sphere patches render with camera-relative transforms, per-body double-precision positions and quaternion rotation, view-dependent LOD with optional frustum/horizon culling and hysteresis, a procedural star/sun sky, dynamic sun direction, and separate planet/moon patch caches. Patches also carry sampled biome albedo/roughness/water, so climate and material transitions are visible without texture assets. The render pass still has no depth attachment, so terrain is painter-sorted far-to-near; atmosphere, clouds, shadows, and GPU-driven vegetation are not implemented.
+- **Gate 2 — Foundation complete:** `WorldPosition`, `FloatingOrigin`, `DVec3`/`DQuat`/`DTransform`, `LocalFrame`, `CelestialSystem`, stable body/chunk ids, deterministic noise, a bounded prioritized chunk queue, and a cancellation-aware planet streamer exist with 121 core test cases. `PhysicsWorld::shift_world` rebases Jolt bodies and hinge anchors without activating sleeping bodies. The general worker queue is still FIFO internally; the streaming queue on top of it is bounded and prioritized.
+- **Gate 3 — First GPU slice implemented:** deterministic cube-sphere patches render with camera-relative transforms, per-body double-precision positions and quaternion rotation, view-dependent LOD with optional frustum/horizon culling and hysteresis, a procedural star/sun sky, dynamic sun direction, and separate planet/moon patch caches. Patches also carry sampled biome albedo/roughness/water, so climate and material transitions are visible without texture assets. The render pass now carries a D32 depth attachment that terrain depth-tests against; atmosphere, clouds, shadows, and GPU-driven vegetation are not implemented.
 - **Gates 4–8 — Not started:** no hybrid editable volumes, spacecraft loop, new mining/building game systems, or planetary persistence have been implemented.
 
 This status is deliberately separate from the legacy outpost test status. The GPU slice proves the coordinate/LOD/celestial architecture; it does not by itself satisfy the landable-volume or gameplay gates.
@@ -144,9 +144,20 @@ fewer vertices, so the startup root set remains around 70 ms. Flattening water
 vertices costs one branch per vertex and no extra sampling, because the sea-level
 sample comes from the same biome query.
 
-**Known limits in this slice:** the sandbox render pass has no depth attachment
-(painter order only), terrain generation is CPU-side, and planetary atmosphere/
-geomorphing are absent. Near a body the camera is now body-anchored (it spins and
+**Depth.** The engine replaces the color-only render pass from the ImGui helper
+with one that also carries a `VK_FORMAT_D32_SFLOAT` depth attachment; the pass,
+framebuffers, and every dependent pipeline (ImGui, sky, terrain) are rebuilt
+together on swap-chain resize. Terrain depth-tests and depth-writes with
+`VK_COMPARE_OP_LESS_OR_EQUAL` against a 0..1 Vulkan-convention projection, so
+inter-patch and future object occlusion no longer depend on draw order; patches
+are still sorted near-to-far purely so early depth rejection saves shading. The
+projection and its depth properties live in `PlanetaryProjection.h` and are unit
+tested, because this build environment has no Vulkan ICD to run the pipeline.
+
+**Known limits in this slice:** the depth attachment is not yet used for a
+transparent water pass, shadow mapping, or a reverse-Z float depth buffer; the
+sky is drawn first with depth test disabled and does not write depth. Terrain
+generation is CPU-side, and planetary atmosphere/geomorphing are absent. Near a body the camera is now body-anchored (it spins and
 translates with the body); above ten body radii it becomes free-flying, and the
 hand-off deliberately waits one frame to avoid a teleport. Those are explicit
 next steps, not hidden assumptions.

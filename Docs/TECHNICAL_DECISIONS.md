@@ -380,3 +380,38 @@ replace the flattened geometry with a real ocean surface.
 that every water vertex has exactly the sea-level radius, a unit radial normal
 aligned with its direction, and a sub-sea-level sampled height, while land vertices
 stay above the shell.
+
+---
+
+## ADR-0021 — Terrain depth-tests against a D32 attachment the engine owns
+
+**Decision.** After the ImGui helper creates the swap chain and its color-only
+render pass, the engine creates a `VK_FORMAT_D32_SFLOAT` image and *replaces*
+`ImGui_ImplVulkanH_Window::RenderPass` with a pass that carries both attachments,
+then recreates the framebuffers. Clear values are provided for both attachments.
+The terrain pipeline gains a `VkPipelineDepthStencilStateCreateInfo` with
+`depthTestEnable`/`depthWriteEnable` true and `VK_COMPARE_OP_LESS_OR_EQUAL`; the
+sky keeps depth test and write disabled and must stay drawn before terrain.
+Pipelines (ImGui main, sky, terrain) are recreated whenever the pass is rebuilt,
+which includes swap-chain resize. Patches stay sorted, now near-to-far, purely so
+early depth rejection saves fragment shading.
+
+**Why.** Painter order can only be correct for convex geometry. Once terrain
+patches, skirting, and any object share the frame, overlapping patches at LOD
+boundaries need per-fragment ordering, and `PlanetaryProjection.h` gives the 0..1
+Vulkan depth convention that `LESS_OR_EQUAL` needs. Owning the pass in engine code
+also keeps the ImGui helper a helper: the alternative (making the app build its
+own swap chain and pass) duplicates code that the backend already maintains.
+
+**Cost.** One extra full-resolution depth image (~4 bytes per pixel at D32). Every
+pipeline now depends on a pass that only exists after the first swap-chain build,
+so the resize path had to be rewritten to recreate depth image, pass,
+framebuffers, and all three pipelines in order. Reverse-Z would improve far-plane
+precision further but requires flipping every comparison and the clear value, so
+it is deferred until the renderer has more than one depth-using pipeline.
+
+**Tests.** The projection helper is asserted directly in `AetherTests_Renderer`:
+near maps to 0, far to 1, depth is monotonic in distance, a valley beats the ridge
+behind it under `LESS_OR_EQUAL`, the aspect/Y-flip convention holds, and a
+gimbal-locked view still produces an orthonormal basis. The Vulkan calls
+themselves are compile/link-gated only — this environment has no ICD.

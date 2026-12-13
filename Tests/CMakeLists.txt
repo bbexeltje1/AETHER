@@ -39,5 +39,6 @@ aether_add_test_suite(AetherTests_Game
     Game/OutpostColliderTests.cpp Game/CharacterInteractionTests.cpp
     Game/DozerBladeTests.cpp Game/CrawlerExcavatorTests.cpp)
 target_link_libraries(AetherTests_Game PRIVATE AetherGameWorld)
-aether_add_test_suite(AetherTests_Renderer Renderer/RendererTests.cpp)
+aether_add_test_suite(AetherTests_Renderer Renderer/RendererTests.cpp
+    Renderer/PlanetaryProjectionTests.cpp)
 set_tests_properties(AetherTests_Physics PROPERTIES TIMEOUT 300)
