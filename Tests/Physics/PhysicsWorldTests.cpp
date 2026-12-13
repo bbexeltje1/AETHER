@@ -137,6 +137,31 @@ TEST_CASE("Virtual character supports sprint, jump, and render interpolation", "
           world.get_character_state(walker).velocity.x + 1.0f);
 }
 
+TEST_CASE("Virtual character rejects non-finite movement settings", "[physics][character]") {
+    PhysicsWorld world;
+    CharacterDefinition definition;
+    definition.max_speed = std::numeric_limits<f32>::infinity();
+    CHECK(world.create_character(definition) == kInvalidCharacterId);
+    definition = CharacterDefinition{};
+    definition.max_slope_degrees = std::numeric_limits<f32>::infinity();
+    CHECK(world.create_character(definition) == kInvalidCharacterId);
+    definition = CharacterDefinition{};
+    definition.sprint_speed = std::numeric_limits<f32>::infinity();
+    CHECK(world.create_character(definition) == kInvalidCharacterId);
+    definition = CharacterDefinition{};
+    definition.jump_speed = std::numeric_limits<f32>::quiet_NaN();
+    CHECK(world.create_character(definition) == kInvalidCharacterId);
+    definition = CharacterDefinition{};
+    definition.ground_acceleration = std::numeric_limits<f32>::infinity();
+    CHECK(world.create_character(definition) == kInvalidCharacterId);
+    definition = CharacterDefinition{};
+    definition.air_acceleration = std::numeric_limits<f32>::quiet_NaN();
+    CHECK(world.create_character(definition) == kInvalidCharacterId);
+    definition = CharacterDefinition{};
+    definition.step_height = std::numeric_limits<f32>::infinity();
+    CHECK(world.create_character(definition) == kInvalidCharacterId);
+}
+
 TEST_CASE("Virtual character steps onto terrain and collides with vehicles", "[physics][character][vehicle][terrain]") {
     PhysicsWorldSettings settings;
     settings.gravity = Vec3(0.0f, -9.81f, 0.0f);

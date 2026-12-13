@@ -519,7 +519,12 @@ CharacterId PhysicsWorld::create_character(const CharacterDefinition& definition
     if (!impl_ || !is_finite(definition.position) || !(definition.radius > 0.05f) ||
         !(definition.half_height >= 0.0f) || !(definition.max_speed > 0.0f) ||
         !std::isfinite(definition.radius) || !std::isfinite(definition.half_height) ||
-        !std::isfinite(definition.max_slope_degrees)) return kInvalidCharacterId;
+        !std::isfinite(definition.max_slope_degrees) ||
+        !std::isfinite(definition.max_speed) || !std::isfinite(definition.sprint_speed) ||
+        !std::isfinite(definition.jump_speed) ||
+        !std::isfinite(definition.ground_acceleration) ||
+        !std::isfinite(definition.air_acceleration) ||
+        !std::isfinite(definition.step_height)) return kInvalidCharacterId;
     JPH::Ref<JPH::CharacterVirtualSettings> settings = new JPH::CharacterVirtualSettings();
     JPH::RefConst<JPH::Shape> capsule = new JPH::CapsuleShape(definition.half_height,
                                                               definition.radius);
