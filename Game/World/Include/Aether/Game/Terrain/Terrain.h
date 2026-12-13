@@ -77,6 +77,13 @@ struct TerrainSettings {
     f32 height_scale = 6.0f;
     f32 noise_frequency = 0.06f;
     u32 octaves = 3;
+    bool use_planetary_biomes = false;
+    f64 biome_planet_radius_m = 300.0;
+    f64 biome_relief_m = 14.0;
+    f64 biome_sea_level_m = -2.0;
+    f64 biome_beach_width_m = 1.5;
+    f64 biome_alpine_height_m = 8.0;
+    f32 biome_moisture_bias = 0.0f;
 
     f32 world_size_x() const { return static_cast<f32>(chunk_count_x * chunk_resolution) * cell_size; }
     f32 world_size_z() const { return static_cast<f32>(chunk_count_z * chunk_resolution) * cell_size; }
@@ -111,6 +118,8 @@ public:
     void set_height_at(u32 local_x, u32 local_z, f32 height);
     TerrainMaterial material_at(u32 local_x, u32 local_z) const;
     void set_material_at(u32 local_x, u32 local_z, TerrainMaterial material);
+    Vec4 biome_tint_at(u32 local_x, u32 local_z) const;
+    void set_biome_tint_at(u32 local_x, u32 local_z, const Vec4& tint);
 
     bool dirty() const { return dirty_; }
     void mark_dirty() { dirty_ = true; }
@@ -166,6 +175,8 @@ private:
     /// addressed by one field and not another.
     std::vector<f32> water_;
     std::vector<f32> moisture_;
+    /// Per-vertex generated biome albedo. W=0 keeps the legacy material tint.
+    std::vector<Vec4> biome_tints_;
     f32 loose_volume_ = 0.0f;
     bool dirty_ = true;
     TerrainSampleBounds height_dirty_bounds_{};
