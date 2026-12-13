@@ -87,6 +87,7 @@ aether_add_test_suite(AetherTests_Game
     Game/ElectricalTests.cpp
     Game/WorldSimulationTests.cpp
     Game/TerrainTests.cpp
+    Game/SoilPhysicsTests.cpp
     Game/OutpostTests.cpp
     Game/OutpostColliderTests.cpp
     Game/CharacterInteractionTests.cpp

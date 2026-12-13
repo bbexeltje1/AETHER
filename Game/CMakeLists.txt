@@ -15,6 +15,8 @@ add_library(AetherGameWorld STATIC
     World/Source/Terrain/TerrainTransfer.cpp
     World/Source/Terrain/TerrainPhysicsSync.cpp
     World/Source/Terrain/TerrainWater.cpp
+    World/Source/Terrain/SoilMaterial.cpp
+    World/Source/Terrain/SoilPhysics.cpp
     World/Source/Vehicle/DozerBlade.cpp
     World/Source/Vehicle/RoverTerrainInteractor.cpp
     World/Source/Vehicle/CrawlerExcavator.cpp
@@ -49,6 +51,8 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES
     World/Source/Terrain/TerrainTransfer.cpp
     World/Source/Terrain/TerrainPhysicsSync.cpp
     World/Source/Terrain/TerrainWater.cpp
+    World/Source/Terrain/SoilMaterial.cpp
+    World/Source/Terrain/SoilPhysics.cpp
     World/Source/Vehicle/DozerBlade.cpp
     World/Source/Vehicle/RoverTerrainInteractor.cpp
     World/Source/Vehicle/CrawlerExcavator.cpp
