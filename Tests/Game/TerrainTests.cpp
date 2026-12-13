@@ -9,6 +9,7 @@
 #include <Aether/Game/Vehicle/TerrainVehicleGrip.h>
 #include <Aether/Game/Vehicle/RoverTerrainInteractor.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <set>

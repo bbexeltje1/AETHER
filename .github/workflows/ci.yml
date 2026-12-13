@@ -144,8 +144,24 @@ jobs:
             tail -25 configure.log | while IFS= read -r line; do echo "::error::$line"; done
           fi
 
+      # A bare `cmake --build` reports only "exit code 1"; the compiler's message
+      # goes to the log, and the log endpoint is not always reachable (it redirects
+      # to blob storage). Tee the build and promote the first diagnostic into an
+      # annotation so the failure names its cause on the PR without opening logs.
       - name: Build
-        run: cmake --build build/ci --config Release --parallel
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --build build/ci --config Release --parallel 2>&1 | tee build.log
+
+      - name: Report build error
+        if: failure()
+        shell: bash
+        run: |
+          grep -E "error [A-Z]+[0-9]+|fatal error" build.log | head -20 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
+          tail -30 build.log | while IFS= read -r line; do echo "::error::$line"; done
 
       - name: Test
         run: ctest --test-dir build/ci -C Release --output-on-failure
@@ -268,7 +284,16 @@ jobs:
         shell: bash
         run: |
           # Linking is the real test: LNK2038/LNK2005/LNK1169 surface here.
-          cmake --build build/rt --config Release --parallel 2
+          set -o pipefail
+          cmake --build build/rt --config Release --parallel 2 2>&1 | tee link.log
+
+      - name: Report link error
+        if: failure()
+        shell: bash
+        run: |
+          grep -E "error [A-Z]+[0-9]+|fatal error" link.log | head -20 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
 
       # Run each suite separately so a fail-fast crash (0xc0000409) can be
       # attributed to one binary and one test, not just "a test crashed".

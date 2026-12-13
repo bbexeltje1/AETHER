@@ -8,6 +8,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+// <cmath> is here for std::abs on floats. GCC happens to provide it through
+// <algorithm> inside Math.h, MSVC does not: without this the file fails to
+// compile on Windows with "std::abs is ambiguous" / "not a member of std".
+#include <cmath>
+
 using namespace aether;
 
 namespace {
