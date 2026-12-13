@@ -59,6 +59,30 @@ TEST_CASE("SCM active-domain candidate enumeration is bounded and allocation-fre
         [&](std::int32_t, std::int32_t) { FAIL("invalid bounds must not enumerate"); });
 }
 
+
+TEST_CASE("SCM groups four-neighbour hits and computes convex-hull correction",
+          "[game][soil][scm]") {
+    const std::vector<ScmGridCoord> hits{
+        {0, 0}, {1, 0}, {0, 1}, {1, 1}, {1, 1}};
+    const auto patches = ScmNodeSolver::build_contact_patches(hits, 0.1f);
+    REQUIRE(patches.size() == 1);
+    REQUIRE(patches[0].nodes.size() == 4);
+    REQUIRE(patches[0].area_m2 == Approx(0.01f).margin(1.0e-6f));
+    REQUIRE(patches[0].perimeter_m == Approx(0.4f).margin(1.0e-6f));
+    REQUIRE(patches[0].oob_m_inv == Approx(20.0f).margin(1.0e-4f));
+}
+
+TEST_CASE("SCM keeps diagonal-only hits in separate contact patches",
+          "[game][soil][scm]") {
+    const std::vector<ScmGridCoord> hits{{0, 0}, {1, 1}, {8, 8}, {8, 9}};
+    const auto patches = ScmNodeSolver::build_contact_patches(hits, 0.2f);
+    REQUIRE(patches.size() == 3);
+    REQUIRE(patches[0].nodes.size() == 1);
+    REQUIRE(patches[1].nodes.size() == 1);
+    REQUIRE(patches[2].nodes.size() == 2);
+    REQUIRE(patches[0].oob_m_inv == 0.0f);
+}
+
 TEST_CASE("SCM node solver follows elastic trial and Bekker plastic yield", "[game][soil][scm]") {
     auto material = soil_material_preset(SoilMaterialId::Sand);
     ScmNodeState node;
