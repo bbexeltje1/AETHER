@@ -52,6 +52,38 @@ reports "not recognized" even when the file is present.
 **launches the game window**. It is idempotent: run it again after a `git pull` and
 it only rebuilds what changed. Delete `build\win` to force a clean build.
 
+### If the game does not look like it changed
+
+The most common cause is a checkout that is behind, not a broken build. A stale
+tree compiles and tests perfectly and then launches an old game — and an old
+`run.bat` may not even launch a game, only render PNGs. This is easy to mistake
+for a rendering bug, so `run.bat` now checks at startup and prints a `[WARNING]
+THIS CHECKOUT IS STALE - N commit(s) behind` banner when it happens.
+
+`git pull` cannot fix a stale checkout if its remote-tracking refs are wrong: a
+pull can only update from `origin/<branch>`, so if that ref is missing or stale
+the pull truthfully reports "Already up to date" while commits are missing. Use:
+
+```bat
+force-pull.bat
+```
+
+which fetches the branch straight into `origin/<branch>` (a refspec, so it cannot
+be fooled), hard-resets onto it, and prints the resulting commit. It takes an
+optional branch name: `force-pull.bat dev`. It discards uncommitted changes.
+
+Confirm you have the code you expect before reporting a bug:
+
+```bat
+git --no-pager log --oneline -1
+```
+
+### `run.bat` cannot launch the game on an old checkout
+
+If you see `Build + play game: run.bat PLAY=1` in the output, that is a `run.bat`
+from before M0 and it does not build the playable game by default. Run
+`force-pull.bat`.
+
 Two optional steps are off by default, because a normal run should go straight to
 the window:
 
