@@ -310,8 +310,8 @@ int main() {
         "AETHER Planetary Sandbox — SDL3 + Vulkan",
         std::move(terrain_scene),
         [&celestial, &planet_runtime, &moon_runtime, &moon, &planet_biome_system,
-         &previous_body_states, &camera_anchor_body, &have_previous_bodies,
-         &time_scale, start_time](
+         &moon_biome_system, &previous_body_states, &camera_anchor_body,
+         &have_previous_bodies, &time_scale, start_time](
             const aether::render::VulkanFrameStats& stats,
             const aether::render::VulkanCameraState& camera,
             aether::render::VulkanTerrainScene& frame_terrain) {
@@ -399,17 +399,23 @@ int main() {
             // input update on the same thread as this callback.
             frame_terrain.clamp_to_surface = true;
             frame_terrain.camera_minimum_clearance_m = 3.0;
+            // Both recipes are captured: the engine asks for whichever body the
+            // camera is actually nearest, so the moon must not inherit the
+            // planet's oceans and relief.
             std::shared_ptr<const PlanetTerrainBiomeSystem> planet_recipe = planet_biome_system;
+            std::shared_ptr<const PlanetTerrainBiomeSystem> moon_recipe = moon_biome_system;
             frame_terrain.sample_surface_height =
-                [planet_recipe](const std::array<double, 3>& body_relative_m,
-                                double& height_m) {
-                    if (!planet_recipe) return false;
+                [planet_recipe, moon_recipe](std::uint64_t body_id,
+                                             const std::array<double, 3>& body_relative_m,
+                                             double& height_m) {
+                    const auto& recipe = body_id == kMoonId ? moon_recipe : planet_recipe;
+                    if (!recipe) return false;
                     const DVec3 relative(body_relative_m[0], body_relative_m[1],
                                          body_relative_m[2]);
                     const double length = glm::length(relative);
                     if (!(length > 1e-9)) return false;
                     aether::f64 height = 0.0;
-                    if (!planet_recipe->sample_height(relative / length, height)) return false;
+                    if (!recipe->sample_height(relative / length, height)) return false;
                     height_m = height;
                     return true;
                 };

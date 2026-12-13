@@ -126,7 +126,8 @@ static aether::render::VulkanCameraState g_CameraState;
 // Surface-clearance policy from the last scene, applied after input movement.
 static bool g_ClampToSurface = false;
 static double g_MinimumClearanceM = 2.0;
-static std::function<bool(const std::array<double, 3>&, double&)> g_SampleSurfaceHeight;
+static std::function<bool(std::uint64_t, const std::array<double, 3>&, double&)>
+    g_SampleSurfaceHeight;
 
 // Depth attachment owned by the engine, not by the ImGui helper: the helper
 // builds a color-only render pass, so the pass is rebuilt here with a D32
@@ -1391,10 +1392,11 @@ static void ApplySurfaceClearance() {
         const auto& q = active_body.rotation_xyzw;
         const aether::DQuat body_rotation(q[3], q[0], q[1], q[2]);
         const aether::DQuat inverse_rotation = glm::conjugate(body_rotation);
-        const auto sampler = [](const aether::DVec3& local_direction, aether::f64& height) {
+        const auto sampler = [body_id = active_body.id](
+                                 const aether::DVec3& local_direction, aether::f64& height) {
             const std::array<double, 3> direction{local_direction.x, local_direction.y,
                                                   local_direction.z};
-            return g_SampleSurfaceHeight(direction, height);
+            return g_SampleSurfaceHeight(body_id, direction, height);
         };
         aether::DVec3 local_after = inverse_rotation * after;
         aether::f64 clearance = 0.0;

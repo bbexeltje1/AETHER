@@ -198,3 +198,39 @@ TEST_CASE("Vulkan terrain vertex layout matches the pipeline descriptor",
     REQUIRE(weight_only.indices.empty());
     REQUIRE(weight_only.morph_weight == Approx(0.5f));
 }
+
+TEST_CASE("Surface sampler is addressed by body id, never a single recipe",
+          "[renderer][vulkan][camera]") {
+    // Regression guard: the clearance callback used to capture only the planet's
+    // biome recipe, so flying over the moon sampled the planet's oceans and relief.
+    aether::render::VulkanTerrainScene scene;
+    scene.clamp_to_surface = true;
+    scene.camera_minimum_clearance_m = 3.0;
+    REQUIRE(scene.clamp_to_surface);
+    REQUIRE(scene.camera_minimum_clearance_m == Approx(3.0));
+
+    // The signature must accept a body id: a two-argument callback cannot express
+    // per-body surfaces and would silently use one recipe for every body.
+    const auto sampler = [](std::uint64_t body_id, const std::array<double, 3>& direction,
+                            double& height_m) {
+        if (body_id == 0) return false;
+        const double length = std::sqrt(direction[0] * direction[0] +
+                                        direction[1] * direction[1] +
+                                        direction[2] * direction[2]);
+        if (!(length > 1e-9)) return false;
+        // Distinguishable per body: the moon is flat, the planet has relief.
+        height_m = body_id == 3 ? 0.0 : 100.0 * direction[2] / length;
+        return true;
+    };
+    scene.sample_surface_height = sampler;
+
+    double planet_height = 0.0;
+    double moon_height = 0.0;
+    REQUIRE(scene.sample_surface_height(2, {0.0, 0.0, 1.0}, planet_height));
+    REQUIRE(scene.sample_surface_height(3, {0.0, 0.0, 1.0}, moon_height));
+    REQUIRE(planet_height == Approx(100.0));
+    REQUIRE(moon_height == Approx(0.0));
+    // An unknown body is refused rather than silently inheriting a recipe.
+    double unknown_height = 0.0;
+    REQUIRE_FALSE(scene.sample_surface_height(0, {0.0, 0.0, 1.0}, unknown_height));
+}

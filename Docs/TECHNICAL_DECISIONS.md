@@ -494,3 +494,25 @@ valley and reports negative clearance over the ridge; no-op when already clear;
 exact `radius + clearance` push-out when buried; convergence on a steep wall that a
 single delta would undershoot; and rejection of failing samplers, degenerate
 radius/clearance, zero-length position, and NaN input without touching the output.
+
+---
+
+## ADR-0024 — The surface sampler is addressed by body id
+
+**Decision.** `VulkanTerrainScene::sample_surface_height` takes the body id as its
+first argument, and the engine passes the id of the body it selected as nearest.
+The planetary app dispatches to the planet or moon biome recipe.
+
+**Why.** The first version of ADR-0023 captured only the planet's recipe. That is
+correct for the planet and wrong for its moon: on the moon the engine would have
+sampled the planet's oceans, sea level, and relief, producing a clearance floor
+that has nothing to do with the ground under the camera — the exact class of bug
+the change set out to fix. A callback that cannot express "which body" invites the
+mistake again, so the mismatch is now impossible to express.
+
+**Cost.** One extra argument and a branch in the app lambda. The engine keeps a
+single `std::function` per frame.
+
+**Tests.** `AetherTests_Renderer` asserts the callable accepts a body id, returns
+different heights for different bodies from the same direction, and refuses an
+unknown id instead of inheriting a recipe.

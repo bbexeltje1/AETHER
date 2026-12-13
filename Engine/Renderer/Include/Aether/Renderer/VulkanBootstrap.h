@@ -87,7 +87,11 @@ struct VulkanTerrainScene {
     /// supplied by the app because only it owns the terrain recipe.
     bool clamp_to_surface = false;
     double camera_minimum_clearance_m = 2.0;
-    std::function<bool(const std::array<double, 3>& body_relative_m, double& height_m)>
+    /// Samples the surface of `body_id` at a body-local direction. The body id is
+    /// passed explicitly: the engine clamps against whichever body is nearest, and
+    /// a planet's recipe must never be used for its moon.
+    std::function<bool(std::uint64_t body_id, const std::array<double, 3>& body_relative_m,
+                       double& height_m)>
         sample_surface_height;
 };
 
