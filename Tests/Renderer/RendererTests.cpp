@@ -12,6 +12,7 @@
 #include <Aether/Core/Time.h>
 #include <Aether/Renderer/Renderer.h>
 #include <Aether/Renderer/SceneRenderer.h>
+#include <softgpu/clip.hpp>
 
 #include <cmath>
 #include <cstdio>
@@ -229,6 +230,48 @@ TEST_CASE("Geometry behind the camera produces no rasterized triangles",
     in_front.transform.position = Vec3(0.0f, 0.0f, -6.0f);
     renderer.render(camera, {in_front}, light, sky, fog, camera.position);
     REQUIRE(renderer.stats().triangles_rasterized > 0);
+}
+
+TEST_CASE("Vendored softgpu clip_triangle passes its upstream clipping checks",
+          "[renderer][clipping][softgpu]") {
+    softgpu::VsOut<3> triangle[3]{};
+    softgpu::VsOut<3> output[softgpu::kMaxClipVerts]{};
+    triangle[0].pos = {-0.5f, -0.5f, 0.0f, 1.0f};
+    triangle[1].pos = {0.5f, -0.5f, 0.0f, 1.0f};
+    triangle[2].pos = {0.0f, 0.5f, 0.0f, 1.0f};
+    bool clipped = true;
+    CHECK(softgpu::clip_triangle<3>(triangle, output, &clipped) == 3);
+    CHECK_FALSE(clipped);
+
+    for (auto& vertex : triangle) vertex.pos.z = -3.0f;
+    CHECK(softgpu::clip_triangle<3>(triangle, output, &clipped) == 0);
+    CHECK(clipped);
+
+    triangle[0].pos = {-1.0f, -1.0f, -3.0f, 1.0f};
+    triangle[1].pos = {1.0f, -1.0f, 0.5f, 1.0f};
+    triangle[2].pos = {0.0f, 1.0f, 0.5f, 1.0f};
+    for (auto& vertex : triangle) vertex.attr[0] = vertex.pos.x;
+    const int clipped_count = softgpu::clip_triangle<3>(triangle, output, &clipped);
+    CHECK(clipped_count == 4);
+    CHECK(clipped);
+    int on_near_plane = 0;
+    for (int i = 0; i < clipped_count; ++i) {
+        CHECK(output[i].pos.z >= -output[i].pos.w - 1e-6f);
+        CHECK(output[i].attr[0] == Approx(output[i].pos.x));
+        if (std::fabs(output[i].pos.z + output[i].pos.w) < 1e-6f) ++on_near_plane;
+    }
+    CHECK(on_near_plane == 2);
+
+    triangle[0].pos = {-4.0f, -4.0f, 0.0f, 1.0f};
+    triangle[1].pos = {4.0f, -4.0f, 0.0f, 1.0f};
+    triangle[2].pos = {0.0f, 6.0f, 0.0f, 1.0f};
+    const int side_clipped_count = softgpu::clip_triangle<3>(triangle, output, &clipped);
+    CHECK(side_clipped_count >= 4);
+    CHECK(side_clipped_count <= softgpu::kMaxClipVerts);
+    for (int i = 0; i < side_clipped_count; ++i) {
+        CHECK(std::fabs(output[i].pos.x) <= 1.0f + 1e-5f);
+        CHECK(std::fabs(output[i].pos.y) <= 1.0f + 1e-5f);
+    }
 }
 
 TEST_CASE("Camera rasterizer clips triangles crossing the eye plane",

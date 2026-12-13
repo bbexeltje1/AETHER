@@ -15,6 +15,7 @@ downloaded during CMake configure, so builds work offline and are reproducible.
 | `simdjson/` | [simdjson](https://github.com/simdjson/simdjson) | v5.3.0 | Apache-2.0 | JSON parsing backend for fastgltf (amalgamated) |
 | `simdutf/` | [simdutf](https://github.com/simdutf/simdutf) | v9.3.3 | MIT / Apache-2.0 | UTF-8/base64 support for fastgltf (amalgamated) |
 | `json/` | [nlohmann/json](https://github.com/nlohmann/json) | v3.12.0 | MIT | Configuration, save files, asset metadata |
+| `softgpu/` | [softgpu](https://github.com/adarsh-sgh/softgpu) | commit `9763bf4` | MIT | Exact upstream homogeneous triangle clipper and its minimal math types |
 
 ## What was removed
 

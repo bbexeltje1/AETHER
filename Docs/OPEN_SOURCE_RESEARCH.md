@@ -21,6 +21,7 @@ adoption. Versions are pinned and vendored; nothing is fetched at configure time
 | [simdjson](https://github.com/simdjson/simdjson) | 5.3.0 | Apache-2.0 | JSON backend for fastgltf | Required by fastgltf; amalgamated single-header form keeps the tree small. |
 | [simdutf](https://github.com/simdutf/simdutf) | 9.3.3 | MIT / Apache-2.0 | UTF-8 support for fastgltf | Required by fastgltf; dual-licensed, both licence files retained. |
 | [nlohmann/json](https://github.com/nlohmann/json) | 3.12.0 | MIT | Config, saves, metadata | Readable error messages, easy debugging, `dump()`/`parse()` round trip. Used for saves and config, **not** hot paths. |
+| [softgpu](https://github.com/adarsh-sgh/softgpu) | commit `9763bf4978719a7a91f1685d61a8279c3a54d25e` | MIT | Software triangle clipping | Vendor the exact upstream `clip.hpp` and its required `math.hpp`; use the upstream `clip_triangle` implementation directly in AETHER's camera and directional-shadow passes, with adapter packing only at the boundary. |
 
 ## Planned (phase 1, not yet vendored)
 
@@ -53,6 +54,9 @@ adoption. Versions are pinned and vendored; nothing is fetched at configure time
   vendored directory keeps the licence file.
 * **simdutf** — dual MIT/Apache-2.0; both texts retained, MIT taken as the
   effective licence.
+* **softgpu** — retain the MIT notice in `ThirdParty/softgpu/LICENSE`; the
+  unmodified upstream `clip.hpp` and its required `math.hpp` are vendored at
+  commit `9763bf4978719a7a91f1685d61a8279c3a54d25e`.
 
 ## Upgrade policy
 

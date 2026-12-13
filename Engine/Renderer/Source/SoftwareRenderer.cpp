@@ -18,6 +18,8 @@
 #include <Aether/Core/Time.h>
 #include <Aether/Renderer/Renderer.h>
 
+#include <softgpu/clip.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -66,105 +68,55 @@ struct ClipVertex {
     Vec3 color{0.0f};
 };
 
-constexpr i32 kClipPlaneCount = 6;
-constexpr usize kMaxClipVertices = 3 + kClipPlaneCount;
+constexpr usize kMaxClipVertices = softgpu::kMaxClipVerts;
 
-f32 clip_lerp(f32 a, f32 b, f64 t) {
-    return static_cast<f32>(static_cast<f64>(a) + (static_cast<f64>(b) - a) * t);
+softgpu::Vec4 to_softgpu(const Vec4& value) {
+    return {value.x, value.y, value.z, value.w};
 }
 
-Vec3 clip_lerp(const Vec3& a, const Vec3& b, f64 t) {
-    return Vec3(clip_lerp(a.x, b.x, t), clip_lerp(a.y, b.y, t),
-                clip_lerp(a.z, b.z, t));
+Vec4 from_softgpu(const softgpu::Vec4& value) {
+    return Vec4(value.x, value.y, value.z, value.w);
 }
 
-Vec4 clip_lerp(const Vec4& a, const Vec4& b, f64 t) {
-    return Vec4(clip_lerp(a.x, b.x, t), clip_lerp(a.y, b.y, t),
-                clip_lerp(a.z, b.z, t), clip_lerp(a.w, b.w, t));
+Vec3 from_softgpu(const softgpu::VsOut<9>& value, usize offset) {
+    return Vec3(value.attr[offset], value.attr[offset + 1], value.attr[offset + 2]);
 }
 
-ClipVertex clip_lerp(const ClipVertex& a, const ClipVertex& b, f64 t) {
-    ClipVertex result;
-    result.clip = clip_lerp(a.clip, b.clip, t);
-    result.world = clip_lerp(a.world, b.world, t);
-    const Vec3 interpolated_normal = clip_lerp(a.normal, b.normal, t);
-    const f32 normal_length_squared = glm::dot(interpolated_normal, interpolated_normal);
-    result.normal = std::isfinite(normal_length_squared) && normal_length_squared > 1e-12f
-        ? interpolated_normal / std::sqrt(normal_length_squared) : a.normal;
-    result.color = clip_lerp(a.color, b.color, t);
-    return result;
-}
-
-f64 clip_plane_distance(const Vec4& point, i32 plane) {
-    switch (plane) {
-    case 0: return static_cast<f64>(point.w) + point.x;
-    case 1: return static_cast<f64>(point.w) - point.x;
-    case 2: return static_cast<f64>(point.w) + point.y;
-    case 3: return static_cast<f64>(point.w) - point.y;
-    case 4: return static_cast<f64>(point.w) + point.z;
-    default: return static_cast<f64>(point.w) - point.z;
-    }
-}
-
-/// Homogeneous Sutherland-Hodgman clipping shared by camera and shadow passes.
-/// Fixed-size stack storage avoids per-triangle allocations; outcodes provide
-/// trivial accept/reject, and inside-to-outside intersections keep shared edges
-/// bit-identical across adjacent triangles.
-template <typename Vertex, typename ClipPosition, typename Interpolate>
-usize clip_homogeneous_triangle(const std::array<Vertex, 3>& input,
-                                std::array<Vertex, kMaxClipVertices>& output,
-                                ClipPosition clip_position, Interpolate interpolate) {
-    u32 and_code = (1u << kClipPlaneCount) - 1u;
-    u32 or_code = 0;
-    for (const Vertex& vertex : input) {
-        const Vec4& point = clip_position(vertex);
-        u32 code = 0;
-        if (point.x < -point.w) code |= 1u << 0;
-        if (point.x > point.w) code |= 1u << 1;
-        if (point.y < -point.w) code |= 1u << 2;
-        if (point.y > point.w) code |= 1u << 3;
-        if (point.z < -point.w) code |= 1u << 4;
-        if (point.z > point.w) code |= 1u << 5;
-        and_code &= code;
-        or_code |= code;
-    }
-    if (and_code != 0) return 0;
-    if (or_code == 0) {
-        std::copy(input.begin(), input.end(), output.begin());
-        return input.size();
-    }
-
-    std::array<Vertex, kMaxClipVertices> buffers[2]{};
-    std::copy(input.begin(), input.end(), buffers[0].begin());
-    usize count = input.size();
-    u32 current = 0;
-    for (i32 plane = 0; plane < kClipPlaneCount && count > 0; ++plane) {
-        if ((or_code & (1u << plane)) == 0) continue;
-        auto& source = buffers[current];
-        auto& destination = buffers[1u - current];
-        usize output_count = 0;
-        for (usize index = 0; index < count; ++index) {
-            const Vertex& a = source[index];
-            const Vertex& b = source[(index + 1) % count];
-            const f64 distance_a = clip_plane_distance(clip_position(a), plane);
-            const f64 distance_b = clip_plane_distance(clip_position(b), plane);
-            const bool inside_a = distance_a >= 0.0;
-            const bool inside_b = distance_b >= 0.0;
-            if (inside_a) destination[output_count++] = a;
-            if (inside_a != inside_b) {
-                const Vertex& from = inside_a ? a : b;
-                const Vertex& to = inside_a ? b : a;
-                const f64 from_distance = inside_a ? distance_a : distance_b;
-                const f64 to_distance = inside_a ? distance_b : distance_a;
-                const f64 t = from_distance / (from_distance - to_distance);
-                destination[output_count++] = interpolate(from, to, t);
-            }
+/// Pack AETHER's complete varying set into the exact upstream softgpu vertex
+/// output, then unpack its exact clip_triangle result for the software pass.
+usize clip_camera_triangle(const std::array<ClipVertex, 3>& input,
+                           std::array<ClipVertex, kMaxClipVertices>& output) {
+    softgpu::VsOut<9> upstream_input[3]{};
+    softgpu::VsOut<9> upstream_output[softgpu::kMaxClipVerts]{};
+    for (usize i = 0; i < input.size(); ++i) {
+        upstream_input[i].pos = to_softgpu(input[i].clip);
+        const Vec3 attrs[] = {input[i].world, input[i].normal, input[i].color};
+        for (usize group = 0; group < 3; ++group) {
+            upstream_input[i].attr[group * 3] = attrs[group].x;
+            upstream_input[i].attr[group * 3 + 1] = attrs[group].y;
+            upstream_input[i].attr[group * 3 + 2] = attrs[group].z;
         }
-        count = output_count;
-        current = 1u - current;
     }
-    std::copy_n(buffers[current].begin(), count, output.begin());
-    return count;
+    const int clipped_count = softgpu::clip_triangle<9>(upstream_input, upstream_output);
+    for (int i = 0; i < clipped_count; ++i) {
+        ClipVertex& vertex = output[static_cast<usize>(i)];
+        vertex.clip = from_softgpu(upstream_output[i].pos);
+        vertex.world = from_softgpu(upstream_output[i], 0);
+        vertex.normal = from_softgpu(upstream_output[i], 3);
+        vertex.color = from_softgpu(upstream_output[i], 6);
+    }
+    return static_cast<usize>(clipped_count);
+}
+
+usize clip_shadow_triangle(const std::array<Vec4, 3>& input,
+                           std::array<Vec4, kMaxClipVertices>& output) {
+    softgpu::VsOut<0> upstream_input[3]{};
+    softgpu::VsOut<0> upstream_output[softgpu::kMaxClipVerts]{};
+    for (usize i = 0; i < input.size(); ++i) upstream_input[i].pos = to_softgpu(input[i]);
+    const int clipped_count = softgpu::clip_triangle<0>(upstream_input, upstream_output);
+    for (int i = 0; i < clipped_count; ++i)
+        output[static_cast<usize>(i)] = from_softgpu(upstream_output[i].pos);
+    return static_cast<usize>(clipped_count);
 }
 
 struct DirectionalShadowMap {
@@ -657,10 +609,7 @@ void SoftwareRenderer::Impl::build_directional_shadow_map(
             }
             if (invalid) continue;
             std::array<Vec4, kMaxClipVertices> clipped{};
-            const usize clipped_count = clip_homogeneous_triangle(
-                clip_input, clipped,
-                [](const Vec4& point) -> const Vec4& { return point; },
-                [](const Vec4& a, const Vec4& b, f64 t) { return clip_lerp(a, b, t); });
+            const usize clipped_count = clip_shadow_triangle(clip_input, clipped);
             for (usize vertex = 1; vertex + 1 < clipped_count; ++vertex) {
                 const std::array<Vec4, 3> fan_triangle{
                     clipped[0], clipped[vertex], clipped[vertex + 1]};
@@ -975,12 +924,7 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
             }
             if (skip) continue;
             std::array<ClipVertex, kMaxClipVertices> clipped{};
-            const usize clipped_count = clip_homogeneous_triangle(
-                vertices, clipped,
-                [](const ClipVertex& vertex) -> const Vec4& { return vertex.clip; },
-                [](const ClipVertex& a, const ClipVertex& b, f64 t) {
-                    return clip_lerp(a, b, t);
-                });
+            const usize clipped_count = clip_camera_triangle(vertices, clipped);
             for (usize vertex = 1; vertex + 1 < clipped_count; ++vertex) {
                 const std::array<ClipVertex, 3> fan_triangle{
                     clipped[0], clipped[vertex], clipped[vertex + 1]};

@@ -33,7 +33,9 @@ add_library(AetherEngine STATIC ${AETHER_ENGINE_SOURCES})
 
 target_include_directories(AetherEngine
     PUBLIC ${AETHER_ENGINE_PUBLIC_INCLUDES}
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Physics/Source
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Physics/Source
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ThirdParty/softgpu/include
 )
 
 target_link_libraries(AetherEngine

@@ -39,4 +39,6 @@ aether_add_test_suite(AetherTests_Game
     Game/CrawlerExcavatorTests.cpp)
 target_link_libraries(AetherTests_Game PRIVATE AetherGameWorld)
 aether_add_test_suite(AetherTests_Renderer Renderer/RendererTests.cpp)
+target_include_directories(AetherTests_Renderer PRIVATE
+    ${PROJECT_SOURCE_DIR}/ThirdParty/softgpu/include)
 set_tests_properties(AetherTests_Physics PROPERTIES TIMEOUT 300)
