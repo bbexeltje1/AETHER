@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 using namespace aether;
 using namespace aether::render;
@@ -298,6 +299,37 @@ TEST_CASE("Camera rasterizer rejects finite clip coordinates unsafe for upstream
     renderer.render(camera, {item}, light, sky, FogSettings{}, camera.position);
     CHECK(renderer.stats().triangles_rasterized == 0);
     CHECK(renderer.stats().pixels_shaded == 0);
+}
+
+TEST_CASE("Debug line rasterization clips huge finite endpoints before integer conversion",
+          "[renderer][debug][clipping]") {
+    SoftwareRenderer renderer;
+    std::string error;
+    REQUIRE(renderer.initialize(small_settings(64, 64), &error));
+    CameraParams camera;
+    camera.position = Vec3(0.0f);
+    camera.target = Vec3(0.0f, 0.0f, -1.0f);
+    camera.vertical_fov_degrees = 90.0f;
+    camera.aspect_ratio = 1.0f;
+    const Vec4 red(1.0f, 0.0f, 0.0f, 1.0f);
+    renderer.submit_debug_line(Vec3(-1.0e20f, 0.0f, -2.0f),
+                               Vec3(1.0e20f, 0.0f, -2.0f), red);
+    renderer.submit_debug_line(Vec3(1.0e20f, 0.5f, -2.0f),
+                               Vec3(2.0e20f, 0.5f, -2.0f), red);
+    renderer.submit_debug_line(Vec3(std::numeric_limits<f32>::infinity(), 0.0f, -2.0f),
+                               Vec3(0.0f, 0.0f, -2.0f), red);
+    const DirectionalLight light;
+    const SkyLighting sky;
+    renderer.render(camera, {}, light, sky, FogSettings{}, camera.position);
+
+    usize red_pixels = 0;
+    for (usize i = 0; i + 3 < renderer.framebuffer().pixels.size(); i += 4) {
+        if (renderer.framebuffer().pixels[i] == 255 &&
+            renderer.framebuffer().pixels[i + 1] == 0 &&
+            renderer.framebuffer().pixels[i + 2] == 0) ++red_pixels;
+    }
+    CHECK(red_pixels >= 60);
+    CHECK(red_pixels <= 64);
 }
 
 TEST_CASE("Camera rasterizer clips triangles crossing the eye plane",
@@ -1180,6 +1212,28 @@ TEST_CASE("Debug grid submits the expected number of lines", "[render][debug][sc
     const usize before = scene.mesh_count();
     scene.render_frame(camera, {}, {}, AtmosphereSettings{}, 0.0f, 0.9f);
     REQUIRE(scene.mesh_count() == before);
+}
+
+TEST_CASE("Debug grid rejects unbounded and non-finite requests", "[render][debug][scene]") {
+    const auto render = [](bool submit_bad_grids) {
+        SceneRenderer scene;
+        std::string error;
+        REQUIRE(scene.initialize(small_settings(64, 48), &error));
+        CameraParams camera;
+        camera.position = Vec3(0.0f, 4.0f, 6.0f);
+        camera.target = Vec3(0.0f);
+        if (submit_bad_grids) {
+            scene.debug_grid(0.0f, 1025.0f, 1.0f, Vec4(0.2f, 1.0f, 0.2f, 1.0f));
+            scene.debug_grid(0.0f, 1.0f, std::numeric_limits<f32>::quiet_NaN(),
+                             Vec4(1.0f));
+            scene.debug_grid(std::numeric_limits<f32>::infinity(), 1.0f, 1.0f,
+                             Vec4(1.0f));
+            scene.debug_grid(0.0f, 1.0e38f, 1.0e-38f, Vec4(1.0f));
+        }
+        scene.render_frame(camera, {}, {}, AtmosphereSettings{}, 0.0f, 0.9f);
+        return scene.framebuffer().pixels;
+    };
+    CHECK(render(true) == render(false));
 }
 
 TEST_CASE("An uninitialized scene renderer fails cleanly", "[render][scene]") {

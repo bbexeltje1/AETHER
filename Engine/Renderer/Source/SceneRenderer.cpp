@@ -82,7 +82,9 @@ const MeshData* SceneRenderer::mesh(MeshHandle handle) const {
 usize SceneRenderer::mesh_count() const { return impl_->meshes.size(); }
 
 void SceneRenderer::debug_box(const Aabb& box, const Vec4& color) {
-    if (!box.is_valid()) return;
+    if (!box.is_valid() || !is_finite(box.min) || !is_finite(box.max) ||
+        !std::isfinite(color.x) || !std::isfinite(color.y) ||
+        !std::isfinite(color.z) || !std::isfinite(color.w)) return;
     const Vec3& mn = box.min;
     const Vec3& mx = box.max;
     const Vec3 corners[8] = {{mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z}, {mx.x, mn.y, mx.z},
@@ -97,8 +99,14 @@ void SceneRenderer::debug_box(const Aabb& box, const Vec4& color) {
 }
 
 void SceneRenderer::debug_grid(f32 height, f32 extent, f32 spacing, const Vec4& color) {
-    if (spacing <= 0.0f || extent <= 0.0f) return;
-    const i32 steps = static_cast<i32>(extent / spacing);
+    if (!std::isfinite(height) || !std::isfinite(extent) || !std::isfinite(spacing) ||
+        !std::isfinite(color.x) || !std::isfinite(color.y) ||
+        !std::isfinite(color.z) || !std::isfinite(color.w) ||
+        spacing <= 0.0f || extent <= 0.0f) return;
+    constexpr f64 kMaxDebugGridSteps = 1024.0;
+    const f64 requested_steps = static_cast<f64>(extent) / static_cast<f64>(spacing);
+    if (!std::isfinite(requested_steps) || requested_steps > kMaxDebugGridSteps) return;
+    const i32 steps = static_cast<i32>(requested_steps);
     for (i32 i = -steps; i <= steps; ++i) {
         const f32 offset = i * spacing;
         impl_->pending_debug_lines.push_back(

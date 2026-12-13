@@ -62,6 +62,72 @@ Vec3 unpack_color(u32 packed) {
                 ((packed >> 16) & 0xFFu) * kInv255);
 }
 
+/// Cohen-Sutherland viewport clipping, following SDL's production rectangle/line
+/// clipper. Do intersection arithmetic in double: projected endpoints can be far
+/// outside the viewport even when the world-space endpoints are finite.
+bool clip_screen_line(Vec2& a, Vec2& b, u32 width, u32 height) {
+    if (width == 0 || height == 0 || !std::isfinite(a.x) || !std::isfinite(a.y) ||
+        !std::isfinite(b.x) || !std::isfinite(b.y)) return false;
+
+    constexpr u32 kTop = 1u;
+    constexpr u32 kBottom = 2u;
+    constexpr u32 kLeft = 4u;
+    constexpr u32 kRight = 8u;
+    const f64 left = 0.0;
+    const f64 top = 0.0;
+    const f64 right = static_cast<f64>(width - 1);
+    const f64 bottom = static_cast<f64>(height - 1);
+    f64 x1 = a.x, y1 = a.y, x2 = b.x, y2 = b.y;
+    const auto outcode = [=](f64 x, f64 y) {
+        u32 code = 0;
+        if (y < top) code |= kTop;
+        else if (y > bottom) code |= kBottom;
+        if (x < left) code |= kLeft;
+        else if (x > right) code |= kRight;
+        return code;
+    };
+
+    for (u32 iteration = 0; iteration < 8; ++iteration) {
+        const u32 code1 = outcode(x1, y1);
+        const u32 code2 = outcode(x2, y2);
+        if ((code1 | code2) == 0) {
+            a = Vec2(static_cast<f32>(x1), static_cast<f32>(y1));
+            b = Vec2(static_cast<f32>(x2), static_cast<f32>(y2));
+            return true;
+        }
+        if ((code1 & code2) != 0) return false;
+
+        const bool clip_first = code1 != 0;
+        const u32 code = clip_first ? code1 : code2;
+        f64 x = 0.0;
+        f64 y = 0.0;
+        if ((code & kTop) != 0) {
+            y = top;
+            x = x1 + (x2 - x1) * (y - y1) / (y2 - y1);
+        } else if ((code & kBottom) != 0) {
+            y = bottom;
+            x = x1 + (x2 - x1) * (y - y1) / (y2 - y1);
+        } else if ((code & kLeft) != 0) {
+            x = left;
+            y = y1 + (y2 - y1) * (x - x1) / (x2 - x1);
+        } else {
+            x = right;
+            y = y1 + (y2 - y1) * (x - x1) / (x2 - x1);
+        }
+        if (!std::isfinite(x) || !std::isfinite(y)) return false;
+        x = std::clamp(x, std::min(x1, x2), std::max(x1, x2));
+        y = std::clamp(y, std::min(y1, y2), std::max(y1, y2));
+        if (clip_first) {
+            x1 = x;
+            y1 = y;
+        } else {
+            x2 = x;
+            y2 = y;
+        }
+    }
+    return false;
+}
+
 struct ClipVertex {
     Vec4 clip{0.0f};
     Vec3 world{0.0f};
@@ -967,20 +1033,21 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
         Vec2 b;
         f32 depth_a = 0.0f;
         f32 depth_b = 0.0f;
-        if (!state.project(line.from, a, depth_a) || !state.project(line.to, b, depth_b)) {
+        if (!is_finite(line.from) || !is_finite(line.to) ||
+            !std::isfinite(line.color.x) || !std::isfinite(line.color.y) ||
+            !std::isfinite(line.color.z) || !std::isfinite(line.color.w) ||
+            !state.project(line.from, a, depth_a) || !state.project(line.to, b, depth_b) ||
+            !clip_screen_line(a, b, target.width, target.height)) {
             continue;
         }
-        const f32 dx = b.x - a.x;
-        const f32 dy = b.y - a.y;
-        const i32 steps = static_cast<i32>(std::max(std::abs(dx), std::abs(dy))) + 1;
-        for (i32 step = 0; step <= steps; ++step) {
-            const f32 t = static_cast<f32>(step) / static_cast<f32>(steps);
-            const i32 x = static_cast<i32>(a.x + dx * t);
-            const i32 y = static_cast<i32>(a.y + dy * t);
-            if (x < 0 || y < 0 || x >= static_cast<i32>(target.width) ||
-                y >= static_cast<i32>(target.height)) {
-                continue;
-            }
+        const f64 dx = static_cast<f64>(b.x) - a.x;
+        const f64 dy = static_cast<f64>(b.y) - a.y;
+        const u64 steps = static_cast<u64>(std::ceil(std::max(std::abs(dx), std::abs(dy))));
+        for (u64 step = 0; step <= steps; ++step) {
+            const f64 t = steps == 0 ? 0.0 : static_cast<f64>(step) / steps;
+            const i64 x = static_cast<i64>(static_cast<f64>(a.x) + dx * t);
+            const i64 y = static_cast<i64>(static_cast<f64>(a.y) + dy * t);
+            if (x < 0 || y < 0 || x >= target.width || y >= target.height) continue;
             target.set(static_cast<u32>(x), static_cast<u32>(y), line.color);
         }
     }
