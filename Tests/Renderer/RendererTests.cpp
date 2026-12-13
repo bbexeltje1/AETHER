@@ -859,6 +859,43 @@ TEST_CASE("Non-finite shadow strengths safely disable their shadow passes",
     CHECK(render(invalid_directional) == unshadowed);
 }
 
+TEST_CASE("Directional shadow rasterizer clips triangles crossing its depth range",
+          "[render][shadow][clip]") {
+    RenderSettings settings = small_settings(128, 96);
+    settings.directional_shadow_strength = 0.8f;
+    SoftwareRenderer renderer;
+    std::string error;
+    REQUIRE(renderer.initialize(settings, &error));
+    MeshData box = unit_box_mesh();
+    MeshBuilder caster_builder;
+    caster_builder.add_triangle(Vec3(-2.0f, 2.0f, 0.0f), Vec3(1.0e20f, 2.0f, 0.0f),
+                                Vec3(-2.0f, 75.0f, 0.0f));
+    MeshData caster_mesh = caster_builder.build();
+    RenderItem receiver;
+    receiver.mesh = &box;
+    receiver.transform.position = Vec3(0.0f, -0.1f, 0.0f);
+    receiver.transform.scale = Vec3(4.0f, 0.1f, 4.0f);
+    RenderItem hidden_caster;
+    hidden_caster.mesh = &caster_mesh;
+    hidden_caster.visible = false;
+    hidden_caster.casts_shadow = true;
+    CameraParams camera;
+    camera.position = Vec3(3.0f, 3.5f, 6.0f);
+    camera.target = Vec3(0.0f);
+    DirectionalLight light;
+    light.direction = Vec3(-0.35f, -1.0f, -0.25f);
+    SkyLighting sky;
+    const std::vector<RenderItem> receiver_only{receiver};
+    renderer.render(camera, receiver_only, light, sky, FogSettings{}, camera.position);
+    const std::vector<u8> unshadowed = renderer.framebuffer().pixels;
+    const std::vector<RenderItem> with_depth_clipped_caster{receiver, hidden_caster};
+    renderer.render(camera, with_depth_clipped_caster, light, sky, FogSettings{}, camera.position);
+    usize changed_pixels = 0;
+    for (usize i = 0; i < unshadowed.size(); ++i)
+        if (unshadowed[i] != renderer.framebuffer().pixels[i]) ++changed_pixels;
+    CHECK(changed_pixels > 4);
+}
+
 TEST_CASE("Directional shadows attenuate direct sun but preserve ambient fill",
           "[render][shadow]") {
     RenderSettings settings = small_settings(128, 96);

@@ -66,6 +66,83 @@ struct ClipVertex {
     Vec3 color{0.0f};
 };
 
+constexpr i32 kShadowClipPlaneCount = 6;
+constexpr usize kShadowMaxClipVertices = 3 + kShadowClipPlaneCount;
+
+f64 shadow_clip_distance(const Vec4& point, i32 plane) {
+    switch (plane) {
+    case 0: return static_cast<f64>(point.w) + point.x;
+    case 1: return static_cast<f64>(point.w) - point.x;
+    case 2: return static_cast<f64>(point.w) + point.y;
+    case 3: return static_cast<f64>(point.w) - point.y;
+    case 4: return static_cast<f64>(point.w) + point.z;
+    default: return static_cast<f64>(point.w) - point.z;
+    }
+}
+
+/// Homogeneous Sutherland-Hodgman clipping for the depth-only shadow pass.
+/// Fixed-size stack storage avoids per-triangle allocations; inside-to-outside
+/// intersections keep shared edges bit-identical across adjacent triangles.
+usize clip_shadow_triangle(const std::array<Vec4, 3>& input,
+                           std::array<Vec4, kShadowMaxClipVertices>& output) {
+    u32 and_code = (1u << kShadowClipPlaneCount) - 1u;
+    u32 or_code = 0;
+    for (const Vec4& point : input) {
+        u32 code = 0;
+        if (point.x < -point.w) code |= 1u << 0;
+        if (point.x > point.w) code |= 1u << 1;
+        if (point.y < -point.w) code |= 1u << 2;
+        if (point.y > point.w) code |= 1u << 3;
+        if (point.z < -point.w) code |= 1u << 4;
+        if (point.z > point.w) code |= 1u << 5;
+        and_code &= code;
+        or_code |= code;
+    }
+    if (and_code != 0) return 0;
+    if (or_code == 0) {
+        std::copy(input.begin(), input.end(), output.begin());
+        return input.size();
+    }
+
+    std::array<Vec4, kShadowMaxClipVertices> buffers[2]{};
+    std::copy(input.begin(), input.end(), buffers[0].begin());
+    usize count = input.size();
+    u32 current = 0;
+    for (i32 plane = 0; plane < kShadowClipPlaneCount && count > 0; ++plane) {
+        if ((or_code & (1u << plane)) == 0) continue;
+        auto& source = buffers[current];
+        auto& destination = buffers[1u - current];
+        usize output_count = 0;
+        for (usize index = 0; index < count; ++index) {
+            const Vec4& a = source[index];
+            const Vec4& b = source[(index + 1) % count];
+            const f64 distance_a = shadow_clip_distance(a, plane);
+            const f64 distance_b = shadow_clip_distance(b, plane);
+            const bool inside_a = distance_a >= 0.0f;
+            const bool inside_b = distance_b >= 0.0f;
+            if (inside_a) destination[output_count++] = a;
+            if (inside_a != inside_b) {
+                const Vec4& from = inside_a ? a : b;
+                const Vec4& to = inside_a ? b : a;
+                const f64 from_distance = inside_a ? distance_a : distance_b;
+                const f64 to_distance = inside_a ? distance_b : distance_a;
+                const f64 t = from_distance / (from_distance - to_distance);
+                const auto lerp = [t](f32 a_value, f32 b_value) {
+                    return static_cast<f32>(static_cast<f64>(a_value) +
+                        (static_cast<f64>(b_value) - a_value) * t);
+                };
+                destination[output_count++] = Vec4(
+                    lerp(from.x, to.x), lerp(from.y, to.y),
+                    lerp(from.z, to.z), lerp(from.w, to.w));
+            }
+        }
+        count = output_count;
+        current = 1u - current;
+    }
+    std::copy_n(buffers[current].begin(), count, output.begin());
+    return count;
+}
+
 struct DirectionalShadowMap {
     static constexpr u32 kResolution = 192;
     Mat4 view_projection{1.0f};
@@ -493,55 +570,74 @@ void SoftwareRenderer::Impl::build_directional_shadow_map(
     const Mat4 light_projection = glm::ortho(-24.0f, 24.0f, -24.0f, 24.0f, 0.1f, 100.0f);
     map.view_projection = light_projection * light_view;
 
+    const auto rasterize_shadow_triangle = [&](const std::array<Vec4, 3>& clip) {
+        Vec2 screen[3];
+        f32 light_depth[3];
+        for (u32 corner = 0; corner < 3; ++corner) {
+            if (!(clip[corner].w > 1e-5f)) return;
+            const Vec3 ndc = Vec3(clip[corner]) / clip[corner].w;
+            screen[corner] = Vec2((ndc.x * 0.5f + 0.5f) * resolution,
+                                  (0.5f - ndc.y * 0.5f) * resolution);
+            light_depth[corner] = ndc.z * 0.5f + 0.5f;
+        }
+        const f32 area = (screen[1].x - screen[0].x) * (screen[2].y - screen[0].y) -
+                         (screen[2].x - screen[0].x) * (screen[1].y - screen[0].y);
+        if (std::abs(area) < 1e-6f) return;
+        const f32 inverse_area = 1.0f / area;
+        const i32 x0 = std::max(0, static_cast<i32>(std::floor(
+            std::min({screen[0].x, screen[1].x, screen[2].x}))));
+        const i32 x1 = std::min(static_cast<i32>(resolution) - 1, static_cast<i32>(std::ceil(
+            std::max({screen[0].x, screen[1].x, screen[2].x}))));
+        const i32 y0 = std::max(0, static_cast<i32>(std::floor(
+            std::min({screen[0].y, screen[1].y, screen[2].y}))));
+        const i32 y1 = std::min(static_cast<i32>(resolution) - 1, static_cast<i32>(std::ceil(
+            std::max({screen[0].y, screen[1].y, screen[2].y}))));
+        if (x0 > x1 || y0 > y1) return;
+        for (i32 y = y0; y <= y1; ++y) {
+            for (i32 x = x0; x <= x1; ++x) {
+                const f32 px = static_cast<f32>(x) + 0.5f;
+                const f32 py = static_cast<f32>(y) + 0.5f;
+                const f32 w0 = ((screen[1].x - px) * (screen[2].y - py) -
+                                (screen[2].x - px) * (screen[1].y - py)) * inverse_area;
+                const f32 w1 = ((screen[2].x - px) * (screen[0].y - py) -
+                                (screen[0].x - px) * (screen[2].y - py)) * inverse_area;
+                const f32 w2 = 1.0f - w0 - w1;
+                if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+                const f32 value = w0 * light_depth[0] + w1 * light_depth[1] +
+                                  w2 * light_depth[2];
+                f32& stored = map.depths[static_cast<usize>(y) * resolution +
+                                         static_cast<usize>(x)];
+                if (value < stored) stored = value;
+            }
+        }
+    };
+
     for (const RenderItem& item : items) {
         if (!item.casts_shadow || item.mesh == nullptr) continue;
         const MeshData& mesh = *item.mesh;
         const Mat4 model = item.transform.matrix();
         for (usize triangle = 0; triangle + 2 < mesh.indices.size(); triangle += 3) {
-            Vec2 screen[3];
-            f32 light_depth[3];
-            bool skip = false;
-            for (int corner = 0; corner < 3; ++corner) {
+            std::array<Vec4, 3> clip_input{};
+            bool invalid = false;
+            for (u32 corner = 0; corner < 3; ++corner) {
                 const u32 index = mesh.indices[triangle + corner];
-                if (index >= mesh.vertices.size()) { skip = true; break; }
+                if (index >= mesh.vertices.size()) { invalid = true; break; }
                 const Vec3 world = Vec3(model * Vec4(mesh.vertices[index].position, 1.0f));
                 const Vec4 clip = map.view_projection * Vec4(world, 1.0f);
-                if (!(clip.w > 1e-5f)) { skip = true; break; }
-                const Vec3 ndc = Vec3(clip) / clip.w;
-                if (ndc.z < -1.0f || ndc.z > 1.0f) { skip = true; break; }
-                screen[corner] = Vec2((ndc.x * 0.5f + 0.5f) * resolution,
-                                      (0.5f - ndc.y * 0.5f) * resolution);
-                light_depth[corner] = ndc.z * 0.5f + 0.5f;
-            }
-            if (skip) continue;
-            const f32 area = (screen[1].x - screen[0].x) * (screen[2].y - screen[0].y) -
-                             (screen[2].x - screen[0].x) * (screen[1].y - screen[0].y);
-            if (std::abs(area) < 1e-6f) continue;
-            const f32 inverse_area = 1.0f / area;
-            const i32 x0 = std::max(0, static_cast<i32>(std::floor(
-                std::min({screen[0].x, screen[1].x, screen[2].x}))));
-            const i32 x1 = std::min(static_cast<i32>(resolution) - 1, static_cast<i32>(std::ceil(
-                std::max({screen[0].x, screen[1].x, screen[2].x}))));
-            const i32 y0 = std::max(0, static_cast<i32>(std::floor(
-                std::min({screen[0].y, screen[1].y, screen[2].y}))));
-            const i32 y1 = std::min(static_cast<i32>(resolution) - 1, static_cast<i32>(std::ceil(
-                std::max({screen[0].y, screen[1].y, screen[2].y}))));
-            if (x0 > x1 || y0 > y1) continue;
-            for (i32 y = y0; y <= y1; ++y) {
-                for (i32 x = x0; x <= x1; ++x) {
-                    const f32 px = static_cast<f32>(x) + 0.5f;
-                    const f32 py = static_cast<f32>(y) + 0.5f;
-                    const f32 w0 = ((screen[1].x - px) * (screen[2].y - py) -
-                                    (screen[2].x - px) * (screen[1].y - py)) * inverse_area;
-                    const f32 w1 = ((screen[2].x - px) * (screen[0].y - py) -
-                                    (screen[0].x - px) * (screen[2].y - py)) * inverse_area;
-                    const f32 w2 = 1.0f - w0 - w1;
-                    if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
-                    const f32 value = w0 * light_depth[0] + w1 * light_depth[1] + w2 * light_depth[2];
-                    f32& stored = map.depths[static_cast<usize>(y) * resolution +
-                                             static_cast<usize>(x)];
-                    if (value < stored) stored = value;
+                if (!std::isfinite(clip.x) || !std::isfinite(clip.y) ||
+                    !std::isfinite(clip.z) || !std::isfinite(clip.w)) {
+                    invalid = true;
+                    break;
                 }
+                clip_input[corner] = clip;
+            }
+            if (invalid) continue;
+            std::array<Vec4, kShadowMaxClipVertices> clipped{};
+            const usize clipped_count = clip_shadow_triangle(clip_input, clipped);
+            for (usize vertex = 1; vertex + 1 < clipped_count; ++vertex) {
+                const std::array<Vec4, 3> fan_triangle{
+                    clipped[0], clipped[vertex], clipped[vertex + 1]};
+                rasterize_shadow_triangle(fan_triangle);
             }
         }
     }
