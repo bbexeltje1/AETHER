@@ -73,7 +73,7 @@ TEST_CASE("Jolt tracked vehicle uses independent left and right belts", "[physic
     chassis.debug_name = "tracked_test_chassis";
     chassis.motion = BodyMotion::Dynamic;
     chassis.layer = CollisionLayer::Vehicle;
-    chassis.transform.position = Vec3(0.0f, 0.85f, 0.0f);
+    chassis.transform.position = Vec3(0.0f, 0.80f, 0.0f);
     chassis.shape = CollisionShapeDescription::make_box(Vec3(1.0f, 0.4f, 1.5f));
     chassis.mass_override_kg = 9000.0f;
     chassis.material.friction = 0.8f;

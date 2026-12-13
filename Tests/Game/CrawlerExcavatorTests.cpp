@@ -30,7 +30,7 @@ TEST_CASE("Crawler excavator owns a tracked chassis and articulated Jolt arm",
     const f32 z = terrain.settings().world_size_z() * 0.5f;
     const f32 ground = terrain.height_at_world(x, z);
     CrawlerExcavator machine(physics, terrain, terrain_sync,
-                             Vec3(x, ground + 0.86f, z));
+                             Vec3(x, ground + 0.80f, z));
 
     REQUIRE(machine.valid());
     CHECK(physics.is_valid(machine.chassis()));

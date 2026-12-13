@@ -309,7 +309,7 @@ struct Challenge {
         terrain_sync.synchronize_after_edits();
         machine = std::make_unique<CrawlerExcavator>(
             physics, terrain, terrain_sync,
-            Vec3(kTrench.x, trench_height + 0.86f, kTrench.z));
+            Vec3(kTrench.x, trench_height + 0.80f, kTrench.z));
         if (!machine->valid()) {
             std::fprintf(stderr, "failed to create the Jolt crawler excavator\n");
             return;
@@ -361,17 +361,17 @@ struct Challenge {
                               Vec4(0.22f, 0.40f, 0.50f, 1.0f));
         for (const f32 side : {-1.0f, 1.0f}) {
             const f32 x = side * CrawlerExcavatorSpec::kTrackHalfGauge;
-            undercarriage.add_box(Vec3(0.30f, 0.40f, 1.86f),
-                                  Transform{Vec3(x, -0.22f, 0.0f)},
+            undercarriage.add_box(Vec3(0.30f, 0.42f, 1.86f),
+                                  Transform{Vec3(x, -0.42f, 0.0f)},
                                   kDefaultMaterial, Vec4(0.09f, 0.11f, 0.12f, 1.0f));
             for (const f32 z : {-1.48f, -0.74f, 0.0f, 0.74f, 1.48f}) {
                 Transform roller;
-                roller.position = Vec3(x, -0.08f, z);
+                roller.position = Vec3(x, -0.38f, z);
                 roller.rotation = glm::angleAxis(glm::radians(90.0f),
                                                  Vec3(0.0f, 0.0f, 1.0f));
                 undercarriage.add_cylinder(CrawlerExcavatorSpec::kTrackRollerRadius,
                                            CrawlerExcavatorSpec::kTrackRollerRadius,
-                                           CrawlerExcavatorSpec::kTrackRollerWidth,
+                                           CrawlerExcavatorSpec::kTrackRollerWidth * 0.5f,
                                            14, roller, kDefaultMaterial,
                                            Vec4(0.16f, 0.18f, 0.19f, 1.0f));
             }
@@ -960,7 +960,7 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
         SDL_RenderDebugText(window_renderer, 28.0f, 148.0f,
             challenge.bucket_fill() > 0.02f
                 ? "BUCKET LOADED - drive to the green zone and press Q"
-                : "LOWER THE BUCKET (SPACE) until it reaches the soil");
+                : "LOWER BOOM (K), EXTEND STICK (J), HOLD SPACE TO CURL");
     }
     SDL_RenderDebugText(window_renderer, 28.0f, 91.0f,
         first_person ? "VIEW: FIRST PERSON" : "VIEW: THIRD PERSON");

@@ -409,12 +409,13 @@ void CrawlerExcavator::update_bucket_soil(f32 delta_seconds,
         const TerrainEditResult deposited = payload_->dump(
             dump_target_, 1.1f, 110.0f);
         result.deposited_volume_m3 += deposited.volume_moved;
-        if (deposited.volume_moved > 0.0f) {
-            terrain_sync_.synchronize_after_edits();
-            dump_requested_ = false;
-            scoop_active_ = false;
-            hydraulic_controls_.bucket = 0.0f;
-        }
+        // A dump command is a one-shot action. Do not leave the bucket
+        // permanently driven against its open stop when it was empty or the
+        // destination could not accept more material.
+        terrain_sync_.synchronize_after_edits();
+        dump_requested_ = false;
+        scoop_active_ = false;
+        hydraulic_controls_.bucket = 0.0f;
     }
 
     const f32 ground = terrain_.height_at_world(edge.x, edge.z);
