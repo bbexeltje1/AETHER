@@ -93,6 +93,17 @@ target_compile_features(aether_glm INTERFACE cxx_std_20)
 add_library(glm::glm ALIAS aether_glm)
 
 # ---------------------------------------------------------------------------
+# FastNoiseLite (MIT) -- seeded procedural noise for planetary terrain/biomes.
+# Header-only and vendored: no configure-time downloads or compiled sources.
+# ---------------------------------------------------------------------------
+add_library(aether_fast_noise_lite INTERFACE)
+target_include_directories(aether_fast_noise_lite SYSTEM INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/fast-noise-lite/Cpp
+)
+target_compile_features(aether_fast_noise_lite INTERFACE cxx_std_11)
+add_library(FastNoiseLite::FastNoiseLite ALIAS aether_fast_noise_lite)
+
+# ---------------------------------------------------------------------------
 # meshoptimizer (MIT) -- mesh optimization, simplification
 # ---------------------------------------------------------------------------
 set(MESHOPT_BUILD_DEMO OFF CACHE BOOL "" FORCE)
