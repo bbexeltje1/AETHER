@@ -555,3 +555,37 @@ length, zero radius, zero epsilon, NaN, failing sampler, negative snap distance,
 out-of-range slope) is refused without touching the output, and a 1200-step
 gravity integration on real terrain that must come to rest and never sink more than
 a snap distance.
+
+---
+
+## ADR-0026 — Atmosphere is a thin exponential model with quadratic drag
+
+**Decision.** `Engine/World/Include/Aether/World/PlanetAtmosphere.h` provides
+`PlanetAtmosphereSettings` (surface density, scale height, reference altitude, top
+altitude), `atmosphere_density` (clamped exponential, zero above the top and for a
+vacuum body), `aerodynamic_drag_force` (0.5 rho Cd A |v| v opposing motion),
+`terminal_velocity`, and `ballistic_coefficient`. Settings are validated; an
+invalid atmosphere is inert rather than undefined. The sandbox gives Terra
+1.225 kg/m^3 with an 8.5 km scale height and leaves Luna a vacuum, and the lander
+uses the model in its integration.
+
+**Why.** `CelestialBodyDefinition` already carried `atmosphere_height_m` but nothing
+consumed it, so every body behaved as vacuum and a falling craft accelerated
+without limit. Quadratic drag is the piece that gives a real terminal velocity, and
+an exponential profile is the cheapest model that is continuous, monotonic, and
+correctly zero in space. Keeping it in World keeps it usable by flight, physics and
+eventually a GPU model without pulling in Jolt or Vulkan, and it stays comparable
+with the surface-contact helpers: both are pure functions over body-local data.
+
+**Deliberate limits.** The model is isothermal (one scale height) and ignores
+temperature, composition, wind, and the altitude dependence of gravity. It is a
+gameplay model, not a reentry solver: it will not predict heating or a realistic
+descent profile, and `top_altitude_m` is a hard cutoff rather than a smooth taper.
+
+**Tests.** Core asserts exponential decay at one and two scale heights, monotonicity
+over the whole profile with no negative values, the hard cutoff, clamping below the
+datum, the vacuum path (zero density, zero drag, zero terminal velocity), drag
+direction and the exact 0.5 rho Cd A v^2 magnitude, linearity in density and the
+quadratic law in speed, analytic terminal velocity and ballistic coefficient,
+convergence to terminal velocity under constant density, slower descent in air than
+in vacuum, and rejection of zero/negative/NaN settings.

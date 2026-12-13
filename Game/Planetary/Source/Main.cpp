@@ -4,6 +4,7 @@
 #include <Aether/World/PlanetLodSelector.h>
 #include <Aether/World/PlanetPatchCache.h>
 #include <Aether/World/PlanetPatch.h>
+#include <Aether/World/PlanetAtmosphere.h>
 #include <Aether/World/PlanetSurfaceContact.h>
 
 #include "imgui.h"
@@ -48,6 +49,8 @@ constexpr ObjectId kStarId = 1;
 constexpr ObjectId kPlanetId = 2;
 constexpr ObjectId kMoonId = 3;
 constexpr double kPi = 3.14159265358979323846;
+/// Lander mass and drag area, shared by the flight integration and the HUD.
+constexpr double kLanderMassKg = 900.0;
 
 // A 64-bit stable id for a GPU patch. ChunkKey already includes the body id,
 // but mixing it again keeps ids distinct even if a caller reuses a key with a
@@ -190,6 +193,9 @@ int main() {
     planet.orbit_period_s = 3.0e9;
     planet.orbit_phase_rad = -kPi * 0.5;
     planet.orbit_inclination_rad = 0.017;
+    // A thin breathable atmosphere for the lander's drag model and, later, for
+    // atmospheric scattering.
+    planet.atmosphere_height_m = 120'000.0;
 
     CelestialBodyDefinition moon;
     moon.id = kMoonId;
@@ -205,6 +211,7 @@ int main() {
     moon.orbit_period_s = 200'000.0;
     moon.orbit_phase_rad = -1.2;
     moon.orbit_inclination_rad = 0.09;
+    moon.atmosphere_height_m = 0.0;  // Airless: the lander has no terminal velocity.
 
     for (const auto* definition : {&star, &planet, &moon}) {
         std::string error;
@@ -244,6 +251,23 @@ int main() {
     moon_biome.equatorial_temperature_c = 8.0;
     moon_biome.polar_temperature_c = -95.0;
     moon_biome.moisture_bias = -0.55;
+
+    // Air density follows an exponential model anchored at the sea level datum.
+    // The moon is a vacuum, so the same lander physics produces genuinely different
+    // behaviour per body instead of one tuned constant.
+    aether::world::PlanetAtmosphereSettings planet_atmosphere;
+    planet_atmosphere.surface_density_kg_m3 = 1.225;
+    planet_atmosphere.scale_height_m = 8'500.0;
+    planet_atmosphere.reference_altitude_m = planet_biome.sea_level_m;
+    planet_atmosphere.top_altitude_m = planet.atmosphere_height_m > 0.0
+                                           ? planet.atmosphere_height_m
+                                           : 120'000.0;
+    const aether::world::PlanetAtmosphereSettings moon_atmosphere;  // vacuum by default
+    if (!aether::world::valid_atmosphere(planet_atmosphere) ||
+        !aether::world::valid_atmosphere(moon_atmosphere)) {
+        std::fprintf(stderr, "Atmosphere settings are invalid.\n");
+        return 1;
+    }
 
     auto planet_biome_system =
         std::make_shared<const PlanetTerrainBiomeSystem>(planet_biome);
@@ -311,8 +335,9 @@ int main() {
         "AETHER Planetary Sandbox — SDL3 + Vulkan",
         std::move(terrain_scene),
         [&celestial, &planet_runtime, &moon_runtime, &moon, &planet_biome_system,
-         &moon_biome_system, &previous_body_states, &camera_anchor_body,
-         &have_previous_bodies, &time_scale, start_time](
+         &moon_biome_system, &planet_atmosphere, &moon_atmosphere,
+         &previous_body_states, &camera_anchor_body, &have_previous_bodies,
+         &time_scale, start_time](
             const aether::render::VulkanFrameStats& stats,
             const aether::render::VulkanCameraState& camera,
             aether::render::VulkanTerrainScene& frame_terrain) {
@@ -511,6 +536,7 @@ int main() {
             static aether::DVec3 lander_velocity(0.0);
             static bool lander_initialized = false;
             static aether::f64 lander_rest_time = 0.0;
+            static aether::f64 lander_dynamic_pressure = 0.0;
             if (!lander_initialized) {
                 lander_body_m = glm::normalize(aether::DVec3(0.35, 0.20, 1.0)) *
                                 (planet_state->radius_m + 220.0);
@@ -523,6 +549,10 @@ int main() {
                 if (!planet_collision_recipe) return false;
                 return planet_collision_recipe->sample_height(direction, height);
             };
+            aether::world::PlanetSurfaceSample lander_surface;
+            bool lander_sampled = aether::world::sample_planet_surface(
+                lander_body_m, planet_state->radius_m, 25.0, collision_sampler,
+                lander_surface);
             const double lander_dt = std::clamp(
                 static_cast<double>(stats.frame_time_ms) / 1000.0, 0.0, 0.05);
             if (lander_dt > 0.0) {
@@ -530,6 +560,21 @@ int main() {
                 const double gravity = 9.81 * (planet_state->radius_m / 6'371'000.0);
                 const DVec3 radial = glm::normalize(lander_body_m);
                 lander_velocity -= radial * gravity * lander_dt;
+                // Aerodynamic drag from the same atmosphere model the flight
+                // systems will use. On this body it produces a terminal speed; on
+                // an airless moon the term is exactly zero.
+                const double lander_radius_altitude = glm::length(lander_body_m) -
+                                                      planet_state->radius_m -
+                                                      lander_surface.height_m;
+                const double density = aether::world::atmosphere_density(
+                    lander_radius_altitude, planet_atmosphere);
+                if (density > 0.0) {
+                    const DVec3 drag = aether::world::aerodynamic_drag_force(
+                        lander_velocity, density, 1.1, 6.0);
+                    lander_velocity += (drag / kLanderMassKg) * lander_dt;
+                }
+                lander_dynamic_pressure =
+                    0.5 * density * glm::length2(lander_velocity);
                 lander_body_m += lander_velocity * lander_dt;
                 aether::world::PlanetGroundContact contact;
                 if (aether::world::resolve_planet_ground_contact(
@@ -547,8 +592,7 @@ int main() {
                     }
                 }
             }
-            aether::world::PlanetSurfaceSample lander_surface;
-            const bool lander_sampled = aether::world::sample_planet_surface(
+            lander_sampled = aether::world::sample_planet_surface(
                 lander_body_m, planet_state->radius_m, 25.0, collision_sampler, lander_surface);
             const char* lander_status = !lander_sampled
                 ? "no surface"
@@ -558,6 +602,13 @@ int main() {
                         lander_sampled ? lander_surface.altitude_m : 0.0,
                         lander_sampled ? lander_surface.slope_radians * 180.0 / kPi : 0.0,
                         lander_rest_time);
+            const double lander_density = aether::world::atmosphere_density(
+                lander_sampled ? lander_surface.altitude_m : 0.0, planet_atmosphere);
+            const double lander_terminal = aether::world::terminal_velocity(
+                kLanderMassKg, 9.81, lander_density, 1.1, 6.0);
+            ImGui::Text("Air: %.4f kg/m3 | q %.1f Pa | terminal %.1f m/s | speed %.1f m/s",
+                        lander_density, lander_dynamic_pressure, lander_terminal,
+                        glm::length(lander_velocity));
             ImGui::Text("Altitude above planet datum: %.1f km", altitude / 1000.0);
             ImGui::Text("Sun direction: (%.3f, %.3f, %.3f)",
                         frame_terrain.sun_direction_world[0],

@@ -74,7 +74,8 @@ This status is deliberately separate from the legacy outpost test status. The GP
 - Establish crack-free patch edges, screen-space LOD policy, frustum/horizon culling, local camera-relative transforms, and basic atmospheric/solar lighting.
 - Current implementation: skirted patches, 64-bit body-local vertices with a quaternion push constant, screen-space error selection, opt-in conservative frustum/horizon culling, deterministic hysteresis, a procedural star field with a sized sun disk, and sun direction from the analytic star.
 - Implemented: a depth attachment (ADR-0021) and per-vertex geomorphing toward each patch's parent LOD (ADR-0022).
-- Still open: explicit edge stitching for odd resolutions, atmospheric scattering, craft-level (multi-body) landing on the surface contact path, and measured frame-time evidence.
+- Implemented: an exponential atmosphere with quadratic drag and terminal velocity (ADR-0026), consumed by the lander.
+- Still open: atmospheric *scattering* (visual), craft-level (multi-body) landing on the surface contact path, and measured frame-time evidence.
 - Measure CPU frame time, GPU frame time, memory, visible patches, and streaming latency; do not declare a performance target without reproducible measurements.
 
 ### Gate 4 — Landable region and hybrid editable terrain
