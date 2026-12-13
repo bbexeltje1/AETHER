@@ -611,7 +611,8 @@ Vec3 PhysicsWorld::get_interpolated_character_position(CharacterId id, f32 alpha
     const auto it = impl_->characters.find(id);
     if (it == impl_->characters.end()) return Vec3(0.0f);
     const Vec3 current = from_jolt_position(it->second.character->GetPosition());
-    return glm::mix(it->second.previous_position, current, std::clamp(alpha, 0.0f, 1.0f));
+    const f32 safe_alpha = std::isfinite(alpha) ? std::clamp(alpha, 0.0f, 1.0f) : 0.0f;
+    return glm::mix(it->second.previous_position, current, safe_alpha);
 }
 
 void PhysicsWorld::destroy_character(CharacterId id) {

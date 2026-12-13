@@ -10,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <limits>
 #include <string>
 
 using Catch::Approx;
@@ -101,6 +102,12 @@ TEST_CASE("Virtual character supports sprint, jump, and render interpolation", "
     world.step();
     CHECK(world.get_interpolated_character_position(character, 0.0f).x == Approx(start.x));
     CHECK(world.get_interpolated_character_position(character, 1.0f).x > start.x);
+    const f32 invalid_alpha = std::numeric_limits<f32>::quiet_NaN();
+    const Vec3 safe_interpolated = world.get_interpolated_character_position(character, invalid_alpha);
+    CHECK(is_finite(safe_interpolated));
+    CHECK(safe_interpolated.x == Approx(start.x));
+    CHECK(world.get_interpolated_character_position(character,
+          std::numeric_limits<f32>::infinity()).x == Approx(start.x));
     CHECK(world.get_character_state(character).velocity.x <= Approx(5.0f));
 
     CharacterMovementInput jump;
