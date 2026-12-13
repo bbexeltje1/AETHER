@@ -379,7 +379,8 @@ void CrawlerExcavator::update_track_deformation(CrawlerExcavatorStep& result) {
     std::array<f32, 2> side_shear_ratio{};
     std::array<u32, 2> side_contacts{};
 
-    const f32 cell_size = terrain_.settings().cell_size;
+    const f32 grid_spacing = scm_soil_grid_.grid_spacing_m();
+    const BodyState chassis_state = physics_.get_state(chassis_);
     for (const TrackedWheelState& wheel : wheels) {
         if (!wheel.in_contact || wheel.track_side >= 2 ||
             !terrain_.contains(wheel.contact_position.x, wheel.contact_position.z) ||
@@ -388,39 +389,45 @@ void CrawlerExcavator::update_track_deformation(CrawlerExcavatorStep& result) {
             continue;
         }
 
-        const u32 cell_x = static_cast<u32>(wheel.contact_position.x / cell_size);
-        const u32 cell_z = static_cast<u32>(wheel.contact_position.z / cell_size);
-        const u64 cell_key = (static_cast<u64>(cell_z) << 32u) | cell_x;
         const TerrainMaterial terrain_material = terrain_.material_at_world(
             wheel.contact_position.x, wheel.contact_position.z);
         if (terrain_material == TerrainMaterial::Rock) continue;
         const SoilMaterialId material_id = soil_material_id(terrain_material);
-        SoilMaterialProperties material = soil_material_preset(material_id);
-        const f32 soil_moisture = terrain_.moisture_at(
-            wheel.contact_position.x, wheel.contact_position.z);
-        const f32 surface_water = terrain_.water_depth_at(
-            wheel.contact_position.x, wheel.contact_position.z);
+        const SoilMaterialProperties material = soil_material_preset(material_id);
         const f32 moisture = std::clamp(
-            std::max(soil_moisture, surface_water / kSaturationDepth), 0.0f, 1.0f);
+            std::max(terrain_.moisture_at(wheel.contact_position.x,
+                                          wheel.contact_position.z),
+                     terrain_.water_depth_at(wheel.contact_position.x,
+                                             wheel.contact_position.z) / kSaturationDepth),
+            0.0f, 1.0f);
 
-        auto [sample, inserted] = soil_cells_.try_emplace(
-            cell_key, SoilPhysics::make_state(material_id,
-                terrain_.height_at_world(wheel.contact_position)));
-        if (!inserted && sample->second.material_id != material_id) {
-            sample->second = SoilPhysics::make_state(
-                material_id, terrain_.height_at_world(wheel.contact_position));
-        }
+        const auto grid_x = static_cast<std::int32_t>(
+            std::lround(wheel.contact_position.x / grid_spacing));
+        const auto grid_z = static_cast<std::int32_t>(
+            std::lround(wheel.contact_position.z / grid_spacing));
+        const f32 node_x = static_cast<f32>(grid_x) * grid_spacing;
+        const f32 node_z = static_cast<f32>(grid_z) * grid_spacing;
+        if (!terrain_.contains(node_x, node_z)) continue;
+        const f32 initial_surface = terrain_.height_at_world(node_x, node_z);
+        const Vec3 initial_normal = terrain_.normal_at_world(node_x, node_z);
+        ScmNodeState* sample = scm_soil_grid_.get_or_create(
+            grid_x, grid_z, initial_surface, material_id, initial_normal);
+        if (sample == nullptr) continue;
 
-        // Estimate a circular roller contact patch, then iterate pressure and
-        // Bekker sinkage because the patch length grows with penetration.
+        // Jolt retains normal support in this first coupling contract. Its
+        // suspension load supplies contact pressure; invert the same SCM
+        // Bekker law to obtain equivalent penetration, then update persistent
+        // plastic sinkage and shear history through the Chrono-derived solver.
         f32 contact_length = 0.22f;
         f32 sinkage = 0.0f;
-        f32 pressure = 0.0f;
+        f32 contact_area = 0.0f;
+        f32 patch_oob = 0.0f;
         for (u32 iteration = 0; iteration < 3; ++iteration) {
-            const f32 area = std::max(0.01f, wheel.width * contact_length);
-            pressure = wheel.normal_force_newtons / area;
-            sinkage = SoilPhysics::bekker_sinkage_for_pressure_m(
-                material, wheel.width, pressure);
+            contact_area = std::max(0.01f, wheel.width * contact_length);
+            patch_oob = 1.0f / wheel.width + 1.0f / contact_length;
+            const f32 pressure = wheel.normal_force_newtons / contact_area;
+            sinkage = ScmNodeSolver::bekker_sinkage_for_pressure_m(
+                material, patch_oob, pressure);
             if (!std::isfinite(sinkage)) {
                 sinkage = 0.0f;
                 break;
@@ -431,33 +438,46 @@ void CrawlerExcavator::update_track_deformation(CrawlerExcavatorStep& result) {
             contact_length = std::clamp(
                 2.0f * std::sqrt(chord_squared), 0.08f, 0.65f);
         }
+        contact_area = std::max(0.01f, wheel.width * contact_length);
+        patch_oob = 1.0f / wheel.width + 1.0f / contact_length;
+        const f32 final_pressure = wheel.normal_force_newtons / contact_area;
+        sinkage = ScmNodeSolver::bekker_sinkage_for_pressure_m(
+            material, patch_oob, final_pressure);
+        if (!std::isfinite(sinkage)) continue;
+        sinkage = std::clamp(sinkage, 0.0f, 0.16f);
 
-        SoilStepInput input;
+        ScmContactInput input;
         input.fixed_step_seconds = physics_.fixed_timestep();
-        input.contact_width_m = wheel.width;
-        input.penetration_m = sinkage;
-        input.shear_velocity_m_per_s =
-            std::abs(wheel.longitudinal_slip) *
-            std::max(0.1f, std::abs(wheel.angular_velocity * wheel.radius));
-        input.compaction_effort = std::clamp(
-            wheel.normal_force_newtons / 25000.0f, 0.0f, 1.0f);
+        input.patch_oob_m_inv = patch_oob;
+        input.node_area_m2 = contact_area;
         input.moisture_fraction = moisture;
-        if (!SoilPhysics::step(sample->second, material, input)) continue;
+        input.hit_point_world = Vec3(
+            node_x, sample->initial_surface_m - sinkage /
+                std::max(0.1f, sample->initial_normal.y), node_z);
+        input.contact_velocity_world = wheel.contact_velocity_world;
+        input.body_com_world = chassis_state.position;
+
+        ScmContactResult contact;
+        const Vec3 node_position(node_x, sample->current_surface_m, node_z);
+        if (!ScmNodeSolver::step(*sample, material, input, node_position, contact) ||
+            !contact.active) {
+            continue;
+        }
 
         const f32 shear_cap = SoilPhysics::mohr_coulomb_strength_pa(
-            material, sample->second.normal_pressure_pa, moisture);
+            material, contact.normal_pressure_pa, moisture);
         const f32 shear_ratio = shear_cap > 1.0f
-            ? std::clamp(sample->second.shear_stress_pa / shear_cap, 0.0f, 1.0f)
+            ? std::clamp(contact.shear_stress_pa / shear_cap, 0.0f, 1.0f)
             : 0.0f;
         const u32 side = wheel.track_side;
         side_positions[side] += wheel.contact_position;
-        side_sinkage[side] += sample->second.plastic_sinkage_m;
-        side_reference[side] += sample->second.initial_surface_m;
+        side_sinkage[side] += sample->plastic_sinkage_m;
+        side_reference[side] += sample->initial_surface_m;
         side_shear_ratio[side] += shear_ratio;
         ++side_contacts[side];
         ++result.soil_contact_patches;
         result.average_soil_sinkage_m += sinkage;
-        result.average_soil_shear_stress_pa += sample->second.shear_stress_pa;
+        result.average_soil_shear_stress_pa += contact.shear_stress_pa;
     }
 
     if (result.soil_contact_patches > 0) {
@@ -481,9 +501,8 @@ void CrawlerExcavator::update_track_deformation(CrawlerExcavatorStep& result) {
                                      0.0f, 0.12f);
         const f32 reference = side_reference[side] * inverse_count;
         const f32 shear_ratio = side_shear_ratio[side] * inverse_count;
-        // Jolt remains the only force solver. The SCM shear law modulates its
-        // existing friction limit for the next step; a small static floor avoids
-        // a zero-grip deadlock before shear displacement has accumulated.
+        // Jolt remains the only rigid-body force solver. SCM supplies the
+        // constitutive shear envelope and plastic rut depth for the next step.
         soil_grip_scale_[side] = std::clamp(
             0.20f + 0.80f * shear_ratio, 0.20f, 1.0f);
 

@@ -1,13 +1,13 @@
 #pragma once
 
 #include <Aether/Game/Terrain/DigScoopDumpLoop.h>
+#include <Aether/Game/Terrain/ScmSoil.h>
 #include <Aether/Game/Terrain/SoilPhysics.h>
 #include <Aether/Game/Terrain/TerrainPhysicsSync.h>
 #include <Aether/Physics/TrackedVehicle.h>
 
 #include <array>
 #include <memory>
-#include <unordered_map>
 
 namespace aether::game {
 
@@ -135,7 +135,7 @@ private:
     f32 last_bucket_angle_ = 0.0f;
     std::array<TrackPath, 2> track_paths_{};
     /// One persistent SCM sample per terrain grid cell touched by a roller.
-    std::unordered_map<u64, SoilState> soil_cells_;
+    ScmSoilGrid scm_soil_grid_{0.15f};
     /// SCM shear envelope from the previous completed step; consumed by Jolt
     /// when it combines wheel friction for the next step.
     std::array<f32, 2> soil_grip_scale_{1.0f, 1.0f};
