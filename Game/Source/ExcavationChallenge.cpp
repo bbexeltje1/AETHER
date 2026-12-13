@@ -152,6 +152,8 @@ struct Challenge {
     MeshHandle boom_mesh = kInvalidMesh;
     MeshHandle stick_mesh = kInvalidMesh;
     MeshHandle bucket_mesh = kInvalidMesh;
+    MeshHandle bucket_soil_mesh = kInvalidMesh;
+    MeshHandle loose_soil_mesh = kInvalidMesh;
     MeshHandle person_mesh = kInvalidMesh;
     /// Water simulation cadence. The flow pass is throttled hard - it is a shared
     /// 64-chunk field, and 4 Hz is more than enough for a puddle that takes
@@ -336,6 +338,14 @@ struct Challenge {
         }
         bucket_mesh = scene.add_mesh(bucket_builder.build());
 
+        // Reusable unit sphere for carried soil and transient physical clumps.
+        // Meshes are created once; each moving clump is a cheap scene instance.
+        MeshBuilder loose_soil_builder;
+        loose_soil_builder.add_sphere(1.0f, 14, 8, Transform{}, kDefaultMaterial,
+                                      Vec4(0.39f, 0.28f, 0.15f, 1.0f));
+        loose_soil_mesh = scene.add_mesh(loose_soil_builder.build());
+        bucket_soil_mesh = loose_soil_mesh;
+
         MeshBuilder person;
         const Vec4 suit(0.72f, 0.62f, 0.44f, 1.0f);
         const Vec4 dark(0.22f, 0.24f, 0.26f, 1.0f);
@@ -410,10 +420,8 @@ struct Challenge {
                 ray.direction = ray_vector / ray_length;
                 // Ignore the machine and the bucket: they are what the player is
                 // looking at, and the ray starts inside them.
-                const RaycastHit obstacle = physics.raycast_all(
-                    ray, ray_length,
-                    in_vehicle() ? excavator : kInvalidBodyId,
-                    machine && machine->valid() ? machine->bucket_body() : kInvalidBodyId);
+                const RaycastHit obstacle = physics.raycast(
+                    ray, ray_length, CollisionLayer::Static);
                 if (obstacle.hit)
                     camera.position = obstacle.position + obstacle.normal * 0.25f;
             }
@@ -436,19 +444,42 @@ struct Challenge {
     std::vector<SceneInstance> scene_instances(bool first_person) const {
         std::vector<SceneInstance> instances;
         if (machine && machine->valid()) {
-            const bool show_machine = !(in_vehicle() && first_person);
-            const auto add_machine_part = [&](MeshHandle mesh, BodyId body) {
-                if (!show_machine || mesh == kInvalidMesh || body == kInvalidBodyId) return;
+            const bool show_undercarriage = !(in_vehicle() && first_person);
+            const auto add_machine_part = [&](MeshHandle mesh, BodyId body, bool visible = true) {
+                if (!visible || mesh == kInvalidMesh || body == kInvalidBodyId) return;
                 SceneInstance part;
                 part.mesh = mesh;
                 part.transform = physics.get_transform(body);
                 instances.push_back(part);
             };
-            add_machine_part(excavator_mesh, machine->chassis());
-            add_machine_part(upper_mesh, machine->upper_body());
+            add_machine_part(excavator_mesh, machine->chassis(), show_undercarriage);
+            add_machine_part(upper_mesh, machine->upper_body(), show_undercarriage);
+            // Keep the working arm and bucket visible from the operator's cab view.
             add_machine_part(boom_mesh, machine->boom_body());
             add_machine_part(stick_mesh, machine->stick_body());
             add_machine_part(bucket_mesh, machine->bucket_body());
+
+            if (machine->bucket_fill_ratio() > 0.015f &&
+                bucket_soil_mesh != kInvalidMesh) {
+                const Transform bucket = machine->bucket_transform();
+                SceneInstance load;
+                load.mesh = bucket_soil_mesh;
+                load.transform.position = bucket.position +
+                    bucket.rotation * Vec3(0.0f, 0.15f, 0.36f);
+                load.transform.rotation = bucket.rotation;
+                const f32 fill = machine->bucket_fill_ratio();
+                load.transform.scale = Vec3(0.40f, 0.055f + fill * 0.14f, 0.28f);
+                instances.push_back(load);
+            }
+
+            if (loose_soil_mesh != kInvalidMesh) {
+                for (const Transform& pose : machine->loose_soil_clump_transforms()) {
+                    SceneInstance soil;
+                    soil.mesh = loose_soil_mesh;
+                    soil.transform = pose;
+                    instances.push_back(soil);
+                }
+            }
         }
         if (!in_vehicle() && !first_person && person_mesh != kInvalidMesh) {
             SceneInstance human;
@@ -468,13 +499,13 @@ struct Challenge {
 
     static TerrainSettings make_settings() {
         TerrainSettings settings;
-        // 16 x 16 chunks, 32 cells per chunk, 1 m cells: 512 m across.
-        // Fine enough for excavator interaction while large enough to expose
-        // distinct climate and biome regions around the spawn.
+        // 16 x 16 chunks, 64 cells per chunk, 0.5 m cells: 512 m across.
+        // The same world extent now has enough samples for visible bucket cuts
+        // without the cost of a quarter-metre world-wide heightfield.
         settings.chunk_count_x = 16;
         settings.chunk_count_z = 16;
-        settings.chunk_resolution = 32;
-        settings.cell_size = 1.0f;
+        settings.chunk_resolution = 64;
+        settings.cell_size = 0.5f;
         settings.seed = 20241211;
         settings.height_scale = 2.4f;
         settings.use_planetary_biomes = true;
@@ -523,6 +554,18 @@ struct Challenge {
     }
 
     ExcavatorHydraulicControls arm_controls{};
+    TrackedVehicleControls tank_drive_input{};
+    bool tank_drive_input_valid = false;
+
+    void set_tank_drive_input(const TrackedVehicleControls& controls) {
+        tank_drive_input = controls;
+        tank_drive_input_valid = true;
+    }
+
+    void clear_tank_drive_input() {
+        tank_drive_input = {};
+        tank_drive_input_valid = false;
+    }
 
     void set_arm_controls(const ExcavatorHydraulicControls& controls) {
         arm_controls = controls;
@@ -729,14 +772,20 @@ struct Challenge {
 
     void update(const Vec3& desired_velocity, const ViewAngles& view, float dt) {
         if (in_vehicle()) {
-            const Transform chassis = physics.get_transform(excavator);
-            const Vec3 heading = glm::normalize(chassis.rotation * Vec3(0.0f, 0.0f, 1.0f));
-            const SteeringHint hint = drive_towards(desired_velocity, heading, view.right());
-            TrackedVehicleControls controls;
-            controls.throttle = hint.throttle;
-            controls.steering = hint.steering;
-            controls.brake = hint.brake;
-            machine->set_drive_controls(controls);
+            if (tank_drive_input_valid) {
+                machine->set_drive_controls(tank_drive_input);
+            } else {
+                // Headless/replay callers provide a world-space target rather than
+                // raw keys; retain camera-relative steering for those callers.
+                const Transform chassis = physics.get_transform(excavator);
+                const Vec3 heading = glm::normalize(chassis.rotation * Vec3(0.0f, 0.0f, 1.0f));
+                const SteeringHint hint = drive_towards(desired_velocity, heading, view.right());
+                TrackedVehicleControls controls;
+                controls.throttle = hint.throttle;
+                controls.steering = hint.steering;
+                controls.brake = hint.brake;
+                machine->set_drive_controls(controls);
+            }
             machine->set_hydraulic_controls(arm_controls);
         } else {
             player->move_on_foot(desired_velocity * on_foot_speed, dt);
@@ -763,13 +812,6 @@ struct Challenge {
     }
 };
 
-void rect(SDL_Renderer* renderer, float x, float y, float w, float h,
-          Uint8 r, Uint8 g, Uint8 b) {
-    SDL_SetRenderDrawColor(renderer, r, g, b, 255);
-    const SDL_FRect area{x, y, w, h};
-    SDL_RenderFillRect(renderer, &area);
-}
-
 void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_texture,
             Challenge& challenge, float yaw, float pitch, bool first_person,
             float field_of_view) {
@@ -790,65 +832,68 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     SDL_RenderClear(window_renderer);
     SDL_RenderTexture(window_renderer, frame_texture, nullptr, nullptr);
 
-    // Lightweight immediate-mode HUD, composited after the 3D scene.
-    rect(window_renderer, 28.0f, 24.0f, 220.0f, 12.0f, 38, 45, 48);
-    rect(window_renderer, 28.0f, 24.0f,
-         220.0f * std::clamp(challenge.excavated / kTargetVolume, 0.0f, 1.0f),
-         12.0f, 224, 174, 73);
-    rect(window_renderer, 28.0f, 44.0f, 220.0f, 9.0f, 38, 45, 48);
-    rect(window_renderer, 28.0f, 44.0f,
-         220.0f * std::clamp(challenge.deposited / kTargetVolume, 0.0f, 1.0f),
-         9.0f, 90, 220, 140);
-    // Small dark plates behind the labels: the terrain is a bright, noisy surface
-    // and white debug text on it was unreadable.
-    rect(window_renderer, 22.0f, 4.0f, 168.0f, 16.0f, 12, 16, 18);
-    rect(window_renderer, 259.0f, 4.0f, 96.0f, 16.0f, 12, 16, 18);
-    rect(window_renderer, 259.0f, 125.0f, 84.0f, 16.0f, 12, 16, 18);
-    SDL_SetRenderDrawColor(window_renderer, 245, 240, 224, 255);
-    SDL_RenderDebugText(window_renderer, 28.0f, 8.0f, "CUT / LOAD");
-    SDL_RenderDebugText(window_renderer, 265.0f, 8.0f, "DUMPED");
-    SDL_RenderDebugText(window_renderer, 28.0f, 68.0f, challenge.in_vehicle()
-        ? "CRAWLER: WASD drive | SPACE dig | Q dump | I/K boom | J/L stick | U/O bucket | Z/X swing | E exit"
-        : (challenge.player->can_enter()
-            ? "ON FOOT: WASD move | E ENTER EXCAVATOR | C camera"
-            : "ON FOOT: WASD move | Walk to the excavator | C camera"));
-    // Bucket fill and contact. This is the feedback that makes SPACE and Q
-    // learnable: without it the player has no way to know whether the edge is in
-    // the dirt or whether the bucket is empty.
-    rect(window_renderer, 28.0f, 132.0f, 220.0f, 9.0f, 38, 45, 48);
-    rect(window_renderer, 28.0f, 132.0f, 220.0f * challenge.bucket_fill(),
-         9.0f, 196, 132, 62);
-    SDL_RenderDebugText(window_renderer, 265.0f, 130.0f, "BUCKET");
-    if (challenge.in_vehicle() && challenge.bucket_in_soil()) {
-        rect(window_renderer, 20.0f, 144.0f, 268.0f, 16.0f, 12, 16, 18);
-        SDL_RenderDebugText(window_renderer, 28.0f, 148.0f,
-            "EDGE IN SOIL - hold SPACE and drive to cut");
-    } else if (challenge.in_vehicle() && challenge.machine && challenge.machine->valid()) {
-        // Tell the player why nothing is happening. Before this there was no
-        // output at all, and "SPACE does nothing" was the natural conclusion.
-        rect(window_renderer, 20.0f, 144.0f, 268.0f, 16.0f, 12, 16, 18);
-        SDL_RenderDebugText(window_renderer, 28.0f, 148.0f,
-            challenge.bucket_fill() > 0.02f
-                ? "BUCKET LOADED - position bucket and press Q to dump"
-                : "LOWER BOOM (K), EXTEND STICK (J), HOLD SPACE TO CURL");
+    // One readable foreground panel replaces the old unlabeled SDL rectangles.
+    ImDrawList* hud = ImGui::GetForegroundDrawList();
+    const ImVec2 panel_min(16.0f, 16.0f);
+    const ImVec2 panel_max(796.0f, 184.0f);
+    hud->AddRectFilled(panel_min, panel_max, IM_COL32(9, 14, 18, 218), 7.0f);
+    hud->AddRect(panel_min, panel_max, IM_COL32(100, 118, 120, 185), 7.0f, 0, 1.0f);
+
+    const ImU32 white = IM_COL32(239, 238, 225, 255);
+    const ImU32 muted = IM_COL32(175, 190, 188, 255);
+    const ImU32 amber = IM_COL32(226, 164, 67, 255);
+    const ImU32 green = IM_COL32(91, 203, 142, 255);
+    hud->AddText(ImVec2(30.0f, 26.0f), amber, "AETHER  /  TERRAIN SANDBOX");
+
+    char progress[160];
+    std::snprintf(progress, sizeof(progress), "EXCAVATED %.2f m3     SETTLED %.2f m3",
+                  static_cast<double>(challenge.excavated),
+                  static_cast<double>(challenge.deposited));
+    hud->AddText(ImVec2(30.0f, 49.0f), white, progress);
+
+    const float bar_width = 330.0f;
+    const float cut_ratio = std::clamp(challenge.excavated / kTargetVolume, 0.0f, 1.0f);
+    const float dump_ratio = std::clamp(challenge.deposited / kTargetVolume, 0.0f, 1.0f);
+    hud->AddRectFilled(ImVec2(30.0f, 69.0f), ImVec2(30.0f + bar_width, 77.0f),
+                       IM_COL32(43, 53, 54, 255), 3.0f);
+    hud->AddRectFilled(ImVec2(30.0f, 69.0f),
+                       ImVec2(30.0f + bar_width * cut_ratio, 77.0f), amber, 3.0f);
+    hud->AddRectFilled(ImVec2(30.0f, 83.0f), ImVec2(30.0f + bar_width, 91.0f),
+                       IM_COL32(43, 53, 54, 255), 3.0f);
+    hud->AddRectFilled(ImVec2(30.0f, 83.0f),
+                       ImVec2(30.0f + bar_width * dump_ratio, 91.0f), green, 3.0f);
+
+    const char* view_text = challenge.in_vehicle()
+        ? (first_person ? "VIEW: CAB / FIRST PERSON" : "VIEW: CHASE / THIRD PERSON")
+        : (first_person ? "VIEW: FIRST PERSON" : "VIEW: THIRD PERSON");
+    hud->AddText(ImVec2(30.0f, 103.0f), white, view_text);
+
+    char status[180];
+    if (challenge.in_vehicle() && challenge.machine && challenge.machine->valid()) {
+        std::snprintf(status, sizeof(status),
+            "BUCKET %3.0f%%  |  %s  |  LOOSE SOIL %u",
+            static_cast<double>(100.0f * challenge.bucket_fill()),
+            challenge.bucket_in_soil() ? "CUTTING EDGE IN SOIL" : "CUTTING EDGE CLEAR",
+            challenge.machine->loose_soil_clump_count());
+    } else {
+        std::snprintf(status, sizeof(status), "%s",
+            challenge.player->can_enter()
+                ? "WALK TO THE CRAWLER AND PRESS E TO ENTER"
+                : "ON FOOT");
     }
-    SDL_RenderDebugText(window_renderer, 28.0f, 91.0f,
-        first_person ? "VIEW: FIRST PERSON" : "VIEW: THIRD PERSON");
-    char performance[80];
-    std::snprintf(performance, sizeof(performance), "Software scene render: %.1f ms",
-                  frame_result.stats.total_time_ms);
-    SDL_RenderDebugText(window_renderer, 28.0f, 114.0f, performance);
-    // Water. The layer is invisible without this unless you happen to be in it.
-    {
-        char water_line[96];
-        std::snprintf(water_line, sizeof(water_line), "WATER %.1f m3 | ground %s",
-                      static_cast<double>(challenge.water_volume),
-                      challenge.on_wet_ground ? "WET - low grip" : "dry");
-        rect(window_renderer, 20.0f, 216.0f, 260.0f, 16.0f, 12, 16, 18);
-        SDL_RenderDebugText(window_renderer, 28.0f, 220.0f, water_line);
-    }
-    SDL_RenderDebugText(window_renderer, 28.0f, 720.0f,
-        "Mouse look  |  I/K boom  |  J/L stick  |  U/O bucket  |  Z/X slew  |  C view  |  Esc pause");
+    hud->AddText(ImVec2(30.0f, 125.0f), muted, status);
+
+    const char* controls = challenge.in_vehicle()
+        ? "W/S DRIVE  |  A/D STEER  |  SPACE DIG  |  Q DUMP  |  C CAMERA  |  E EXIT"
+        : "W/A/S/D MOVE  |  E ENTER CRAWLER  |  C CAMERA  |  ESC PAUSE";
+    hud->AddText(ImVec2(30.0f, 147.0f), white, controls);
+
+    char performance[112];
+    std::snprintf(performance, sizeof(performance),
+        "RENDER %.1f ms  |  WATER %.1f m3  |  ARM I/K  J/L  U/O  Z/X",
+        static_cast<double>(frame_result.stats.total_time_ms),
+        static_cast<double>(challenge.water_volume));
+    hud->AddText(ImVec2(30.0f, 168.0f), muted, performance);
 }
 
 void apply_style() {
@@ -1488,6 +1533,19 @@ int main(int argc, char** argv) {
             // excavator; the vehicle converts it to steering against its own
             // heading, so it no longer only works while facing world -Z.
             const Vec3 desired_velocity = input.to_world(view);
+            if (challenge->in_vehicle()) {
+                TrackedVehicleControls tracks;
+                tracks.throttle = (keys[settings.forward] ? 1.0f : 0.0f) -
+                                  (keys[settings.backward] ? 1.0f : 0.0f);
+                tracks.steering = (keys[settings.right] ? 1.0f : 0.0f) -
+                                  (keys[settings.left] ? 1.0f : 0.0f);
+                if (tracks.throttle < -0.02f) tracks.steering = -tracks.steering;
+                if (std::abs(tracks.throttle) < 0.02f &&
+                    std::abs(tracks.steering) < 0.02f) tracks.brake = 0.25f;
+                challenge->set_tank_drive_input(tracks);
+            } else {
+                challenge->clear_tank_drive_input();
+            }
             accumulator += dt;
             u32 simulation_steps = 0;
             while (accumulator >= challenge->physics.fixed_timestep() && simulation_steps < 4) {
