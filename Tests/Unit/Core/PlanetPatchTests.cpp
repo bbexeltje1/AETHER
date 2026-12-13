@@ -2,10 +2,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <vector>
+
 using aether::world::ChunkKey;
 using aether::world::CubeFace;
 using aether::world::PlanetPatch;
 using aether::world::PlanetPatchBuilder;
+using aether::world::PlanetTerrainBiomeSample;
+using aether::world::PlanetTerrainBiomeSettings;
+using aether::world::PlanetTerrainBiomeSystem;
 using aether::world::PlanetTerrainSettings;
 
 TEST_CASE("Planet patch generation creates finite outward-facing triangle meshes", "[world][terrain]") {
@@ -77,4 +82,94 @@ TEST_CASE("Planet patch builder rejects invalid requests and leaves output uncha
     REQUIRE(patch.resolution == 77);
     REQUIRE_FALSE(PlanetPatchBuilder::build(settings, *key, PlanetPatchBuilder::kMaxResolution + 1, patch));
     REQUIRE(patch.resolution == 77);
+}
+
+TEST_CASE("Biome-backed patches carry deterministic surface material data",
+          "[world][terrain][biome]") {
+    PlanetTerrainSettings geometry;
+    geometry.radius_m = 1'737'400.0;
+    geometry.relief_m = 9'000.0;
+    geometry.seed = 0xB10E5ULL;
+
+    PlanetTerrainBiomeSettings biome_settings;
+    biome_settings.radius_m = geometry.radius_m;
+    biome_settings.relief_m = geometry.relief_m;
+    biome_settings.seed = geometry.seed;
+    biome_settings.has_oceans = false;
+    PlanetTerrainBiomeSystem first(biome_settings);
+    PlanetTerrainBiomeSystem second(biome_settings);
+    REQUIRE(first.valid());
+
+    const auto key = ChunkKey::make(12, CubeFace::PositiveZ, 2, 1, 3);
+    REQUIRE(key);
+    PlanetPatch a;
+    PlanetPatch b;
+    REQUIRE(PlanetPatchBuilder::build(geometry, *key, 16, a, true, &first));
+    REQUIRE(PlanetPatchBuilder::build(geometry, *key, 16, b, true, &second));
+    REQUIRE(a.vertices.size() == b.vertices.size());
+    REQUIRE(a.indices == b.indices);
+
+    bool saw_land = false;
+    for (aether::usize i = 0; i < 17 * 17; ++i) {
+        const auto& va = a.vertices[i];
+        const auto& vb = b.vertices[i];
+        REQUIRE(va.position_m.x == vb.position_m.x);
+        REQUIRE(va.position_m.y == vb.position_m.y);
+        REQUIRE(va.position_m.z == vb.position_m.z);
+        REQUIRE(va.albedo == vb.albedo);
+        REQUIRE(va.roughness == vb.roughness);
+        REQUIRE(va.water == vb.water);
+        REQUIRE(va.albedo.w == 1.0f);
+        REQUIRE(va.albedo.x >= 0.0f);
+        REQUIRE(va.albedo.y >= 0.0f);
+        REQUIRE(va.albedo.z >= 0.0f);
+        REQUIRE(va.roughness >= 0.0f);
+        REQUIRE(va.roughness <= 1.0f);
+        REQUIRE(va.water == 0.0f);  // has_oceans == false
+        saw_land = true;
+    }
+    REQUIRE(saw_land);
+}
+
+TEST_CASE("Biome-backed adjacent patches share exact edge heights and colours",
+          "[world][terrain][biome]") {
+    PlanetTerrainSettings geometry;
+    PlanetTerrainBiomeSettings biome_settings;
+    biome_settings.seed = 0xED6E5ULL;
+    PlanetTerrainBiomeSystem biome(biome_settings);
+
+    const auto left_key = ChunkKey::make(1, CubeFace::PositiveZ, 2, 1, 1);
+    const auto right_key = ChunkKey::make(1, CubeFace::PositiveZ, 2, 2, 1);
+    REQUIRE(left_key);
+    REQUIRE(right_key);
+    PlanetPatch left;
+    PlanetPatch right;
+    REQUIRE(PlanetPatchBuilder::build(geometry, *left_key, 16, left, false, &biome));
+    REQUIRE(PlanetPatchBuilder::build(geometry, *right_key, 16, right, false, &biome));
+    for (aether::u32 row = 0; row <= 16; ++row) {
+        const auto& a = left.vertices[row * 17 + 16];
+        const auto& b = right.vertices[row * 17];
+        REQUIRE(a.position_m.x == b.position_m.x);
+        REQUIRE(a.position_m.y == b.position_m.y);
+        REQUIRE(a.position_m.z == b.position_m.z);
+        REQUIRE(a.albedo == b.albedo);
+        REQUIRE(a.roughness == b.roughness);
+        REQUIRE(a.water == b.water);
+    }
+}
+
+TEST_CASE("Invalid biome settings reject a patch without touching output",
+          "[world][terrain][biome]") {
+    PlanetTerrainSettings geometry;
+    PlanetTerrainBiomeSettings biome_settings;
+    biome_settings.radius_m = 0.0;
+    PlanetTerrainBiomeSystem invalid(biome_settings);
+    REQUIRE_FALSE(invalid.valid());
+
+    PlanetPatch output;
+    output.resolution = 33;
+    const auto key = ChunkKey::make(1, CubeFace::PositiveX, 0, 0, 0);
+    REQUIRE(key);
+    REQUIRE_FALSE(PlanetPatchBuilder::build(geometry, *key, 8, output, true, &invalid));
+    REQUIRE(output.resolution == 33);
 }

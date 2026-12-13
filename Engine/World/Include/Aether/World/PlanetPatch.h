@@ -2,6 +2,7 @@
 
 #include <Aether/World/ChunkKey.h>
 #include <Aether/World/PlanetTerrain.h>
+#include <Aether/World/PlanetTerrainBiomeSystem.h>
 
 #include <array>
 #include <cmath>
@@ -16,6 +17,14 @@ struct PlanetPatchVertex {
     DVec3 normal{0.0};
     DVec3 direction{0.0};
     f64 height_m = 0.0;
+
+    // Biome material data. Kept per-vertex so biome transitions interpolate
+    // smoothly and no texture atlas or material rebinding is required.
+    Vec4 albedo{0.12f, 0.24f, 0.17f, 1.0f};
+    f32 roughness = 0.9f;
+    /// 1.0 for water, 0.0 for land. A float keeps GPU vertex layout simple and
+    /// lets shoreline interpolation fade specular highlights.
+    f32 water = 0.0f;
 };
 
 struct PlanetPatch {
@@ -32,10 +41,15 @@ public:
     static constexpr u32 kMaxResolution = 256;
 
     static bool build(const PlanetTerrainSettings& settings, const ChunkKey& key,
-                      u32 resolution, PlanetPatch& output, bool add_skirts = false) {
+                      u32 resolution, PlanetPatch& output, bool add_skirts = false,
+                      const PlanetTerrainBiomeSystem* biome = nullptr) {
         if (!key.valid() || resolution == 0 || resolution > kMaxResolution) return false;
         const PlanetTerrain terrain(settings);
-        if (!terrain.valid()) return false;
+        if (biome != nullptr) {
+            if (!biome->valid()) return false;
+        } else if (!terrain.valid()) {
+            return false;
+        }
 
         PlanetPatch patch;
         patch.key = key;
@@ -58,11 +72,26 @@ public:
                 const DVec3 direction = face_direction(key.face, u, v);
 
                 f64 height = 0.0;
-                if (!terrain.sample_height(direction, height)) return false;
-                const f64 radius = settings.radius_m + height;
+                f64 radius = 0.0;
+                Vec4 albedo{0.12f, 0.24f, 0.17f, 1.0f};
+                f32 roughness = 0.9f;
+                f32 water = 0.0f;
+                if (biome != nullptr) {
+                    PlanetTerrainBiomeSample sample;
+                    if (!biome->sample_surface(direction, sample)) return false;
+                    height = sample.height_m;
+                    radius = sample.radius_m;
+                    albedo = sample.albedo;
+                    roughness = sample.roughness;
+                    water = sample.is_water ? 1.0f : 0.0f;
+                } else {
+                    if (!terrain.sample_height(direction, height)) return false;
+                    radius = settings.radius_m + height;
+                }
                 if (!std::isfinite(radius) || radius <= 0.0) return false;
                 patch.vertices.push_back(PlanetPatchVertex{direction * radius, DVec3(0.0),
-                                                            direction, height});
+                                                            direction, height, albedo,
+                                                            roughness, water});
             }
         }
 
@@ -80,7 +109,14 @@ public:
             }
         }
         calculate_vertex_normals(patch);
-        if (add_skirts) append_skirts(patch, settings);
+        if (add_skirts) {
+            PlanetTerrainSettings skirt_settings = settings;
+            if (biome != nullptr) {
+                skirt_settings.radius_m = biome->settings().radius_m;
+                skirt_settings.relief_m = biome->settings().relief_m;
+            }
+            append_skirts(patch, skirt_settings);
+        }
         output = std::move(patch);
         return true;
     }

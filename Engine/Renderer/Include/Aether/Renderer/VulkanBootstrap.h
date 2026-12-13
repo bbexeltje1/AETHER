@@ -19,6 +19,12 @@ struct VulkanTerrainVertex {
     std::array<float, 3> normal{};
     std::array<float, 3> direction{};
     float normalized_height = 0.0f;
+    /// Linear RGBA biome tint sampled on the CPU from the same direction as the
+    /// height. Interpolating it per vertex avoids material rebinds.
+    std::array<float, 4> albedo{0.12f, 0.24f, 0.17f, 1.0f};
+    float roughness = 0.9f;
+    /// 1 = water, 0 = land. Interpolates across shorelines.
+    float water = 0.0f;
 };
 
 /// Resolved double-precision transform of one celestial body for this frame.

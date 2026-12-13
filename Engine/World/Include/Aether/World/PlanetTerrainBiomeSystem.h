@@ -46,6 +46,10 @@ struct PlanetTerrainBiomeSettings {
     f64 relief_m = 9'000.0;
     f64 sea_level_m = 0.0;
     f64 beach_width_m = 220.0;
+    /// Airless/icy bodies can disable the ocean class entirely. Heights are then
+    /// centred on the reference sphere and low basins classify as beach/gravel
+    /// rather than water.
+    bool has_oceans = true;
     f64 alpine_height_m = 3'400.0;
 
     DVec3 climate_axis{0.0, 1.0, 0.0};
@@ -116,9 +120,10 @@ public:
 
     bool valid() const {
         const f64 axis_len2 = glm::dot(settings_.climate_axis, settings_.climate_axis);
+        const f64 height_origin = settings_.has_oceans ? settings_.sea_level_m : 0.0;
         return std::isfinite(settings_.radius_m) && settings_.radius_m > 0.0 &&
             std::isfinite(settings_.relief_m) && settings_.relief_m >= 0.0 &&
-            settings_.radius_m > settings_.relief_m + std::abs(settings_.sea_level_m) &&
+            settings_.radius_m > settings_.relief_m + std::abs(height_origin) &&
             std::isfinite(settings_.sea_level_m) &&
             std::isfinite(settings_.beach_width_m) && settings_.beach_width_m >= 0.0 &&
             std::isfinite(settings_.alpine_height_m) && settings_.alpine_height_m >= 0.0 &&
@@ -163,13 +168,14 @@ public:
         // small detail is deliberately low amplitude to protect collision stability.
         const f32 land_mask = smoothstep(0.49f, 0.64f, continental);
         const f32 continental_shape = continental * 2.0f - 1.0f;
-        const f64 raw_height = settings_.sea_level_m + settings_.relief_m *
+        const f64 height_origin = settings_.has_oceans ? settings_.sea_level_m : 0.0;
+        const f64 raw_height = height_origin + settings_.relief_m *
             (static_cast<f64>(continental_shape) * 0.72 +
              static_cast<f64>(land_mask * mountainness) * 0.28 +
              static_cast<f64>(fine) * 0.035);
         const f64 height = std::clamp(raw_height,
-            settings_.sea_level_m - settings_.relief_m,
-            settings_.sea_level_m + settings_.relief_m);
+            height_origin - settings_.relief_m,
+            height_origin + settings_.relief_m);
         const f64 radius = settings_.radius_m + height;
         if (!std::isfinite(height) || !std::isfinite(radius) || radius <= 0.0) return false;
 
@@ -200,7 +206,7 @@ public:
         result.material = material_for(result.biome);
         result.albedo = albedo_for(result.biome);
         result.roughness = roughness_for(result.biome);
-        result.is_water = result.biome == PlanetBiome::Ocean;
+        result.is_water = settings_.has_oceans && result.biome == PlanetBiome::Ocean;
         output = result;
         return true;
     }
@@ -268,8 +274,14 @@ private:
     }
 
     PlanetBiome classify(f64 h, f64 t, f32 m, f32 mountainness) const {
-        if (h < settings_.sea_level_m) return PlanetBiome::Ocean;
-        if (h <= settings_.sea_level_m + settings_.beach_width_m) return PlanetBiome::Beach;
+        if (settings_.has_oceans) {
+            if (h < settings_.sea_level_m) return PlanetBiome::Ocean;
+            if (h <= settings_.sea_level_m + settings_.beach_width_m)
+                return PlanetBiome::Beach;
+        } else if (h <= settings_.sea_level_m + settings_.beach_width_m) {
+            // Dry basins are sand/gravel, never water.
+            return PlanetBiome::Beach;
+        }
         if (t <= -12.0) return PlanetBiome::IceCap;
         if (h - settings_.sea_level_m >= settings_.alpine_height_m)
             return mountainness > 0.73f ? PlanetBiome::RockyHighlands : PlanetBiome::Alpine;

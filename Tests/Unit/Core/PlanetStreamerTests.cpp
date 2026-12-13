@@ -2,9 +2,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <memory>
+
 using aether::world::ChunkKey;
 using aether::world::CubeFace;
 using aether::world::PlanetStreamer;
+using aether::world::PlanetTerrainBiomeSettings;
+using aether::world::PlanetTerrainBiomeSystem;
 using aether::world::PlanetTerrainSettings;
 using aether::world::QueueRequestResult;
 
@@ -76,4 +80,44 @@ TEST_CASE("Planet streamer honours a caller-chosen patch resolution", "[world][s
     REQUIRE(completed.front().success);
     REQUIRE(completed.front().patch.resolution == 32);
     REQUIRE(completed.front().patch.vertices.size() == 33 * 33 + 4 * 33);
+}
+
+TEST_CASE("Planet streamer can build biome materials on worker threads",
+          "[world][streaming][biome]") {
+    PlanetTerrainSettings geometry;
+    geometry.radius_m = 1'737'400.0;
+    geometry.relief_m = 9'000.0;
+    PlanetStreamer streamer(geometry, 2, 8, 24);
+
+    PlanetTerrainBiomeSettings biome_settings;
+    biome_settings.radius_m = geometry.radius_m;
+    biome_settings.relief_m = geometry.relief_m;
+    biome_settings.seed = 0x5EEDB10EULL;
+    auto biome = std::make_shared<const PlanetTerrainBiomeSystem>(biome_settings);
+    REQUIRE(biome->valid());
+    streamer.set_biome_system(biome);
+    REQUIRE(streamer.has_biome_system());
+
+    const ChunkKey key = stream_key(6);
+    REQUIRE(streamer.request(key, 1) == QueueRequestResult::Accepted);
+    REQUIRE(streamer.dispatch_available() == 1);
+    streamer.wait_idle();
+    const auto completed = streamer.take_completed();
+    REQUIRE(completed.size() == 1);
+    REQUIRE(completed.front().success);
+    REQUIRE(completed.front().patch.resolution == 24);
+
+    bool saw_colour_variation = false;
+    const aether::Vec4 first = completed.front().patch.vertices.front().albedo;
+    for (const auto& vertex : completed.front().patch.vertices) {
+        REQUIRE(std::isfinite(vertex.albedo.x));
+        REQUIRE(std::isfinite(vertex.albedo.y));
+        REQUIRE(std::isfinite(vertex.albedo.z));
+        REQUIRE(vertex.albedo.w == 1.0f);
+        REQUIRE(vertex.roughness >= 0.0f);
+        REQUIRE(vertex.roughness <= 1.0f);
+        REQUIRE((vertex.water == 0.0f || vertex.water == 1.0f));
+        if (vertex.albedo != first) saw_colour_variation = true;
+    }
+    REQUIRE(saw_colour_variation);
 }

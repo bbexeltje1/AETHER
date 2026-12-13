@@ -71,3 +71,25 @@ TEST_CASE("Planet biome sampler rejects invalid inputs without changing output",
     REQUIRE_FALSE(invalid.sample_surface(DVec3(1.0, 0.0, 0.0), output));
     REQUIRE(output.height_m == 1234.5);
 }
+
+TEST_CASE("Airless biome settings produce no ocean or water vertices",
+          "[world][terrain][biome]") {
+    PlanetTerrainBiomeSettings settings;
+    settings.seed = 0xA17DE55ULL;
+    settings.has_oceans = false;
+    settings.sea_level_m = 0.0;
+    settings.moisture_bias = -0.55;
+    PlanetTerrainBiomeSystem planet(settings);
+    REQUIRE(planet.valid());
+
+    bool saw_non_ocean = false;
+    for (int i = 0; i < 64; ++i) {
+        const double angle = 2.0 * 3.14159265358979323846 * i / 64.0;
+        PlanetTerrainBiomeSample sample;
+        REQUIRE(planet.sample_surface(DVec3(std::cos(angle), 0.3, std::sin(angle)), sample));
+        REQUIRE_FALSE(sample.is_water);
+        REQUIRE(sample.biome != aether::world::PlanetBiome::Ocean);
+        saw_non_ocean = true;
+    }
+    REQUIRE(saw_non_ocean);
+}

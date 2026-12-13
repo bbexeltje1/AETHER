@@ -473,7 +473,7 @@ static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& sce
     binding.binding = 0;
     binding.stride = sizeof(aether::render::VulkanTerrainVertex);
     binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    VkVertexInputAttributeDescription attributes[4]{};
+    VkVertexInputAttributeDescription attributes[7]{};
     attributes[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT,
                      static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, position_local_m))};
     attributes[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,
@@ -482,11 +482,17 @@ static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& sce
                      static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, direction))};
     attributes[3] = {3, 0, VK_FORMAT_R32_SFLOAT,
                      static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, normalized_height))};
+    attributes[4] = {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
+                     static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, albedo))};
+    attributes[5] = {5, 0, VK_FORMAT_R32_SFLOAT,
+                     static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, roughness))};
+    attributes[6] = {6, 0, VK_FORMAT_R32_SFLOAT,
+                     static_cast<uint32_t>(offsetof(aether::render::VulkanTerrainVertex, water))};
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     vertex_input.vertexBindingDescriptionCount = 1;
     vertex_input.pVertexBindingDescriptions = &binding;
-    vertex_input.vertexAttributeDescriptionCount = 4;
+    vertex_input.vertexAttributeDescriptionCount = 7;
     vertex_input.pVertexAttributeDescriptions = attributes;
 
     VkPipelineInputAssemblyStateCreateInfo assembly{};

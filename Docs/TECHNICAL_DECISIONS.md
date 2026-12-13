@@ -277,3 +277,30 @@ celestial refactor.
 **Cost.** Stars are procedural, not catalog data; there is no atmospheric scattering,
 twilight, or planetary shadow on the sky yet. A real depth attachment and
 atmospheric pass are scheduled next.
+
+---
+
+## ADR-0017 — Biome material data is sampled per vertex, not per draw call
+
+**Decision.** `PlanetPatchBuilder` accepts an optional immutable
+`PlanetTerrainBiomeSystem` and writes height, albedo, roughness, and a water flag
+into each `PlanetPatchVertex`. The patch streamer installs one shared const
+sampler for all workers. The Vulkan vertex layout carries those values and the
+fragment shader uses them directly. The biome sampler can disable oceans
+(`has_oceans = false`) for airless bodies.
+
+**Why.** Biome boundaries are continuous on a sphere. A texture atlas or one
+material per patch would add seams, rebinding, and asset dependencies. Per-vertex
+data is deterministic from the same surface direction used for height, so
+adjacent cube-sphere patches agree exactly at shared edges. It keeps terrain
+generation independent of Vulkan and makes a later GPU/compute path consume the
+same recipe.
+
+**Cost.** Each vertex grows by six floats (albedo RGBA, roughness, water). At the
+sandbox resolution this is negligible compared with position/normal data, and it
+avoids material state changes. A production renderer should eventually pack the
+colour into RGBA8 and move climate sampling to compute if profiling demands it.
+
+**Tests.** Biome-backed patch determinism, exact shared-edge equality, invalid
+biome rejection, worker-thread streaming, airless-body classification, and the
+existing geometry tests.

@@ -47,8 +47,8 @@ The renderer must progress from a verified SDL3/Vulkan window and minimal mesh t
 ### Current implementation status
 
 - **Gate 1 — Implemented, runtime verification pending:** an optional `AetherPlanetaryGame` target creates an SDL3 window, Vulkan instance/device/swapchain, VMA allocator, volk loader, and Dear ImGui overlay. Shaders compile through a CMake/glslang target. The target is opt-in (`AETHER_BUILD_PLANETARY_APP=ON`) so headless builds keep working. Real GPU/driver evidence still has to be recorded on Windows and Linux.
-- **Gate 2 — Foundation complete:** `WorldPosition`, `FloatingOrigin`, `DVec3`/`DQuat`/`DTransform`, `LocalFrame`, `CelestialSystem`, stable body/chunk ids, deterministic noise, a bounded prioritized chunk queue, and a cancellation-aware planet streamer exist with 109 core test cases. `PhysicsWorld::shift_world` rebases Jolt bodies and hinge anchors without activating sleeping bodies. The general worker queue is still FIFO internally; the streaming queue on top of it is bounded and prioritized.
-- **Gate 3 — First GPU slice implemented:** deterministic cube-sphere patches render with camera-relative transforms, per-body double-precision positions and quaternion rotation, view-dependent LOD with optional frustum/horizon culling and hysteresis, a procedural star/sun sky, dynamic sun direction, and separate planet/moon patch caches. The render pass still has no depth attachment, so terrain is painter-sorted far-to-near; atmosphere, clouds, shadows, and GPU-driven vegetation are not implemented.
+- **Gate 2 — Foundation complete:** `WorldPosition`, `FloatingOrigin`, `DVec3`/`DQuat`/`DTransform`, `LocalFrame`, `CelestialSystem`, stable body/chunk ids, deterministic noise, a bounded prioritized chunk queue, and a cancellation-aware planet streamer exist with 114 core test cases. `PhysicsWorld::shift_world` rebases Jolt bodies and hinge anchors without activating sleeping bodies. The general worker queue is still FIFO internally; the streaming queue on top of it is bounded and prioritized.
+- **Gate 3 — First GPU slice implemented:** deterministic cube-sphere patches render with camera-relative transforms, per-body double-precision positions and quaternion rotation, view-dependent LOD with optional frustum/horizon culling and hysteresis, a procedural star/sun sky, dynamic sun direction, and separate planet/moon patch caches. Patches also carry sampled biome albedo/roughness/water, so climate and material transitions are visible without texture assets. The render pass still has no depth attachment, so terrain is painter-sorted far-to-near; atmosphere, clouds, shadows, and GPU-driven vegetation are not implemented.
 - **Gates 4–8 — Not started:** no hybrid editable volumes, spacecraft loop, new mining/building game systems, or planetary persistence have been implemented.
 
 This status is deliberately separate from the legacy outpost test status. The GPU slice proves the coordinate/LOD/celestial architecture; it does not by itself satisfy the landable-volume or gameplay gates.
@@ -114,15 +114,20 @@ The current code path, from authoritative state to pixels, is:
 3. `PlanetPatchCache`/`PlanetStreamer` generate bounded, cancellable patches at a
    caller-chosen resolution. Root patches are uploaded first so the planet is
    visible immediately; refined siblings replace them atomically.
-4. `VulkanBootstrap` uploads vertices in body-local `float` relative to a double
+4. `PlanetPatchBuilder` samples `PlanetTerrainBiomeSystem` per vertex when a
+   biome system is installed, carrying height, albedo, roughness, and water into
+   the patch. Ocean-free bodies set `has_oceans = false` so airless moons do not
+   render as water worlds.
+5. `VulkanBootstrap` uploads vertices in body-local `float` relative to a double
    patch origin. At draw time it computes
    `body_position + body_rotation * patch_origin_body - camera_world` in double,
    narrows that small remainder, and passes the body quaternion plus sun direction
    as push constants. No vertex buffer is rebuilt when the body rotates.
-5. `Sky.vert`/`Sky.frag` draw a direction-locked star field and a sun disk sized
+6. `Sky.vert`/`Sky.frag` draw a direction-locked star field and a sun disk sized
    from `star_radius / orbit_radius`. `PlanetTerrain.vert` rotates positions,
-   normals, and the local up direction; `PlanetTerrain.frag` shades the result.
-6. `PhysicsWorld::shift_world` and `LocalFrame` are the local-physics bridge. A
+   normals, and the local up direction; `PlanetTerrain.frag` shades per-vertex
+   biome albedo plus a roughness-aware highlight for water/ice.
+7. `PhysicsWorld::shift_world` and `LocalFrame` are the local-physics bridge. A
    moon trip reuses the same `relative_position` + rebase path; it does not load a
    new scene.
 

@@ -36,6 +36,19 @@ public:
 
     ~PlanetStreamer() { jobs_.shutdown(); }
 
+    /// Installs an immutable biome sampler shared by every worker. Call before
+    /// dispatching requests; already-generated patches keep the recipe they
+    /// were built with.
+    void set_biome_system(std::shared_ptr<const PlanetTerrainBiomeSystem> biome) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        biome_ = std::move(biome);
+    }
+
+    bool has_biome_system() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return biome_ != nullptr;
+    }
+
     QueueRequestResult request(const ChunkKey& key, i32 priority) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (in_flight_.contains(key)) return QueueRequestResult::AlreadyQueued;
@@ -63,11 +76,11 @@ public:
             auto canceled = std::make_shared<std::atomic<bool>>(false);
             in_flight_.emplace(request->key, canceled);
             try {
-                jobs_.submit([this, key = request->key, canceled] {
+                jobs_.submit([this, key = request->key, canceled, biome = biome_] {
                     PlanetChunkResult result;
                     result.key = key;
                     result.success = PlanetPatchBuilder::build(settings_, key, patch_resolution_,
-                                                               result.patch, true);
+                                                               result.patch, true, biome.get());
                     std::lock_guard<std::mutex> completion_lock(mutex_);
                     const auto found = in_flight_.find(key);
                     if (found != in_flight_.end() && found->second == canceled) {
@@ -108,6 +121,7 @@ public:
 private:
     PlanetTerrainSettings settings_;
     u32 patch_resolution_ = 16;
+    std::shared_ptr<const PlanetTerrainBiomeSystem> biome_;
     JobSystem jobs_;
     ChunkRequestQueue requests_;
     mutable std::mutex mutex_;

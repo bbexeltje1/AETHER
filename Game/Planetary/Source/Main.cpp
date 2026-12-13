@@ -32,6 +32,9 @@ using aether::world::PlanetPatch;
 using aether::world::PlanetPatchBuilder;
 using aether::world::PlanetPatchCache;
 using aether::world::PlanetStreamer;
+using aether::world::PlanetTerrainBiomeSample;
+using aether::world::PlanetTerrainBiomeSettings;
+using aether::world::PlanetTerrainBiomeSystem;
 using aether::world::PlanetTerrainSettings;
 
 constexpr ObjectId kStarId = 1;
@@ -84,7 +87,9 @@ aether::render::VulkanTerrainPatch make_gpu_patch(
              static_cast<float>(vertex.normal.z)},
             {static_cast<float>(vertex.direction.x), static_cast<float>(vertex.direction.y),
              static_cast<float>(vertex.direction.z)},
-            static_cast<float>(vertex.height_m / safe_relief)});
+            static_cast<float>(vertex.height_m / safe_relief),
+            {vertex.albedo.x, vertex.albedo.y, vertex.albedo.z, vertex.albedo.w},
+            vertex.roughness, vertex.water});
     }
     gpu.indices = patch.indices;
     return gpu;
@@ -93,15 +98,20 @@ aether::render::VulkanTerrainPatch make_gpu_patch(
 struct BodyRuntime {
     ObjectId id = aether::kInvalidObjectId;
     PlanetTerrainSettings terrain;
+    std::shared_ptr<const PlanetTerrainBiomeSystem> biome;
     PlanetStreamer streamer;
     PlanetPatchCache cache;
     PlanetLodState lod_state;
 
-    BodyRuntime(ObjectId body, PlanetTerrainSettings settings, std::size_t worker_count,
-                std::size_t cache_capacity, std::uint32_t patch_resolution)
-        : id(body), terrain(settings),
+    BodyRuntime(ObjectId body, PlanetTerrainSettings settings,
+                std::shared_ptr<const PlanetTerrainBiomeSystem> biome_system,
+                std::size_t worker_count, std::size_t cache_capacity,
+                std::uint32_t patch_resolution)
+        : id(body), terrain(settings), biome(std::move(biome_system)),
           streamer(settings, worker_count, 512, patch_resolution),
-          cache(cache_capacity) {}
+          cache(cache_capacity) {
+        if (biome) streamer.set_biome_system(biome);
+    }
 };
 
 DVec3 camera_forward_world(const aether::render::VulkanCameraState& camera) {
@@ -119,13 +129,14 @@ DVec3 camera_up_world(const DVec3& forward) {
     return glm::normalize(glm::cross(right, forward));
 }
 
-bool build_roots(const PlanetTerrainSettings& settings, ObjectId body,
+bool build_roots(const PlanetTerrainSettings& settings,
+                 const PlanetTerrainBiomeSystem* biome, ObjectId body,
                  std::uint32_t resolution,
                  std::vector<aether::render::VulkanTerrainPatch>& out) {
     for (unsigned face = 0; face < 6; ++face) {
         const auto key = ChunkKey::make(body, static_cast<CubeFace>(face), 0, 0, 0);
         PlanetPatch patch;
-        if (!key || !PlanetPatchBuilder::build(settings, *key, resolution, patch, true)) {
+        if (!key || !PlanetPatchBuilder::build(settings, *key, resolution, patch, true, biome)) {
             std::fprintf(stderr, "Failed to build root patch for body %llu face %u.\n",
                          static_cast<unsigned long long>(body), face);
             return false;
@@ -202,8 +213,39 @@ int main() {
     moon_settings.relief_m = moon.relief_m;
     moon_settings.seed = moon.seed;
 
-    auto planet_runtime = std::make_unique<BodyRuntime>(kPlanetId, planet_settings, 2, 320, 64);
-    auto moon_runtime = std::make_unique<BodyRuntime>(kMoonId, moon_settings, 1, 96, 48);
+    // Biome recipes are separate from the geometric settings because they also
+    // drive climate and materials. Keep radius/relief/seed aligned.
+    PlanetTerrainBiomeSettings planet_biome;
+    planet_biome.radius_m = planet.radius_m;
+    planet_biome.relief_m = planet.relief_m;
+    planet_biome.seed = planet.seed;
+    planet_biome.sea_level_m = -1'200.0;
+    planet_biome.equatorial_temperature_c = 29.0;
+    planet_biome.polar_temperature_c = -38.0;
+
+    PlanetTerrainBiomeSettings moon_biome;
+    moon_biome.radius_m = moon.radius_m;
+    moon_biome.relief_m = moon.relief_m;
+    moon_biome.seed = moon.seed;
+    moon_biome.sea_level_m = 0.0;
+    moon_biome.has_oceans = false;  // Airless body: no stable surface water.
+    moon_biome.equatorial_temperature_c = 8.0;
+    moon_biome.polar_temperature_c = -95.0;
+    moon_biome.moisture_bias = -0.55;
+
+    auto planet_biome_system =
+        std::make_shared<const PlanetTerrainBiomeSystem>(planet_biome);
+    auto moon_biome_system =
+        std::make_shared<const PlanetTerrainBiomeSystem>(moon_biome);
+    if (!planet_biome_system->valid() || !moon_biome_system->valid()) {
+        std::fprintf(stderr, "Biome settings rejected their radius/relief/seed combination.\n");
+        return 1;
+    }
+
+    auto planet_runtime = std::make_unique<BodyRuntime>(
+        kPlanetId, planet_settings, planet_biome_system, 2, 320, 64);
+    auto moon_runtime = std::make_unique<BodyRuntime>(
+        kMoonId, moon_settings, moon_biome_system, 1, 96, 48);
 
     const auto planet_state_at_start = celestial.state(kPlanetId, 0.0);
     const auto moon_state_at_start = celestial.state(kMoonId, 0.0);
@@ -240,8 +282,10 @@ int main() {
     terrain_scene.sun_direction_world = {sun_direction_at_start.x, sun_direction_at_start.y,
                                          sun_direction_at_start.z};
 
-    if (!build_roots(planet_settings, kPlanetId, 64, terrain_scene.patches) ||
-        !build_roots(moon_settings, kMoonId, 48, terrain_scene.patches)) {
+    if (!build_roots(planet_settings, planet_biome_system.get(), kPlanetId, 64,
+                     terrain_scene.patches) ||
+        !build_roots(moon_settings, moon_biome_system.get(), kMoonId, 48,
+                     terrain_scene.patches)) {
         return 1;
     }
 
@@ -251,7 +295,8 @@ int main() {
     return aether::render::run_vulkan_window(
         "AETHER Planetary Sandbox — SDL3 + Vulkan",
         std::move(terrain_scene),
-        [&celestial, &planet_runtime, &moon_runtime, &moon, &time_scale, start_time](
+        [&celestial, &planet_runtime, &moon_runtime, &moon, &planet_biome_system,
+         &time_scale, start_time](
             const aether::render::VulkanFrameStats& stats,
             const aether::render::VulkanCameraState& camera,
             aether::render::VulkanTerrainScene& frame_terrain) {
@@ -272,6 +317,14 @@ int main() {
             const auto planet_state = celestial.state(kPlanetId, simulation_time);
             const auto moon_state = celestial.state(kMoonId, simulation_time);
             if (!planet_state || !moon_state) return;
+
+            // Sample the biome directly under the camera for the developer HUD.
+            PlanetTerrainBiomeSample camera_biome;
+            const DVec3 camera_body_direction = glm::normalize(
+                glm::conjugate(planet_state->orientation) *
+                (camera_world - planet_state->position_m));
+            const bool have_camera_biome =
+                planet_biome_system->sample_surface(camera_body_direction, camera_biome);
 
             frame_terrain.bodies.push_back(to_render_transform(*planet_state));
             frame_terrain.bodies.push_back(to_render_transform(*moon_state));
@@ -343,6 +396,13 @@ int main() {
                         planet_state->relief_m / 1000.0);
             ImGui::Text("Moon: %s, orbit %.0f km, tidally locked",
                         "Luna", moon.orbit_radius_m / 1000.0);
+            if (have_camera_biome) {
+                const std::string_view biome_name =
+                    PlanetTerrainBiomeSystem::biome_name(camera_biome.biome);
+                ImGui::Text("Biome under camera: %.*s  |  %.1f C, moisture %.2f",
+                            static_cast<int>(biome_name.size()), biome_name.data(),
+                            camera_biome.temperature_c, camera_biome.moisture);
+            }
             ImGui::Text("Altitude above planet datum: %.1f km", altitude / 1000.0);
             ImGui::Text("Sun direction: (%.3f, %.3f, %.3f)",
                         frame_terrain.sun_direction_world[0],
