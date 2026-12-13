@@ -19,6 +19,8 @@ public:
 
 private:
     Vec3 smoothed_position_{0.0f};
+    CharacterCameraMode last_mode_ = CharacterCameraMode::ThirdPerson;
+    bool mode_initialized_ = false;
     bool initialized_ = false;
 };
 

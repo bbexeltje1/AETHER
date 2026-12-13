@@ -54,6 +54,21 @@ TEST_CASE("Procedural character rig keeps articulated body visible in first pers
     scene.shutdown();
 }
 
+TEST_CASE("Character camera resets chase smoothing across view-mode changes", "[game][character][camera]") {
+    PhysicsWorld physics;
+    CharacterCamera camera;
+    const Vec3 actor(0.0f, 0.9f, 0.0f);
+    const CameraParams third_before = camera.update(physics, actor,
+        CharacterCameraMode::ThirdPerson, 0.0f, 0.0f, 1.0f / 60.0f, 70.0f);
+    CHECK(third_before.position.z < -5.0f);
+    const CameraParams first = camera.update(physics, actor,
+        CharacterCameraMode::FirstPerson, 0.0f, 0.0f, 1.0f / 60.0f, 70.0f);
+    CHECK(first.position.z > -0.3f);
+    const CameraParams third_after = camera.update(physics, actor,
+        CharacterCameraMode::ThirdPerson, 0.0f, 0.0f, 1.0f / 60.0f, 70.0f);
+    CHECK(third_after.position.z < -5.0f);
+}
+
 TEST_CASE("Unified character camera pulls a third-person orbit in before walls", "[game][character][camera]") {
     PhysicsWorld physics;
     BodyDefinition wall;

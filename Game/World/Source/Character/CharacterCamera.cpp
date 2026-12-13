@@ -9,6 +9,11 @@ CameraParams CharacterCamera::update(const PhysicsWorld& physics, const Vec3& ac
                                      CharacterCameraMode mode, f32 yaw, f32 pitch,
                                      f32 delta_seconds, f32 field_of_view, BodyId ignore,
                                      BodyId ignore_second, bool vehicle) {
+    if (!mode_initialized_ || last_mode_ != mode) {
+        initialized_ = false;
+        last_mode_ = mode;
+        mode_initialized_ = true;
+    }
     pitch = std::clamp(pitch, -1.40f, 1.25f);
     const Vec3 forward = glm::normalize(Vec3(std::sin(yaw) * std::cos(pitch),
                                               std::sin(pitch),
