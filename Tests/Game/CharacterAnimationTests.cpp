@@ -235,6 +235,22 @@ TEST_CASE("Character camera resets chase smoothing across view-mode changes", "[
     CHECK(third_after.position.z < -5.0f);
 }
 
+TEST_CASE("Character camera snaps its chase target after an actor teleport",
+          "[game][character][camera]") {
+    PhysicsWorld physics;
+    CharacterCamera camera;
+    const CameraParams before = camera.update(physics, Vec3(0.0f, 0.9f, 0.0f),
+        CharacterCameraMode::ThirdPerson, 0.0f, 0.0f, 1.0f / 60.0f, 70.0f);
+    CHECK(before.position.x == Catch::Approx(0.0f));
+    const CameraParams ordinary_follow = camera.update(physics, Vec3(0.5f, 0.9f, 0.0f),
+        CharacterCameraMode::ThirdPerson, 0.0f, 0.0f, 1.0f / 60.0f, 70.0f);
+    CHECK(ordinary_follow.position.x > 0.0f);
+    CHECK(ordinary_follow.position.x < 0.5f);
+    const CameraParams after = camera.update(physics, Vec3(50.0f, 0.9f, 0.0f),
+        CharacterCameraMode::ThirdPerson, 0.0f, 0.0f, 1.0f / 60.0f, 70.0f);
+    CHECK(after.position.x == Catch::Approx(50.0f));
+}
+
 TEST_CASE("Unified character camera pulls a third-person orbit in before walls", "[game][character][camera]") {
     PhysicsWorld physics;
     BodyDefinition wall;

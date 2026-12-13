@@ -15,13 +15,18 @@ public:
                                 BodyId ignore = kInvalidBodyId,
                                 BodyId ignore_second = kInvalidBodyId,
                                 bool vehicle = false);
-    void reset() { initialized_ = false; }
+    void reset() {
+        initialized_ = false;
+        actor_position_initialized_ = false;
+    }
 
 private:
     Vec3 smoothed_position_{0.0f};
+    Vec3 last_actor_position_{0.0f};
     CharacterCameraMode last_mode_ = CharacterCameraMode::ThirdPerson;
     bool mode_initialized_ = false;
     bool initialized_ = false;
+    bool actor_position_initialized_ = false;
 };
 
 } // namespace aether::game

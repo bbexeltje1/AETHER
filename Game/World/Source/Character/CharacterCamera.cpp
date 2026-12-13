@@ -20,6 +20,15 @@ CameraParams CharacterCamera::update(const PhysicsWorld& physics, const Vec3& ac
     delta_seconds = std::max(0.0f, delta_seconds);
     field_of_view = std::isfinite(field_of_view)
         ? std::clamp(field_of_view, 10.0f, 120.0f) : 70.0f;
+    // Keep ordinary chase motion smooth, but never interpolate across a world
+    // teleport or respawn as though it were a single continuous physics step.
+    if (actor_position_initialized_) {
+        const Vec3 actor_delta = actor_position - last_actor_position_;
+        if (!is_finite(actor_delta) || glm::dot(actor_delta, actor_delta) > 64.0f)
+            initialized_ = false;
+    }
+    last_actor_position_ = actor_position;
+    actor_position_initialized_ = true;
     if (!mode_initialized_ || last_mode_ != mode) {
         initialized_ = false;
         last_mode_ = mode;
