@@ -54,6 +54,52 @@ TEST_CASE("Procedural character rig keeps articulated body visible in first pers
     scene.shutdown();
 }
 
+TEST_CASE("Character rig places boots on sloped ground and raises them in air", "[game][character][animation]") {
+    PhysicsWorld physics;
+    BodyDefinition ramp;
+    ramp.debug_name = "character_foot_ik_ramp";
+    ramp.motion = BodyMotion::Static;
+    ramp.layer = CollisionLayer::Static;
+    ramp.transform.position = Vec3(0.0f, -0.2f, 0.0f);
+    ramp.transform.rotation = glm::angleAxis(0.2f, Vec3(0.0f, 0.0f, 1.0f));
+    ramp.shape = CollisionShapeDescription::make_box(Vec3(5.0f, 0.2f, 5.0f));
+    REQUIRE(physics.create_body(ramp) != kInvalidBodyId);
+
+    SceneRenderer scene;
+    RenderSettings settings;
+    settings.width = 32;
+    settings.height = 32;
+    std::string error;
+    REQUIRE(scene.initialize(settings, &error));
+    CharacterRig rig;
+    REQUIRE(rig.initialize(scene));
+
+    CharacterState state;
+    state.position = Vec3(0.0f, 1.3f, 0.0f);
+    state.grounded = true;
+    rig.update(physics, state, 0.0f, 0.0f, 1.0f / 60.0f);
+    std::vector<SceneInstance> boots;
+    rig.append_instances(boots, false);
+    REQUIRE(boots.size() == CharacterRig::kPartCount);
+    for (usize index : {usize{11}, usize{12}}) {
+        const Vec3 boot_center = boots[index].transform.position;
+        const Ray ground_ray{boot_center + Vec3(0.0f, 0.5f, 0.0f), Vec3(0.0f, -1.0f, 0.0f)};
+        const RaycastHit ground = physics.raycast_all(ground_ray, 1.0f);
+        REQUIRE(ground.hit);
+        const Vec3 boot_up = boots[index].transform.rotation * Vec3(0.0f, 1.0f, 0.0f);
+        CHECK(glm::dot(glm::normalize(boot_up), glm::normalize(ground.normal)) > 0.98f);
+        CHECK(boot_center.y < 0.3f);
+    }
+
+    state.grounded = false;
+    rig.update(physics, state, 0.0f, 0.0f, 1.0f / 60.0f);
+    boots.clear();
+    rig.append_instances(boots, false);
+    CHECK(boots[11].transform.position.y > 0.35f);
+    CHECK(boots[12].transform.position.y > 0.35f);
+    scene.shutdown();
+}
+
 TEST_CASE("Character camera resets chase smoothing across view-mode changes", "[game][character][camera]") {
     PhysicsWorld physics;
     CharacterCamera camera;
