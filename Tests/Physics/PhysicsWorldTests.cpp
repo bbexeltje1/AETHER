@@ -175,6 +175,45 @@ TEST_CASE("Virtual character rejects non-finite movement settings", "[physics][c
     CHECK(world.create_character(definition) == kInvalidCharacterId);
 }
 
+TEST_CASE("Virtual character retains bounded air control while gravity advances", "[physics][character]") {
+    PhysicsWorldSettings settings;
+    settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
+    PhysicsWorld world(settings);
+    REQUIRE(world.create_body(static_ground()) != kInvalidBodyId);
+    CharacterDefinition definition;
+    definition.position = Vec3(0.0f, 1.1f, 0.0f);
+    definition.max_speed = 4.0f;
+    definition.ground_acceleration = 24.0f;
+    definition.air_acceleration = 7.0f;
+    definition.jump_speed = 5.0f;
+    const CharacterId character = world.create_character(definition);
+    REQUIRE(character != kInvalidCharacterId);
+    for (u32 step = 0; step < 90; ++step) {
+        REQUIRE(world.move_character(character, Vec3(0.0f), world.fixed_timestep()));
+        world.step();
+    }
+    REQUIRE(world.get_character_state(character).grounded);
+
+    CharacterMovementInput jump;
+    jump.jump = true;
+    REQUIRE(world.move_character(character, jump, world.fixed_timestep()));
+    world.step();
+    CHECK_FALSE(world.get_character_state(character).grounded);
+
+    CharacterMovementInput air;
+    air.desired_horizontal_velocity = Vec3(4.0f, 0.0f, 0.0f);
+    for (u32 step = 0; step < 12; ++step) {
+        REQUIRE(world.move_character(character, air, world.fixed_timestep()));
+        world.step();
+    }
+    const CharacterState airborne = world.get_character_state(character);
+    CHECK(airborne.velocity.x > 0.8f);
+    CHECK(airborne.velocity.x < 2.0f);
+    CHECK(airborne.velocity.y > 0.0f);
+    CHECK(airborne.velocity.y < definition.jump_speed);
+    CHECK(airborne.position.x > definition.position.x);
+}
+
 TEST_CASE("Virtual character steps onto terrain and collides with vehicles", "[physics][character][vehicle][terrain]") {
     PhysicsWorldSettings settings;
     settings.gravity = Vec3(0.0f, -9.81f, 0.0f);
