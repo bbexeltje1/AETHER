@@ -170,6 +170,8 @@ TEST_CASE("crawler differential steering pivots the chassis on A and D input",
 
     const Vec3 forward_before =
         physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
+    const Vec3 right_before = glm::normalize(
+        glm::cross(forward_before, Vec3(0.0f, 1.0f, 0.0f)));
     machine.set_drive_controls(TrackedVehicleControls{0.0f, 0.9f, 0.0f});
     for (u32 step = 0; step < 150; ++step) {
         machine.before_physics_step(dt);
@@ -178,8 +180,19 @@ TEST_CASE("crawler differential steering pivots the chassis on A and D input",
     }
     const Vec3 forward_after =
         physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
-    CHECK(glm::length(Vec2(forward_after.x - forward_before.x,
-                           forward_after.z - forward_before.z)) > 0.05f);
+    CHECK(glm::dot(forward_after, right_before) > 0.03f);
+
+    const Vec3 left_after = -glm::normalize(
+        glm::cross(forward_after, Vec3(0.0f, 1.0f, 0.0f)));
+    machine.set_drive_controls(TrackedVehicleControls{0.0f, -0.9f, 0.0f});
+    for (u32 step = 0; step < 150; ++step) {
+        machine.before_physics_step(dt);
+        physics.step();
+        machine.after_physics_step(dt);
+    }
+    const Vec3 forward_left =
+        physics.get_transform(machine.chassis()).rotation * Vec3(0.0f, 0.0f, 1.0f);
+    CHECK(glm::dot(forward_left, left_after) > 0.03f);
 }
 
 TEST_CASE("a loaded bucket can move upward out of soil and emits visible soil clumps",
