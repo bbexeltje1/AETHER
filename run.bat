@@ -174,6 +174,53 @@ REM ---------------------------------------------------------------------------
 REM 3. Configure
 REM ---------------------------------------------------------------------------
 echo.
+REM ---------------------------------------------------------------------------
+REM 0. Is this checkout actually up to date?
+REM
+REM    A stale working tree is the most confusing failure this script can have:
+REM    it builds and tests perfectly, then launches an old game, or an old run.bat
+REM    that only renders PNGs and still reports success. That happened for real,
+REM    so it is checked and reported up front rather than discovered later.
+REM
+REM    It warns rather than fails: a detached HEAD, or a clone with no working
+REM    fetch, should still be able to build.
+REM ---------------------------------------------------------------------------
+set "STALE=0"
+set "GIT_BRANCH="
+set "GIT_UPSTREAM="
+set "GIT_BEHIND="
+for /f "delims=" %%b in ('git rev-parse --abbrev-ref HEAD 2^>nul') do set "GIT_BRANCH=%%b"
+if not defined GIT_BRANCH goto :git_check_done
+if /I "%GIT_BRANCH%"=="HEAD" goto :git_check_done
+for /f "delims=" %%r in ('git rev-parse --abbrev-ref "@{u}" 2^>nul') do set "GIT_UPSTREAM=%%r"
+if not defined GIT_UPSTREAM goto :git_check_done
+for /f "delims=" %%c in ('git rev-list --count "HEAD..%GIT_UPSTREAM%" 2^>nul') do set "GIT_BEHIND=%%c"
+if not defined GIT_BEHIND goto :git_check_done
+if "%GIT_BEHIND%"=="0" goto :git_check_done
+set "STALE=1"
+echo.
+echo   ===========================================================================
+echo   [WARNING] THIS CHECKOUT IS STALE - %GIT_BEHIND% commit(s) behind %GIT_UPSTREAM%.
+echo   ===========================================================================
+echo   branch   : %GIT_BRANCH%
+echo   upstream : %GIT_UPSTREAM%
+echo.
+echo   Anything built from here lacks the latest fixes. A stale tree builds and
+echo   tests perfectly and then launches an old game, which is very hard to tell
+echo   apart from a real bug.
+echo.
+echo   Fix it with:
+echo       git fetch origin
+echo       git reset --hard origin/%GIT_BRANCH%
+echo.
+echo   reset --hard is suggested on purpose. If a plain "git pull" says "Already
+echo   up to date" while commits are missing, the remote-tracking refs are wrong
+echo   and fetch plus reset repairs them. It discards uncommitted work, so commit
+echo   or stash anything you want to keep first.
+echo   ===========================================================================
+echo.
+:git_check_done
+
 echo [1/5] Configuring...
 REM :do_configure picks the generator from USE_VS, so the generator argument
 REM is written down in exactly one place. The retry path calls the same
