@@ -517,10 +517,12 @@ void CrawlerExcavator::update_track_deformation(CrawlerExcavatorStep& result) {
         const f32 shear_ratio = side_shear_ratio[side] * inverse_count;
         // Jolt remains the only rigid-body force solver. SCM supplies the
         // constitutive shear envelope and plastic rut depth for the next step.
-        // Preserve useful tractive force on loose sand. SCM shear still modulates
-        // grip, but a 20% floor made ordinary crawler input feel almost inert.
+        // SCM's shear ratio is not a static-friction coefficient: at rest it
+        // is near zero even though the track still has available traction. Keep
+        // most authored soil grip at low slip and let SCM reduce it only modestly
+        // as the contact approaches its shear envelope.
         soil_grip_scale_[side] = std::clamp(
-            0.55f + 0.45f * shear_ratio, 0.55f, 1.0f);
+            0.85f + 0.15f * shear_ratio, 0.85f, 1.0f);
 
         TrackPath& path = track_paths_[side];
         if (!path.valid) {

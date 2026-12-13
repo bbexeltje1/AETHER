@@ -1183,6 +1183,35 @@ int run_gameplay_check() {
     check(travel > 0.25f, "the direct W/S track command moves the crawler forward");
     check(challenge.track_segments > 0, "the two tracks deform the terrain");
 
+    const auto report_track_contacts = [&](const char* label) {
+        std::array<f32, 2> angular_velocity{};
+        std::array<f32, 2> longitudinal_slip{};
+        std::array<f32, 2> normal_load{};
+        std::array<u32, 2> count{};
+        for (const TrackedWheelState& wheel :
+             challenge.machine->tracked_vehicle().wheel_states()) {
+            if (!wheel.in_contact || wheel.track_side >= 2) continue;
+            const usize side = wheel.track_side;
+            angular_velocity[side] += wheel.angular_velocity;
+            longitudinal_slip[side] += wheel.longitudinal_slip;
+            normal_load[side] += wheel.normal_force_newtons;
+            ++count[side];
+        }
+        const BodyState chassis_state = challenge.physics.get_state(challenge.excavator);
+        for (usize side = 0; side < 2; ++side) {
+            const f32 inverse = count[side] > 0
+                ? 1.0f / static_cast<f32>(count[side]) : 0.0f;
+            std::printf("      %s %s track: omega %.2f rad/s, slip %.2f, load %.0f N (%u contacts)\n",
+                        label, side == 0 ? "left" : "right",
+                        angular_velocity[side] * inverse,
+                        longitudinal_slip[side] * inverse,
+                        normal_load[side], count[side]);
+        }
+        std::printf("      %s chassis yaw rate: %.2f rad/s\n",
+                    label, chassis_state.angular_velocity.y);
+    };
+    report_track_contacts("forward");
+
     // Verify the actual A/D differential command turns both ways at a usable rate.
     const auto signed_pivot_yaw = [&](f32 steering) {
         Vec3 previous = glm::normalize(
@@ -1206,6 +1235,7 @@ int run_gameplay_check() {
     for (u32 step = 0; step < 90; ++step)
         challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
     const f32 right_pivot = signed_pivot_yaw(0.65f);
+    report_track_contacts("D pivot");
     std::printf("      D pivot yaw %.3f rad ", right_pivot);
     check(right_pivot < -0.20f && right_pivot > -2.8f,
           "D counter-rotates tracks and turns the crawler to driver-right");
@@ -1213,9 +1243,23 @@ int run_gameplay_check() {
     for (u32 step = 0; step < 90; ++step)
         challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
     const f32 left_pivot = signed_pivot_yaw(-0.65f);
+    report_track_contacts("A pivot");
     std::printf("A pivot yaw %.3f rad ", left_pivot);
     check(left_pivot > 0.20f && left_pivot < 2.8f,
           "A counter-rotates tracks and turns the crawler to driver-left");
+
+    // S must select Jolt's reverse gear, not merely reduce forward throttle.
+    const Transform reverse_start = challenge.physics.get_transform(challenge.excavator);
+    const Vec3 reverse_heading = glm::normalize(
+        reverse_start.rotation * Vec3(0.0f, 0.0f, 1.0f));
+    challenge.set_tank_drive_input(TrackedVehicleControls{-1.0f, 0.0f, 0.0f});
+    for (u32 step = 0; step < 180; ++step)
+        challenge.update(Vec3(0.0f), view, challenge.physics.fixed_timestep());
+    const f32 reverse_travel = glm::dot(
+        challenge.vehicle_position() - reverse_start.position, reverse_heading);
+    std::printf("      crawler reverse travel: %.2f m\n", reverse_travel);
+    check(reverse_travel < -0.15f,
+          "the direct S track command selects reverse and moves the crawler backward");
 
     // Keep the chassis parked while the hydraulic actuators are measured.
     challenge.set_tank_drive_input(TrackedVehicleControls{0.0f, 0.0f, 0.25f});

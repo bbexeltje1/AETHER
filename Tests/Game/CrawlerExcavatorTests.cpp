@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 using Catch::Approx;
 using namespace aether;
@@ -208,7 +209,7 @@ TEST_CASE("crawler differential steering pivots the chassis on A and D input",
                     right_count ? right / static_cast<f32>(right_count) : 0.0f,
                     chassis_state.angular_velocity.y, machine.engine_rpm());
     };
-    report_track_motion();
+    if (right_yaw >= -0.30f || right_yaw <= -2.8f) report_track_motion();
     CHECK(right_yaw < -0.30f);
     CHECK(right_yaw > -2.8f);
 

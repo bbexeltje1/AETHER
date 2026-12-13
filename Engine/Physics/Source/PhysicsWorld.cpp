@@ -1858,10 +1858,10 @@ void TrackedVehicle::set_controls(const TrackedVehicleControls& controls) {
     f32 right_ratio = 1.0f + steering;
     if (std::abs(throttle) < 0.02f && std::abs(steering) > 0.02f) {
         // Counter-rotating tracks pivot the machine around its centre. Jolt
-        // requires a nonzero drive input for the engine to deliver torque. Use
-        // a moderate engine command: 0.85 spun the crawler through several turns
-        // during a short key hold, making the controls far too sensitive.
-        forward = 0.85f;
+        // requires a nonzero drive input for the engine to deliver torque. The
+        // flat-floor regression test showed 0.85 causes multiple rotations in a
+        // short hold; 0.45 retains a decisive pivot without overshooting.
+        forward = 0.45f;
         left_ratio = steering > 0.0f ? -1.0f : 1.0f;
         right_ratio = -left_ratio;
     }
