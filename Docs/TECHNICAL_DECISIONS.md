@@ -516,3 +516,42 @@ single `std::function` per frame.
 **Tests.** `AetherTests_Renderer` asserts the callable accepts a body id, returns
 different heights for different bodies from the same direction, and refuses an
 unknown id instead of inheriting a recipe.
+
+---
+
+## ADR-0025 — Surface contact is resolved in World, against the analytic height field
+
+**Decision.** `Engine/World/Include/Aether/World/PlanetSurfaceContact.h` provides
+`sample_planet_surface` (height, altitude, analytic normal, slope) and
+`resolve_planet_ground_contact` (rest/slide response), both templated on a terrain
+sampler and expressed entirely in body-local doubles. They are pure functions with
+no Jolt, no Vulkan, and no allocation.
+
+**Why.** Everything that will ever touch a planet surface — a lander, a character, a
+probe, a future GPU collision pass — needs the same three answers, and the answer
+must agree with the *rendered* surface. Deriving the normal by central-differencing
+the same height function that `PlanetPatchBuilder` uses gives continuity across
+patch, cube-face and LOD boundaries, which a mesh-triangle normal cannot provide.
+Putting it in World rather than Physics keeps it usable by the renderer, the
+sandbox app, and headless tests without dragging Jolt or a GPU into the loop.
+
+**Contact response.** Above `snap_distance_m`: untouched. At or below the surface:
+placed exactly on it, with only the inward normal component of velocity removed, so
+walking downhill keeps speed and a fall stops without bouncing. Above
+`max_slope_radians` the point is still lifted out of the ground but reported as
+sliding, and its tangential velocity is preserved, which is what lets gravity
+accelerate it downhill.
+
+**Cost.** Four extra height samples per query (the analytic normal). That is the
+same order as one vertex in `PlanetPatchBuilder`, i.e. microseconds per entity per
+frame, and it is self-contained enough to move into a job if it ever shows up in a
+profile.
+
+**Tests.** Core asserts the analytic normal matches a known ramp gradient, altitude
+and flat-ground normal, that a fall is stopped while 4 m/s of forward speed
+survives, that a point well above ground is untouched, that a 60-degree slope
+slides but is never left under the surface, that every degenerate input (zero
+length, zero radius, zero epsilon, NaN, failing sampler, negative snap distance,
+out-of-range slope) is refused without touching the output, and a 1200-step
+gravity integration on real terrain that must come to rest and never sink more than
+a snap distance.
