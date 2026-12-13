@@ -231,7 +231,46 @@ TEST_CASE("Geometry behind the camera produces no rasterized triangles",
     REQUIRE(renderer.stats().triangles_rasterized > 0);
 }
 
-TEST_CASE("Culling rejects off-screen items and counts them", "[render][culling]") {
+TEST_CASE("Camera rasterizer clips triangles crossing the eye plane",
+          "[render][clipping]") {
+    SoftwareRenderer renderer;
+    std::string error;
+    REQUIRE(renderer.initialize(small_settings(128, 96), &error));
+    MeshBuilder builder;
+    builder.add_triangle(Vec3(-1.0f, -1.0f, 0.05f), Vec3(1.0f, -1.0f, -2.0f),
+                         Vec3(0.0f, 1.0f, -2.0f));
+    const MeshData triangle = builder.build();
+    RenderItem item;
+    item.mesh = &triangle;
+    CameraParams camera;
+    camera.position = Vec3(0.0f);
+    camera.target = Vec3(0.0f, 0.0f, -1.0f);
+    camera.near_plane = 0.1f;
+    DirectionalLight light;
+    SkyLighting sky;
+    renderer.render(camera, {item}, light, sky, FogSettings{}, camera.position);
+    CHECK(renderer.stats().triangles_rasterized > 0);
+    CHECK(renderer.stats().pixels_shaded > 0);
+    const std::vector<u8> clipped_pixels = renderer.framebuffer().pixels;
+
+    // Independent geometry clipped at the analytical near-plane intersection
+    // is the reference image for the automatically clipped original triangle.
+    const Vec3 a(-1.0f, -1.0f, 0.05f);
+    const Vec3 b(1.0f, -1.0f, -2.0f);
+    const Vec3 c(0.0f, 1.0f, -2.0f);
+    const f32 edge_fraction = 0.15f / 2.05f;
+    const Vec3 ab = a + (b - a) * edge_fraction;
+    const Vec3 ac = a + (c - a) * edge_fraction;
+    MeshBuilder reference_builder;
+    reference_builder.add_triangle(ab, b, c);
+    reference_builder.add_triangle(ab, c, ac);
+    const MeshData reference_mesh = reference_builder.build();
+    item.mesh = &reference_mesh;
+    renderer.render(camera, {item}, light, sky, FogSettings{}, camera.position);
+    CHECK(renderer.framebuffer().pixels == clipped_pixels);
+}
+
+TEST_CASE("Culling rejects off-screen items and counts them",  "[render][culling]") {
     SoftwareRenderer renderer;
     std::string error;
     REQUIRE(renderer.initialize(small_settings(), &error));

@@ -66,10 +66,36 @@ struct ClipVertex {
     Vec3 color{0.0f};
 };
 
-constexpr i32 kShadowClipPlaneCount = 6;
-constexpr usize kShadowMaxClipVertices = 3 + kShadowClipPlaneCount;
+constexpr i32 kClipPlaneCount = 6;
+constexpr usize kMaxClipVertices = 3 + kClipPlaneCount;
 
-f64 shadow_clip_distance(const Vec4& point, i32 plane) {
+f32 clip_lerp(f32 a, f32 b, f64 t) {
+    return static_cast<f32>(static_cast<f64>(a) + (static_cast<f64>(b) - a) * t);
+}
+
+Vec3 clip_lerp(const Vec3& a, const Vec3& b, f64 t) {
+    return Vec3(clip_lerp(a.x, b.x, t), clip_lerp(a.y, b.y, t),
+                clip_lerp(a.z, b.z, t));
+}
+
+Vec4 clip_lerp(const Vec4& a, const Vec4& b, f64 t) {
+    return Vec4(clip_lerp(a.x, b.x, t), clip_lerp(a.y, b.y, t),
+                clip_lerp(a.z, b.z, t), clip_lerp(a.w, b.w, t));
+}
+
+ClipVertex clip_lerp(const ClipVertex& a, const ClipVertex& b, f64 t) {
+    ClipVertex result;
+    result.clip = clip_lerp(a.clip, b.clip, t);
+    result.world = clip_lerp(a.world, b.world, t);
+    const Vec3 interpolated_normal = clip_lerp(a.normal, b.normal, t);
+    const f32 normal_length_squared = glm::dot(interpolated_normal, interpolated_normal);
+    result.normal = std::isfinite(normal_length_squared) && normal_length_squared > 1e-12f
+        ? interpolated_normal / std::sqrt(normal_length_squared) : a.normal;
+    result.color = clip_lerp(a.color, b.color, t);
+    return result;
+}
+
+f64 clip_plane_distance(const Vec4& point, i32 plane) {
     switch (plane) {
     case 0: return static_cast<f64>(point.w) + point.x;
     case 1: return static_cast<f64>(point.w) - point.x;
@@ -80,14 +106,18 @@ f64 shadow_clip_distance(const Vec4& point, i32 plane) {
     }
 }
 
-/// Homogeneous Sutherland-Hodgman clipping for the depth-only shadow pass.
-/// Fixed-size stack storage avoids per-triangle allocations; inside-to-outside
-/// intersections keep shared edges bit-identical across adjacent triangles.
-usize clip_shadow_triangle(const std::array<Vec4, 3>& input,
-                           std::array<Vec4, kShadowMaxClipVertices>& output) {
-    u32 and_code = (1u << kShadowClipPlaneCount) - 1u;
+/// Homogeneous Sutherland-Hodgman clipping shared by camera and shadow passes.
+/// Fixed-size stack storage avoids per-triangle allocations; outcodes provide
+/// trivial accept/reject, and inside-to-outside intersections keep shared edges
+/// bit-identical across adjacent triangles.
+template <typename Vertex, typename ClipPosition, typename Interpolate>
+usize clip_homogeneous_triangle(const std::array<Vertex, 3>& input,
+                                std::array<Vertex, kMaxClipVertices>& output,
+                                ClipPosition clip_position, Interpolate interpolate) {
+    u32 and_code = (1u << kClipPlaneCount) - 1u;
     u32 or_code = 0;
-    for (const Vec4& point : input) {
+    for (const Vertex& vertex : input) {
+        const Vec4& point = clip_position(vertex);
         u32 code = 0;
         if (point.x < -point.w) code |= 1u << 0;
         if (point.x > point.w) code |= 1u << 1;
@@ -104,36 +134,30 @@ usize clip_shadow_triangle(const std::array<Vec4, 3>& input,
         return input.size();
     }
 
-    std::array<Vec4, kShadowMaxClipVertices> buffers[2]{};
+    std::array<Vertex, kMaxClipVertices> buffers[2]{};
     std::copy(input.begin(), input.end(), buffers[0].begin());
     usize count = input.size();
     u32 current = 0;
-    for (i32 plane = 0; plane < kShadowClipPlaneCount && count > 0; ++plane) {
+    for (i32 plane = 0; plane < kClipPlaneCount && count > 0; ++plane) {
         if ((or_code & (1u << plane)) == 0) continue;
         auto& source = buffers[current];
         auto& destination = buffers[1u - current];
         usize output_count = 0;
         for (usize index = 0; index < count; ++index) {
-            const Vec4& a = source[index];
-            const Vec4& b = source[(index + 1) % count];
-            const f64 distance_a = shadow_clip_distance(a, plane);
-            const f64 distance_b = shadow_clip_distance(b, plane);
-            const bool inside_a = distance_a >= 0.0f;
-            const bool inside_b = distance_b >= 0.0f;
+            const Vertex& a = source[index];
+            const Vertex& b = source[(index + 1) % count];
+            const f64 distance_a = clip_plane_distance(clip_position(a), plane);
+            const f64 distance_b = clip_plane_distance(clip_position(b), plane);
+            const bool inside_a = distance_a >= 0.0;
+            const bool inside_b = distance_b >= 0.0;
             if (inside_a) destination[output_count++] = a;
             if (inside_a != inside_b) {
-                const Vec4& from = inside_a ? a : b;
-                const Vec4& to = inside_a ? b : a;
+                const Vertex& from = inside_a ? a : b;
+                const Vertex& to = inside_a ? b : a;
                 const f64 from_distance = inside_a ? distance_a : distance_b;
                 const f64 to_distance = inside_a ? distance_b : distance_a;
                 const f64 t = from_distance / (from_distance - to_distance);
-                const auto lerp = [t](f32 a_value, f32 b_value) {
-                    return static_cast<f32>(static_cast<f64>(a_value) +
-                        (static_cast<f64>(b_value) - a_value) * t);
-                };
-                destination[output_count++] = Vec4(
-                    lerp(from.x, to.x), lerp(from.y, to.y),
-                    lerp(from.z, to.z), lerp(from.w, to.w));
+                destination[output_count++] = interpolate(from, to, t);
             }
         }
         count = output_count;
@@ -535,7 +559,7 @@ struct SoftwareRenderer::Impl {
         return true;
     }
 
-    void rasterize_triangle(const ClipVertex (&v)[3], const ShadingContext& ctx);
+    void rasterize_triangle(const std::array<ClipVertex, 3>& v, const ShadingContext& ctx);
 };
 
 void SoftwareRenderer::Impl::build_directional_shadow_map(
@@ -632,8 +656,11 @@ void SoftwareRenderer::Impl::build_directional_shadow_map(
                 clip_input[corner] = clip;
             }
             if (invalid) continue;
-            std::array<Vec4, kShadowMaxClipVertices> clipped{};
-            const usize clipped_count = clip_shadow_triangle(clip_input, clipped);
+            std::array<Vec4, kMaxClipVertices> clipped{};
+            const usize clipped_count = clip_homogeneous_triangle(
+                clip_input, clipped,
+                [](const Vec4& point) -> const Vec4& { return point; },
+                [](const Vec4& a, const Vec4& b, f64 t) { return clip_lerp(a, b, t); });
             for (usize vertex = 1; vertex + 1 < clipped_count; ++vertex) {
                 const std::array<Vec4, 3> fan_triangle{
                     clipped[0], clipped[vertex], clipped[vertex + 1]};
@@ -643,7 +670,7 @@ void SoftwareRenderer::Impl::build_directional_shadow_map(
     }
 }
 
-void SoftwareRenderer::Impl::rasterize_triangle(const ClipVertex (&v)[3],
+void SoftwareRenderer::Impl::rasterize_triangle(const std::array<ClipVertex, 3>& v,
                                                 const ShadingContext& ctx) {
     // 1. Perspective divide to screen space.
     Vec2 screen[3];
@@ -925,9 +952,9 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
         const Vec4 tint = item->tint;
 
         for (usize triangle = 0; triangle + 2 < mesh.indices.size(); triangle += 3) {
-            ClipVertex vertices[3];
+            std::array<ClipVertex, 3> vertices{};
             bool skip = false;
-            for (int corner = 0; corner < 3; ++corner) {
+            for (u32 corner = 0; corner < 3; ++corner) {
                 const u32 vertex_index = mesh.indices[triangle + corner];
                 if (vertex_index >= mesh.vertices.size()) {
                     skip = true;  // malformed mesh: validated meshes cannot do this
@@ -939,9 +966,26 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
                 out.world = Vec3(model * Vec4(source.position, 1.0f));
                 out.normal = glm::normalize(normal_matrix * source.normal);
                 out.color = unpack_color(source.color) * Vec3(tint);
+                if (!std::isfinite(out.clip.x) || !std::isfinite(out.clip.y) ||
+                    !std::isfinite(out.clip.z) || !std::isfinite(out.clip.w) ||
+                    !is_finite(out.world) || !is_finite(out.normal) || !is_finite(out.color)) {
+                    skip = true;
+                    break;
+                }
             }
             if (skip) continue;
-            state.rasterize_triangle(vertices, ctx);
+            std::array<ClipVertex, kMaxClipVertices> clipped{};
+            const usize clipped_count = clip_homogeneous_triangle(
+                vertices, clipped,
+                [](const ClipVertex& vertex) -> const Vec4& { return vertex.clip; },
+                [](const ClipVertex& a, const ClipVertex& b, f64 t) {
+                    return clip_lerp(a, b, t);
+                });
+            for (usize vertex = 1; vertex + 1 < clipped_count; ++vertex) {
+                const std::array<ClipVertex, 3> fan_triangle{
+                    clipped[0], clipped[vertex], clipped[vertex + 1]};
+                state.rasterize_triangle(fan_triangle, ctx);
+            }
         }
     }
     state.stats.raster_time_ms = static_cast<f32>(raster_clock.elapsed_seconds() * 1000.0);
