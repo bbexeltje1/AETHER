@@ -217,6 +217,10 @@ TEST_CASE("a loaded bucket can move upward out of soil and emits visible soil cl
     constexpr f32 dt = 1.0f / 60.0f;
     CrawlerExcavatorStep cut;
     for (u32 step = 0; step < 140; ++step) {
+        Transform advancing_bucket = machine.bucket_transform();
+        advancing_bucket.position.y -= 0.014f;
+        physics.reset_transform(machine.bucket_body(), advancing_bucket);
+        physics.set_linear_velocity(machine.bucket_body(), Vec3(0.0f, -1.0f, 0.0f));
         cut = machine.after_physics_step(dt);
     }
     CHECK(machine.bucket_fill_ratio() > 0.85f);

@@ -1282,7 +1282,9 @@ int run_screenshot(const std::string& path, bool first_person, bool in_vehicle,
             break;
         }
         std::printf("compacted cells    : %u (of %u)\n", compacted_cells,
-                    static_cast<unsigned>(challenge.terrain.chunk_count() * 16u * 16u));
+                    static_cast<unsigned>(challenge.terrain.chunk_count() *
+                        challenge.terrain.settings().chunk_resolution *
+                        challenge.terrain.settings().chunk_resolution));
     }
     const CameraParams camera = challenge.camera_params(yaw, pitch, first_person, 55.0f);
     const std::vector<SceneInstance> instances = challenge.scene_instances(first_person);
