@@ -10,6 +10,8 @@ JoltDiggingTool::JoltDiggingTool(PhysicsWorld& physics, Terrain& terrain,
                                  const Vec3& start_position, f32 bucket_capacity_m3)
     : physics_(physics), terrain_(terrain), terrain_sync_(terrain_sync),
       transfer_(terrain, bucket_capacity_m3) {
+    // The standalone form keeps its kinematic anchor so the offline demo behaves
+    // exactly as before: the hinge point is fixed in the world.
     BodyDefinition boom;
     boom.debug_name = "excavator_boom_anchor";
     boom.motion = BodyMotion::Kinematic;
@@ -19,11 +21,34 @@ JoltDiggingTool::JoltDiggingTool(PhysicsWorld& physics, Terrain& terrain,
     boom.mass_override_kg = 180.0f;
     boom_body_ = physics_.create_body(boom);
     if (boom_body_ == kInvalidBodyId) return;
+    create_bucket(boom.transform.position, Vec3(1.0f, 0.0f, 0.0f), start_position,
+                  boom_body_);
+}
+
+JoltDiggingTool::JoltDiggingTool(PhysicsWorld& physics, Terrain& terrain,
+                                 TerrainPhysicsSync& terrain_sync,
+                                 const DiggingToolMount& mount, f32 bucket_capacity_m3)
+    : physics_(physics), terrain_(terrain), terrain_sync_(terrain_sync),
+      transfer_(terrain, bucket_capacity_m3) {
+    if (mount.anchor_body == kInvalidBodyId || !physics_.is_valid(mount.anchor_body)) return;
+    // The anchor is the chassis itself: no extra body, and the hinge travels with
+    // the machine because the constraint is body-to-body.
+    boom_body_ = mount.anchor_body;
+    owns_anchor_ = false;
+    const Transform anchor = physics_.get_transform(mount.anchor_body);
+    const Vec3 world_anchor = anchor.position + anchor.rotation * mount.local_anchor;
+    const Vec3 world_axis = anchor.rotation * mount.local_axis;
+    const Vec3 bucket_rest = anchor.position + anchor.rotation * mount.local_bucket_rest;
+    create_bucket(world_anchor, world_axis, bucket_rest, mount.anchor_body);
+}
+
+void JoltDiggingTool::create_bucket(const Vec3& world_anchor, const Vec3& world_axis,
+                                    const Vec3& bucket_start, BodyId anchor_body) {
     BodyDefinition bucket;
     bucket.debug_name = "hinged_excavator_bucket";
     bucket.motion = BodyMotion::Dynamic;
     bucket.layer = CollisionLayer::Dynamic;
-    bucket.transform.position = start_position;
+    bucket.transform.position = bucket_start;
     bucket.shape = CollisionShapeDescription::make_box(Vec3(0.62f, 0.28f, 0.78f));
     bucket.mass_override_kg = empty_bucket_mass_kg_;
     bucket.material.friction = 0.8f;
@@ -32,17 +57,21 @@ JoltDiggingTool::JoltDiggingTool(PhysicsWorld& physics, Terrain& terrain,
     bucket.use_ccd = true;
     bucket_body_ = physics_.create_body(bucket);
     if (bucket_body_ == kInvalidBodyId) return;
-    hinge_ = physics_.create_hinged_tool(bucket_body_, boom.transform.position,
-                                          Vec3(1.0f, 0.0f, 0.0f), -1.45f, 1.45f, 700.0f,
-                                          boom_body_);
+    hinge_ = physics_.create_hinged_tool(bucket_body_, world_anchor, world_axis,
+                                          -1.45f, 1.45f, 700.0f, anchor_body);
+    if (hinge_ == kInvalidConstraintId) {
+        physics_.destroy_body(bucket_body_);
+        bucket_body_ = kInvalidBodyId;
+        return;
+    }
     physics_.set_hinged_tool_motor(hinge_, -1.1f, 450.0f);
-    if (hinge_ == kInvalidConstraintId) physics_.destroy_body(bucket_body_);
 }
 
 JoltDiggingTool::~JoltDiggingTool() {
     if (bucket_body_ != kInvalidBodyId && physics_.is_valid(bucket_body_))
         physics_.destroy_body(bucket_body_);
-    if (boom_body_ != kInvalidBodyId && physics_.is_valid(boom_body_))
+    // A vehicle-mounted tool must not destroy the chassis it hangs from.
+    if (owns_anchor_ && boom_body_ != kInvalidBodyId && physics_.is_valid(boom_body_))
         physics_.destroy_body(boom_body_);
     for (const Clump& clump : clumps_)
         if (clump.body != kInvalidBodyId && physics_.is_valid(clump.body))
@@ -52,6 +81,11 @@ JoltDiggingTool::~JoltDiggingTool() {
 Vec3 JoltDiggingTool::cutting_edge_position() const {
     const Transform bucket = physics_.get_transform(bucket_body_);
     return bucket.position + bucket.rotation * Vec3(0.0f, -0.22f, 0.72f);
+}
+
+Transform JoltDiggingTool::bucket_transform() const {
+    if (bucket_body_ == kInvalidBodyId || !physics_.is_valid(bucket_body_)) return Transform{};
+    return physics_.get_transform(bucket_body_);
 }
 
 void JoltDiggingTool::command_hinge(f32 angular_velocity_rad_s, f32 max_torque_nm) {
@@ -148,6 +182,7 @@ ExcavationStepResult JoltDiggingTool::update(f32 fixed_delta_seconds, bool cut_e
     ExcavationStepResult result;
     if (!valid() || !(fixed_delta_seconds > 0.0f) || !std::isfinite(fixed_delta_seconds))
         return result;
+    last_excavated_volume_ = 0.0f;
     const Transform bucket = physics_.get_transform(bucket_body_);
     const Vec3 edge = bucket.position + bucket.rotation * Vec3(0.0f, -0.22f, 0.72f);
     if (cut_enabled && terrain_.contains(edge.x, edge.z)) {
@@ -164,6 +199,7 @@ ExcavationStepResult JoltDiggingTool::update(f32 fixed_delta_seconds, bool cut_e
             if (estimated_resistance <= 12000.0f) {
                 const DigOperationResult bite = transfer_.scoop(edge, 0.72f, bite_depth);
                 result.excavated_volume += bite.excavated_volume;
+                last_excavated_volume_ += bite.excavated_volume;
                 result.soil_resistance_newtons = bite.resistive_force_newtons;
             }
             const Vec3 direction = glm::normalize(physics_.get_linear_velocity(bucket_body_));

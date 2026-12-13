@@ -55,15 +55,39 @@ driver; it does not provide a visible window.
 
 ## Challenge controls and goal
 
-- **WASD / arrow keys:** walk on foot; steer/drive while seated in the excavator.
-- **Mouse:** look around; **C:** toggle third-person follow / first person.
+- **WASD / arrow keys:** walk on foot; drive while seated in the excavator.
+  **A** and **D** move the machine to the driver's left and right; the steering is
+  relative to the machine, so it stays correct whichever way it is pointing.
+- **Mouse:** look around. Moving the mouse right turns the view right.
+- **C:** toggle third-person follow / first person.
 - **E:** enter when near the blue excavator; press again to exit at a clear side.
-- **Space:** scoop a shallow bite while driving in the marked trench.
-- **Q:** dump the payload while driving inside the green zone.
-- **R:** restart; **Escape:** quit.
+- **Space (hold):** curl the bucket in. It only cuts soil while the cutting edge is
+  actually in the ground, which the HUD reports with "EDGE IN SOIL". Drive while
+  holding it to take a bite; the bucket fill bar shows the payload.
+- **Q:** roll the bucket out to dump. Works within 8 m of the green zone.
+- **Escape:** pause, with the options menu.
 
 Complete the objective by delivering at least 0.35 m³. The top progress bars show
-excavated and delivered volume; the window title reports exact values and status.
+excavated and delivered volume, and the third bar shows how full the bucket is.
+
+### The bucket is a real hinged body
+
+Soil leaves the ground only under the cutting edge of the bucket, which is a
+dynamic Jolt body on a motorised hinge mounted on the chassis. Before M1 the game
+called `DigScoopDumpLoop` directly at the chassis centre, so a keypress removed a
+1.5 m scoop of soil from under the machine wherever it happened to be, whether or
+not the bucket was anywhere near the ground. Two consequences are worth knowing
+while tuning it:
+
+- The bucket hangs *forward of the hull*, clear of it. Overlapping the two
+  collision shapes wedges the hinge solid: the motor then cannot move the bucket
+  at any torque, and it looks like a broken motor.
+- The hinge motor is parked (zero target velocity) when it is not being driven.
+  A motor left running reacts against the chassis and the machine veers on its
+  own.
+
+`AetherExcavationChallenge --gameplay-check` runs these properties headlessly
+through the real Challenge and the real Jolt world, and CI runs it on every push.
 On-foot movement uses Jolt `CharacterVirtual` behind AETHER's physics facade; the
 same Jolt world also simulates the excavator chassis and mutable terrain collision.
 The proximity interaction owns an explicit on-foot / vehicle input mode and uses a

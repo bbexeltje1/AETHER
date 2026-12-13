@@ -7,6 +7,7 @@ set(AETHER_ENGINE_SOURCES
     Core/Source/Log.cpp
     Core/Source/Time.cpp
     Core/Source/Config.cpp
+    Core/Source/Controls.cpp
 
     Assets/Source/MeshBuilder.cpp
     Assets/Source/ProceduralGeometry/Architecture.cpp

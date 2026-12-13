@@ -47,6 +47,13 @@ jobs:
       - name: Build the playable game
         run: cmake --build build/ci --parallel 2 --target AetherExcavationChallenge
 
+      # The game's own headless gameplay check: scripted input through the real
+      # Challenge and the real Jolt world. It catches "the machine drives
+      # backwards" or "the bucket never touches the ground", which a smoke test
+      # that only proves the process stays alive cannot see.
+      - name: Gameplay check (headless)
+        run: ./build/ci/bin/AetherExcavationChallenge --gameplay-check
+
       # The game is the deliverable, so CI runs it rather than only compiling it.
       # Dummy video and audio drivers let it start and enter its loop with no
       # display. Two outcomes count as success: it is still running when the

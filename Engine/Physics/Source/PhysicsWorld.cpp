@@ -1316,6 +1316,11 @@ Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
     JPH::VehicleConstraintSettings settings;
     settings.mUp = JPH::Vec3::sAxisY();
     settings.mForward = JPH::Vec3::sAxisZ();
+    // Jolt holds the vehicle upright beyond this angle by applying a corrective
+    // impulse, which is what stops a bad landing from ending on the roof. It is
+    // a hard limit, not the damping the old vehicle relied on.
+    settings.mMaxPitchRollAngle = std::clamp(definition.max_pitch_roll_angle_radians,
+                                             0.0f, JPH::JPH_PI);
     auto controller_settings = new JPH::WheeledVehicleControllerSettings();
     controller_settings->mEngine.mMaxTorque = 420.0f;
     controller_settings->mEngine.mNormalizedTorque.Clear();
@@ -1365,6 +1370,22 @@ Vehicle::Vehicle(PhysicsWorld& world, const VehicleDefinition& definition)
         wheel_settings->mLateralFriction.AddPoint(20.0f, 1.0f * lateral_scale);
         wheel_settings->mLateralFriction.AddPoint(45.0f, 0.8f * lateral_scale);
         settings.mWheels.push_back(wheel_settings);
+    }
+
+    // Wheels are added above, so the bar indices now refer to real wheels.
+    for (const VehicleAntiRollBarConfig& bar : definition.anti_roll_bars) {
+        if (bar.stiffness <= 0.0f) continue;
+        if (bar.left_wheel < 0 || bar.right_wheel < 0 ||
+            bar.left_wheel >= static_cast<int>(settings.mWheels.size()) ||
+            bar.right_wheel >= static_cast<int>(settings.mWheels.size()) ||
+            bar.left_wheel == bar.right_wheel) {
+            continue;
+        }
+        JPH::VehicleAntiRollBar anti_roll;
+        anti_roll.mLeftWheel = bar.left_wheel;
+        anti_roll.mRightWheel = bar.right_wheel;
+        anti_roll.mStiffness = bar.stiffness;
+        settings.mAntiRollBars.push_back(anti_roll);
     }
 
     impl_->constraint = new JPH::VehicleConstraint(body_lock.GetBody(), settings);
