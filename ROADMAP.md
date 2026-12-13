@@ -108,7 +108,7 @@ style, and the next step for a GPU backend is to upload the same `MeshData`.
 | Layer filtering, sensors, raycasts, overlap queries | Done |
 | Contact callbacks mapped to stable AETHER ids | Done |
 | Kinematic doors and elevators with velocity limits | Done |
-| Character controller (player capsule, step-up, slopes) | Not started |
+| Character controller (player capsule, step-up, slopes) | Done | Sprint, acceleration/air control, jump/gravity, stair traversal, and fixed-step interpolation; `Tests/Physics/PhysicsWorldTests.cpp` |
 | Vehicle (Jolt wheeled vehicle: rover) | Not started |
 | Spring-grab carry interaction | Partial — force model tested, needs a held body |
 
@@ -155,8 +155,7 @@ style, and the next step for a GPU backend is to upload the same `MeshData`.
 
 ## Phase 7 — Game layer — **Not started**
 
-Player controller and camera, interaction raycast + held items, inventory,
-power HUD, objectives/tutorial, audio, save/load UI.
+**Partial:** on-foot player movement, a procedural articulated rig, and unified first-/third-person cameras are implemented and tested. Interaction raycast + held items, inventory, power HUD, objectives/tutorial, and save/load UI remain unimplemented.
 
 ---
 
