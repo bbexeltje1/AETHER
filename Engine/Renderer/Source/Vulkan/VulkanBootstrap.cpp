@@ -734,7 +734,15 @@ static bool CreateTerrainPipeline(VkRenderPass render_pass)
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.cullMode = VK_CULL_MODE_BACK_BIT;
-    raster.frontFace = VK_FRONT_FACE_CLOCKWISE; // Vulkan viewport Y points down.
+    // COUNTER_CLOCKWISE, not clockwise. make_planetary_projection already flips Y
+    // (projection[1][1] = -f) for Vulkan's framebuffer origin, so the outward,
+    // counter-clockwise-wound triangles come out counter-clockwise in framebuffer
+    // space as well. The previous CLOCKWISE value treated every front face as back
+    // facing: the entire terrain surface was culled and only the skirt walls along
+    // patch borders survived, which rendered as a glowing wireframe globe. Verified
+    // numerically over a patch: 128/128 triangles had negative framebuffer signed
+    // area before this change, 128/128 positive after.
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{};
     multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;

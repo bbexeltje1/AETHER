@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <Aether/Renderer/PlanetaryProjection.h>
+#include <Aether/World/PlanetPatch.h>
 #include <Aether/Renderer/VulkanBootstrap.h>
 
 #include <cmath>
@@ -236,4 +237,74 @@ TEST_CASE("Surface sampler is addressed by body id, never a single recipe",
     // An unknown body is refused rather than silently inheriting a recipe.
     double unknown_height = 0.0;
     REQUIRE_FALSE(scene.sample_surface_height(0, {0.0, 0.0, 1.0}, unknown_height));
+}
+
+TEST_CASE("Terrain triangles are front-facing under the pipeline's wound convention",
+          "[renderer][vulkan][winding]") {
+    // This reproduces the rasterizer's front-face decision on the CPU, because the
+    // failure it guards against is invisible to every other test: the terrain
+    // surface was entirely back-face culled on a real GPU, leaving only the skirt
+    // walls along patch borders, which rendered as a glowing wireframe globe.
+    //
+    // The pipeline uses VK_CULL_MODE_BACK_BIT. Its frontFace value must match how
+    // make_planetary_projection's Y flip (projection[1][1] = -f) maps world winding
+    // onto the framebuffer, whose y axis points down. Get it wrong and nothing
+    // draws; the geometry and every other assertion still pass.
+    constexpr bool pipeline_front_face_clockwise = false;  // VK_FRONT_FACE_COUNTER_CLOCKWISE
+
+    const double radius = 6'371'000.0;
+    aether::world::PlanetTerrainSettings settings;
+    settings.radius_m = radius;
+    settings.relief_m = 9'000.0;
+    const auto key = aether::world::ChunkKey::make(1, aether::world::CubeFace::PositiveZ, 2, 0, 0);
+    REQUIRE(key);
+    aether::world::PlanetPatch patch;
+    REQUIRE(aether::world::PlanetPatchBuilder::build(settings, *key, 8, patch));
+    REQUIRE(patch.indices.size() >= 3);
+
+    aether::DVec3 centre(0.0);
+    for (const auto& vertex : patch.vertices) centre += vertex.position_m;
+    centre /= static_cast<double>(patch.vertices.size());
+
+    // Camera 3000 km above the patch centre, looking straight down at it. A
+    // correctly wound, front-facing patch must survive culling from this view.
+    const glm::vec3 outward = glm::normalize(glm::vec3(centre));
+    const aether::DVec3 camera = centre + glm::dvec3(outward) * 3.0e6;
+    const float yaw = std::atan2(outward.x, -outward.z);
+    const float pitch = std::asin(outward.y);
+
+    aether::render::PlanetaryProjectionSettings projection_settings;
+    projection_settings.width = 1568;
+    projection_settings.height = 860;
+    projection_settings.surface_altitude_m = 3.0e6f;
+    projection_settings.far_extent_m = 1.3e8f;
+    const glm::mat4 view_projection =
+        aether::render::make_planetary_projection(projection_settings) *
+        aether::render::make_pitch_yaw_view_rotation(yaw, pitch);
+
+    const auto framebuffer_point = [&](const aether::DVec3& p) {
+        const glm::dvec4 clip = glm::dmat4(view_projection) *
+                                glm::dvec4(p.x - camera.x, p.y - camera.y, p.z - camera.z, 1.0);
+        const double ndc_x = clip.x / clip.w;
+        const double ndc_y = clip.y / clip.w;
+        // Framebuffer y points down, which is the whole reason this is subtle.
+        return glm::dvec2((ndc_x + 1.0) * 0.5 * projection_settings.width,
+                          (1.0 - ndc_y) * 0.5 * projection_settings.height);
+    };
+
+    aether::usize front_facing = 0;
+    for (aether::usize i = 0; i + 2 < patch.indices.size(); i += 3) {
+        const glm::dvec2 a = framebuffer_point(patch.vertices[patch.indices[i]].position_m);
+        const glm::dvec2 b = framebuffer_point(patch.vertices[patch.indices[i + 1]].position_m);
+        const glm::dvec2 c = framebuffer_point(patch.vertices[patch.indices[i + 2]].position_m);
+        // Vulkan's signed-area convention in framebuffer space.
+        const double signed_area =
+            0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y));
+        const bool clockwise = signed_area > 0.0;
+        if (clockwise == pipeline_front_face_clockwise) ++front_facing;
+    }
+
+    // Not merely "most": a surface patch viewed head-on must be entirely front
+    // facing. One surviving triangle out of 128 is the wireframe bug.
+    REQUIRE(front_facing == patch.indices.size() / 3);
 }

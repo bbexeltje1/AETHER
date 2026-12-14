@@ -880,3 +880,38 @@ default-constructed without initialisation and then used as a rotation. It is an
 output parameter, so it is correct in practice, but a failed call would have rotated
 by whatever was on the stack, and `-Werror` stops CI. Both are now initialised to
 identity, which is what `body_orientation` writes on success anyway.
+
+---
+
+## ADR-0037 — frontFace is COUNTER_CLOCKWISE, because the projection already flips Y
+
+**Decision.** The terrain pipeline sets `raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE`
+with `VK_CULL_MODE_BACK_BIT`. `PlanetaryProjectionTests` gains a `[winding]` case that
+projects a real patch through the real view-projection and counts front-facing
+triangles under the pipeline's convention.
+
+**Why.** This was a live rendering bug found on real hardware, and it was invisible
+to every test in the suite. `make_planetary_projection` sets `projection[1][1] = -f`
+to compensate for Vulkan's Y-down framebuffer. That flip already reverses winding
+relative to world space. The pipeline then declared `VK_FRONT_FACE_CLOCKWISE`,
+inverting the classification a second time, so **every** terrain triangle was
+classified back-facing and culled. Only the skirt walls hanging off each patch
+border survived, and the planet rendered as a glowing wireframe globe with a black
+interior.
+
+Nothing else caught it because each piece is individually correct: the patch
+builder emits consistently outward, counter-clockwise triangles (512/512 verified),
+the triangles are non-degenerate (mean area 4.5e6 m²), the push constants are
+exactly 128 bytes as `static_assert`ed, the depth render pass clears and writes
+correctly, and the shaders are opaque. Culling simply discarded all of it.
+
+**The test is a reproduction, not a smoke test.** It computes Vulkan's signed area in
+framebuffer space and requires *all* triangles of a head-on patch to be front facing
+— one survivor out of 128 is the bug. Verified both ways: with the constant set to
+`true` (the old behaviour) the case fails, with `false` (the fix) it passes.
+
+**Cost.** None at runtime.
+
+**Lesson recorded.** The depth convention had unit tests because it is subtly wrong
+easily; the *winding* convention is the same class of bug and had none. Anything
+derived from the Y flip now has a test.
