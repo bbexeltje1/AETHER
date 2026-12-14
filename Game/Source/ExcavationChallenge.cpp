@@ -167,18 +167,6 @@ struct Challenge {
     MeshHandle bucket_soil_mesh = kInvalidMesh;
     MeshHandle loose_soil_mesh = kInvalidMesh;
     MeshHandle person_mesh = kInvalidMesh;
-    /// Water simulation cadence. The flow pass is throttled hard - it is a shared
-    /// 64-chunk field, and 4 Hz is more than enough for a puddle that takes
-    /// seconds to settle.
-    static constexpr u32 kWaterIntervalSteps = 15;
-    u32 water_tick = 0;
-    f32 water_volume = 0.0f;
-    /// The water surface mesh is rebuilt only when a water cell actually changed.
-    MeshHandle water_mesh = kInvalidMesh;
-    u32 water_rebuilds = 0;
-    /// Sand the machine is standing in, for the HUD: "wet" changes both the tint
-    /// under the wheels and the traction.
-    bool on_wet_ground = false;
     Vec3 sandbox_spawn{0.0f};
 
     static constexpr f32 on_foot_speed = 3.5f;
@@ -244,7 +232,6 @@ struct Challenge {
         }
         excavator = machine->chassis();
 
-        seed_groundwater();
         CharacterDefinition character;
         const f32 player_x = std::max(1.0f, sandbox_spawn.x - 6.0f);
         character.position = Vec3(player_x, ground_y(player_x, sandbox_spawn.z) + 1.2f,
@@ -279,10 +266,6 @@ struct Challenge {
             terrain_draws.push_back(TerrainDraw{scene.add_mesh(terrain.rebuild_chunk(i)), origin,
                                                   chunk.world_bounds(terrain.settings().cell_size)});
         }
-        // The water surface. One flat-shaded mesh, rebuilt only when a water cell
-        // changes; it is registered once here so the draw list does not grow an
-        // entry per puddle.
-        water_mesh = scene.add_mesh(terrain.build_water_mesh());
         MeshBuilder undercarriage;
         undercarriage.add_box(CrawlerExcavatorSpec::kChassisHalfExtents,
                               Transform{}, kDefaultMaterial,
@@ -387,8 +370,8 @@ struct Challenge {
         if (terrain_draws.size() != terrain.chunk_count()) return;
         for (usize i = 0; i < terrain.chunk_count(); ++i) {
             if (terrain.chunk(i).dirty()) {
-                // In place: add_mesh appends, and this runs every frame the
-                // bucket moves soil.
+                // Update the existing handle in place. Interactive updates are
+                // batched once after all fixed simulation steps for this frame.
                 scene.update_mesh(terrain_draws[i].mesh, terrain.rebuild_chunk(i));
                 ++frame_timings.terrain_chunks_rebuilt;
             }
@@ -601,82 +584,6 @@ struct Challenge {
     static constexpr f32 kSlumpSettleRadius = 7.0f;
     u32 slump_tick = 0;
 
-    /// A water table just under the working area.
-    ///
-    /// The map is dry on the surface: the interesting case is not "the world is a
-    /// lake", it is "you dug below the water table and the trench you were standing
-    /// in is now filling". So the table is set a little under the levelled yard and
-    /// the water is put in the basins that already exist in the generated terrain,
-    /// which gives some damp hollows to find while driving around the terrain sandbox.
-    void seed_groundwater() {
-        // Confined to the working area. Filling every basin on the map put half a
-        // kilometre of water in the hills, which is neither what a desert looks
-        // like nor a useful thing to simulate: the water that matters is the water
-        // the machine digs into.
-        const f32 table = trench_height - 1.6f;
-        const Vec3 centre = sandbox_spawn + Vec3(8.0f, 0.0f, 0.0f);
-        // Fill every local minimum that sits below the table. Water put on high
-        // ground would just run off on the first pass, at the cost of a full-field
-        // pass for nothing.
-        const f32 cell = terrain.settings().cell_size;
-        const usize chunks = terrain.chunk_count();
-        for (usize c = 0; c < chunks; ++c) {
-            const TerrainChunk& chunk = terrain.chunk(c);
-            const u32 size = chunk.resolution() + 1;
-            const f32 ox = static_cast<f32>(chunk.chunk_x() * chunk.resolution()) * cell;
-            const f32 oz = static_cast<f32>(chunk.chunk_z() * chunk.resolution()) * cell;
-            for (u32 z = 0; z < size; z += 2) {
-                for (u32 x = 0; x < size; x += 2) {
-                    const f32 h = chunk.height_at(x, z);
-                    if (h > table) continue;
-                    if (glm::distance(Vec2(ox + static_cast<f32>(x) * cell,
-                                           oz + static_cast<f32>(z) * cell),
-                                      Vec2(centre.x, centre.z)) > 34.0f) {
-                        continue;
-                    }
-                    // Only where it is a dip: a flat plain under the table is
-                    // normally dry, the table is the limit for a *pool*.
-                    const f32 centre = terrain.height_at_world(ox + static_cast<f32>(x) * cell,
-                                                              oz + static_cast<f32>(z) * cell);
-                    f32 lowest_neighbour = centre;
-                    for (i32 dz = -1; dz <= 1; ++dz) {
-                        for (i32 dx = -1; dx <= 1; ++dx) {
-                            if (dx == 0 && dz == 0) continue;
-                            lowest_neighbour = std::min(
-                                lowest_neighbour,
-                                terrain.height_at_world(ox + static_cast<f32>(x + dx) * cell,
-                                                        oz + static_cast<f32>(z + dz) * cell));
-                        }
-                    }
-                    if (centre - lowest_neighbour < 0.15f) continue;
-                    terrain.add_water(Vec3(ox + static_cast<f32>(x) * cell, h,
-                                           oz + static_cast<f32>(z) * cell),
-                                      cell * 1.5f, (table - h) * cell * cell * 0.5f);
-                }
-            }
-        }
-        water_volume = terrain.total_water_volume();
-    }
-
-    /// Flow, infiltration and the grip that follows from them.
-    void update_water(f32 dt) {
-        if (++water_tick < kWaterIntervalSteps) return;
-        water_tick = 0;
-        // Three passes: a trench fills in about a second of simulated time, and the
-        // whole field is 64 chunks of 17x17 vertices, so this is cheap enough at
-        // 4 Hz that it does not need to be cheaper.
-        terrain.update_water(dt, 3);
-        water_volume = terrain.total_water_volume();
-        on_wet_ground = terrain.water_depth_at(vehicle_position().x, vehicle_position().z) >
-                            0.02f ||
-                        terrain.moisture_at(vehicle_position().x, vehicle_position().z) > 0.5f;
-        // Only rebuild the surface mesh when a cell changed.
-        if (terrain.consume_water_dirty() && water_mesh != kInvalidMesh) {
-            scene.update_mesh(water_mesh, terrain.build_water_mesh());
-            ++water_rebuilds;
-        }
-    }
-
     /// [ and ] move the blade. Both are held, not toggled: the hydraulics are
     /// slow, and watching the blade sink into the ground is the point.
     /// Everything the audio bed needs, read once per frame.
@@ -689,12 +596,10 @@ struct Challenge {
         f32 engine_load = 0.0f;
         int surface = 0;
         f32 surface_intensity = 0.0f;
-        f32 water_distance = 1000.0f;
     };
 
     AudioFeed audio_feed() const {
         AudioFeed feed;
-        const Vec3 position = in_vehicle() ? vehicle_position() : player_position();
         if (in_vehicle()) {
             const Vec3 velocity = physics.get_linear_velocity(excavator);
             const f32 speed = glm::length(velocity);
@@ -710,25 +615,6 @@ struct Challenge {
             // On foot there is still a footstep rumble, but only about half of it.
             const Vec3 velocity = player->character_state().velocity;
             feed.surface_intensity = std::clamp(glm::length(velocity) / 4.0f, 0.0f, 1.0f) * 0.5f;
-        }
-        const f32 depth = terrain.water_depth_at(position.x, position.z);
-        if (depth > 0.05f) {
-            feed.surface = 2;
-        } else if (on_wet_ground) {
-            feed.surface = 1;
-        }
-        // Nearest water: sampled coarsely, because a 64-chunk scan per frame is
-        // wasted work for a value that changes over metres, not centimetres.
-        for (f32 radius = 2.0f; radius <= 14.0f; radius += 2.0f) {
-            for (i32 i = 0; i < 8; ++i) {
-                const f32 angle = static_cast<f32>(i) * 0.7853981f;
-                if (terrain.water_depth_at(position.x + std::cos(angle) * radius,
-                                           position.z + std::sin(angle) * radius) > 0.02f) {
-                    feed.water_distance = std::min(feed.water_distance, radius);
-                    break;
-                }
-            }
-            if (feed.water_distance < 1000.0f) break;
         }
         return feed;
     }
@@ -798,7 +684,8 @@ struct Challenge {
         frame_timings = FrameTimings{};
     }
 
-    void update(const Vec3& desired_velocity, const ViewAngles& view, float dt) {
+    void update(const Vec3& desired_velocity, const ViewAngles& view, float dt,
+                bool refresh_terrain_meshes = true) {
         if (in_vehicle()) {
             if (tank_drive_input_valid) {
                 machine->set_drive_controls(tank_drive_input);
@@ -855,19 +742,16 @@ struct Challenge {
             performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
 
         stage_start = SDL_GetPerformanceCounter();
-        update_water(dt);
-        frame_timings.water_ms +=
-            performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
-
-        stage_start = SDL_GetPerformanceCounter();
         update_slump();
         frame_timings.slump_ms +=
             performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
 
-        stage_start = SDL_GetPerformanceCounter();
-        refresh_scene_terrain();
-        frame_timings.mesh_refresh_ms +=
-            performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
+        if (refresh_terrain_meshes) {
+            stage_start = SDL_GetPerformanceCounter();
+            refresh_scene_terrain();
+            frame_timings.mesh_refresh_ms +=
+                performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
+        }
     }
 };
 
@@ -1039,10 +923,10 @@ struct FramePacingStats {
         if (s == nullptr) return;
         std::printf(
             "[AETHER_DIAG] frame=%.2fms avg=%.2f p95=%.2f p99=%.2f max=%.2f "
-            "render=%.2f raster=%.2f physics=%.2f water=%.2f slump=%.2f mesh=%.2f upload=%.2f present=%.2fms\n",
+            "render=%.2f raster=%.2f physics=%.2f water=OFF slump=%.2f mesh=%.2f upload=%.2f present=%.2fms\n",
             s->frame_ms, cached_average_ms, cached_p95_ms, cached_p99_ms,
             cached_max_ms, s->render_ms, s->raster_ms, s->physics_ms,
-            s->water_ms, s->slump_ms, s->mesh_refresh_ms,
+            s->slump_ms, s->mesh_refresh_ms,
             s->texture_upload_ms, s->present_ms);
         std::fflush(stdout);
     }
@@ -1094,7 +978,7 @@ struct FramePacingStats {
             if (challenge.terrain.chunk(i).dirty()) ++dirty_chunks;
         std::printf("%zu\n", dirty_chunks);
         std::printf("in_vehicle=%d\n", challenge.in_vehicle() ? 1 : 0);
-        std::printf("water_volume_m3=%.5f\n", static_cast<double>(challenge.water_volume));
+        std::printf("water_simulation=disabled\n");
         std::printf("excavated_m3=%.5f\n", static_cast<double>(challenge.excavated));
         std::printf("deposited_m3=%.5f\n", static_cast<double>(challenge.deposited));
         std::printf("track_segments=%u\n", challenge.track_segments);
@@ -1127,7 +1011,7 @@ struct FramePacingStats {
         print_metric("pre_physics", [](const auto& s) { return s.pre_physics_ms; });
         print_metric("jolt_physics", [](const auto& s) { return s.physics_ms; });
         print_metric("post_physics", [](const auto& s) { return s.post_physics_ms; });
-        print_metric("water_simulation", [](const auto& s) { return s.water_ms; });
+        std::printf("metric.water_simulation=disabled\n");
         print_metric("soil_slumping", [](const auto& s) { return s.slump_ms; });
         print_metric("terrain_mesh_refresh", [](const auto& s) { return s.mesh_refresh_ms; });
         print_metric("scene_preparation", [](const auto& s) { return s.scene_prepare_ms; });
@@ -1160,10 +1044,10 @@ struct FramePacingStats {
             for (usize i = 0; i < worst_count; ++i) {
                 const auto& s = worst[i];
                 std::printf(
-                    "worst.%02zu frame=%llu total=%.3f render=%.3f raster=%.3f physics=%.3f water=%.3f slump=%.3f mesh=%.3f upload=%.3f present=%.3f steps=%u rebuilds=%u\n",
+                    "worst.%02zu frame=%llu total=%.3f render=%.3f raster=%.3f physics=%.3f water=OFF slump=%.3f mesh=%.3f upload=%.3f present=%.3f steps=%u rebuilds=%u\n",
                     i + 1, static_cast<unsigned long long>(s.frame_index),
                     s.frame_ms, s.render_ms, s.raster_ms, s.physics_ms,
-                    s.water_ms, s.slump_ms, s.mesh_refresh_ms,
+                    s.slump_ms, s.mesh_refresh_ms,
                     s.texture_upload_ms, s.present_ms, s.simulation_steps,
                     s.terrain_chunks_rebuilt);
             }
@@ -1517,12 +1401,11 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     const auto& simulation = challenge.frame_timings;
     char simulation_line[224];
     std::snprintf(simulation_line, sizeof(simulation_line),
-        "SIM %u steps | PRE %.1f | PHYS %.1f | POST %.1f | WATER %.1f | SLUMP %.1f | MESH %.1f ms",
+        "SIM %u steps | PRE %.1f | PHYS %.1f | POST %.1f | WATER OFF | SLUMP %.1f | MESH %.1f ms",
         simulation.simulation_steps,
         static_cast<double>(simulation.pre_physics_ms),
         static_cast<double>(simulation.physics_ms),
         static_cast<double>(simulation.post_physics_ms),
-        static_cast<double>(simulation.water_ms),
         static_cast<double>(simulation.slump_ms),
         static_cast<double>(simulation.mesh_refresh_ms));
     hud->AddText(ImVec2(30.0f, 208.0f), muted, simulation_line);
@@ -2329,11 +2212,19 @@ int main(int argc, char** argv) {
             accumulator += dt;
             u32 simulation_steps = 0;
             while (accumulator >= challenge->physics.fixed_timestep() && simulation_steps < 4) {
-                challenge->update(desired_velocity, view, challenge->physics.fixed_timestep());
+                challenge->update(desired_velocity, view,
+                                  challenge->physics.fixed_timestep(),
+                                  /*refresh_terrain_meshes=*/false);
                 accumulator -= challenge->physics.fixed_timestep();
                 ++simulation_steps;
             }
             challenge->frame_timings.simulation_steps = simulation_steps;
+            if (simulation_steps > 0) {
+                const Uint64 mesh_refresh_start = SDL_GetPerformanceCounter();
+                challenge->refresh_scene_terrain();
+                challenge->frame_timings.mesh_refresh_ms +=
+                    performance_milliseconds(mesh_refresh_start, SDL_GetPerformanceCounter());
+            }
             if (simulation_steps == 4 && accumulator >= challenge->physics.fixed_timestep()) {
                 ++frame_pacing.simulation_catchup_overruns;
                 frame_pacing.dropped_simulation_seconds += accumulator;
@@ -2347,7 +2238,7 @@ int main(int argc, char** argv) {
             audio.set_gameplay_active(true);
             audio.set_engine_load(feed.engine_load);
             audio.set_surface_contact(feed.surface, feed.surface_intensity);
-            audio.set_water_proximity(feed.water_distance);
+            audio.set_water_proximity(1000.0f); // Water gameplay is disabled for this milestone.
         } else {
             accumulator = 0.0f;
             // Not playing: fade the bed to silence. This is a parameter write, not
