@@ -136,6 +136,16 @@ void save_player_settings(const std::filesystem::path& path, const PlayerSetting
     if (file) file << config.to_json(2) << '\n';
 }
 
+double performance_seconds(Uint64 begin, Uint64 end) {
+    static const double frequency =
+        static_cast<double>(SDL_GetPerformanceFrequency());
+    return frequency > 0.0 ? static_cast<double>(end - begin) / frequency : 0.0;
+}
+
+float performance_milliseconds(Uint64 begin, Uint64 end) {
+    return static_cast<float>(performance_seconds(begin, end) * 1000.0);
+}
+
 struct Challenge {
     PhysicsWorld physics;
     Terrain terrain;
@@ -770,6 +780,18 @@ struct Challenge {
     int scene_width = kRenderWidth;
     int scene_height = kRenderHeight;
 
+    struct FrameTimings {
+        float pre_physics_ms = 0.0f;
+        float physics_ms = 0.0f;
+        float post_physics_ms = 0.0f;
+        float water_ms = 0.0f;
+        float slump_ms = 0.0f;
+        float mesh_refresh_ms = 0.0f;
+        u32 simulation_steps = 0;
+    } frame_timings;
+
+    void reset_frame_timings() { frame_timings = FrameTimings{}; }
+
     void update(const Vec3& desired_velocity, const ViewAngles& view, float dt) {
         if (in_vehicle()) {
             if (tank_drive_input_valid) {
@@ -798,8 +820,19 @@ struct Challenge {
                 machine->set_drive_controls(TrackedVehicleControls{0.0f, 0.0f, 1.0f});
             }
         }
-        if (machine && machine->valid()) machine->before_physics_step(dt);
+        if (machine && machine->valid()) {
+            const Uint64 stage_start = SDL_GetPerformanceCounter();
+            machine->before_physics_step(dt);
+            frame_timings.pre_physics_ms +=
+                performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
+        }
+
+        Uint64 stage_start = SDL_GetPerformanceCounter();
         physics.step();
+        frame_timings.physics_ms +=
+            performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
+
+        stage_start = SDL_GetPerformanceCounter();
         if (machine && machine->valid()) {
             const CrawlerExcavatorStep machine_step = machine->after_physics_step(dt);
             track_segments += machine_step.track_segments;
@@ -812,17 +845,77 @@ struct Challenge {
                 mark_disturbed(machine->bucket_transform().position);
             if (!in_vehicle()) machine->reset_track_history();
         }
+        frame_timings.post_physics_ms +=
+            performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
+
+        stage_start = SDL_GetPerformanceCounter();
         update_water(dt);
+        frame_timings.water_ms +=
+            performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
+
+        stage_start = SDL_GetPerformanceCounter();
         update_slump();
+        frame_timings.slump_ms +=
+            performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
+
+        stage_start = SDL_GetPerformanceCounter();
         refresh_scene_terrain();
+        frame_timings.mesh_refresh_ms +=
+            performance_milliseconds(stage_start, SDL_GetPerformanceCounter());
+    }
+};
+
+struct FramePacingStats {
+    static constexpr usize kSampleCount = 180; // Three seconds at 60 Hz.
+    std::array<float, kSampleCount> samples{};
+    usize next = 0;
+    usize count = 0;
+
+    void record(float milliseconds) {
+        samples[next] = milliseconds;
+        next = (next + 1) % kSampleCount;
+        count = std::min(count + 1, kSampleCount);
+    }
+
+    float average_ms() const {
+        if (count == 0) return 0.0f;
+        float total = 0.0f;
+        for (usize i = 0; i < count; ++i) total += samples[i];
+        return total / static_cast<float>(count);
+    }
+
+    float percentile_ms(float percentile) const {
+        if (count == 0) return 0.0f;
+        auto sorted = samples;
+        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count));
+        const usize index = static_cast<usize>(
+            std::ceil(std::clamp(percentile, 0.0f, 1.0f) *
+                      static_cast<float>(count - 1)));
+        return sorted[index];
+    }
+
+    float maximum_ms() const {
+        if (count == 0) return 0.0f;
+        return *std::max_element(samples.begin(),
+                                 samples.begin() + static_cast<std::ptrdiff_t>(count));
+    }
+
+    usize frames_over_ms(float threshold) const {
+        usize result = 0;
+        for (usize i = 0; i < count; ++i)
+            if (samples[i] > threshold) ++result;
+        return result;
     }
 };
 
 void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_texture,
             Challenge& challenge, float yaw, float pitch, bool first_person,
-            float field_of_view) {
+            float field_of_view, const FramePacingStats& pacing) {
+    const Uint64 prepare_start = SDL_GetPerformanceCounter();
     const CameraParams camera = challenge.camera_params(yaw, pitch, first_person, field_of_view);
     const std::vector<SceneInstance> instances = challenge.scene_instances(first_person);
+    const float scene_prepare_ms =
+        performance_milliseconds(prepare_start, SDL_GetPerformanceCounter());
     AtmosphereSettings atmosphere;
     atmosphere.exposure = 1.15f;
     // The reference frames use a thin aerial haze. Without it the ground renders
@@ -830,18 +923,52 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     atmosphere.clear_fog_density = 0.0016f;
     atmosphere.height_falloff = 0.012f;
     atmosphere.reference_height = challenge.trench_height;
+    const Uint64 scene_start = SDL_GetPerformanceCounter();
     const FrameResult frame_result = challenge.scene.render_frame(
         camera, instances, challenge.terrain_draws, atmosphere, 0.06f, 0.85f);
+    const float scene_compose_ms = std::max(
+        0.0f, performance_milliseconds(scene_start, SDL_GetPerformanceCounter()) -
+                  frame_result.stats.total_time_ms);
     const Framebuffer& frame = challenge.scene.device().resolved_framebuffer();
-    SDL_UpdateTexture(frame_texture, nullptr, frame.pixels.data(),
-                      static_cast<int>(frame.width * 4));
+
+    // Streaming textures are write-only while locked. Copy each row using SDL's
+    // returned pitch; keep UpdateTexture as a safe fallback for unusual backends.
+    const Uint64 upload_start = SDL_GetPerformanceCounter();
+    void* locked_pixels = nullptr;
+    int locked_pitch = 0;
+    bool uploaded = false;
+    if (SDL_LockTexture(frame_texture, nullptr, &locked_pixels, &locked_pitch)) {
+        const usize row_bytes = static_cast<usize>(frame.width) * 4;
+        if (locked_pixels != nullptr && locked_pitch >= 0 &&
+            static_cast<usize>(locked_pitch) >= row_bytes) {
+            auto* destination = static_cast<u8*>(locked_pixels);
+            for (u32 y = 0; y < frame.height; ++y) {
+                std::memcpy(destination + static_cast<usize>(y) *
+                                              static_cast<usize>(locked_pitch),
+                            frame.pixels.data() + static_cast<usize>(y) * row_bytes,
+                            row_bytes);
+            }
+            uploaded = true;
+        }
+        SDL_UnlockTexture(frame_texture);
+    }
+    if (!uploaded) {
+        SDL_UpdateTexture(frame_texture, nullptr, frame.pixels.data(),
+                          static_cast<int>(frame.width * 4));
+    }
+    const float texture_upload_ms =
+        performance_milliseconds(upload_start, SDL_GetPerformanceCounter());
+
+    const Uint64 blit_start = SDL_GetPerformanceCounter();
     SDL_RenderClear(window_renderer);
     SDL_RenderTexture(window_renderer, frame_texture, nullptr, nullptr);
+    const float texture_blit_ms =
+        performance_milliseconds(blit_start, SDL_GetPerformanceCounter());
 
     // One readable foreground panel replaces the old unlabeled SDL rectangles.
     ImDrawList* hud = ImGui::GetForegroundDrawList();
     const ImVec2 panel_min(16.0f, 16.0f);
-    const ImVec2 panel_max(796.0f, 184.0f);
+    const ImVec2 panel_max(796.0f, 232.0f);
     hud->AddRectFilled(panel_min, panel_max, IM_COL32(9, 14, 18, 218), 7.0f);
     hud->AddRect(panel_min, panel_max, IM_COL32(100, 118, 120, 185), 7.0f, 0, 1.0f);
 
@@ -897,16 +1024,40 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     const f32 other_render_time_ms = std::max(
         0.0f, frame_result.stats.total_time_ms - frame_result.stats.raster_time_ms -
                  frame_result.stats.cull_time_ms);
-    char performance[192];
+    char performance[256];
     std::snprintf(performance, sizeof(performance),
-        "RENDER %.1f | RASTER %.1f | CULL %.1f | OTHER %.1f ms | %dx%d | WATER %.1f m3 | ARM I/K J/L U/O Z/X",
+        "RENDER %.1f | RASTER %.1f | CULL %.1f | OTHER %.1f | PREP %.1f | UPLOAD %.1f | BLIT %.1f ms",
         static_cast<double>(frame_result.stats.total_time_ms),
         static_cast<double>(frame_result.stats.raster_time_ms),
         static_cast<double>(frame_result.stats.cull_time_ms),
         static_cast<double>(other_render_time_ms),
-        challenge.scene_width, challenge.scene_height,
-        static_cast<double>(challenge.water_volume));
+        static_cast<double>(scene_prepare_ms + scene_compose_ms),
+        static_cast<double>(texture_upload_ms),
+        static_cast<double>(texture_blit_ms));
     hud->AddText(ImVec2(30.0f, 168.0f), muted, performance);
+
+    char pacing_line[192];
+    std::snprintf(pacing_line, sizeof(pacing_line),
+        "FRAME avg %.1f | P95 %.1f | P99 %.1f | MAX %.1f ms | >33 ms %zu | >50 ms %zu",
+        static_cast<double>(pacing.average_ms()),
+        static_cast<double>(pacing.percentile_ms(0.95f)),
+        static_cast<double>(pacing.percentile_ms(0.99f)),
+        static_cast<double>(pacing.maximum_ms()),
+        pacing.frames_over_ms(33.0f), pacing.frames_over_ms(50.0f));
+    hud->AddText(ImVec2(30.0f, 188.0f), muted, pacing_line);
+
+    const auto& simulation = challenge.frame_timings;
+    char simulation_line[224];
+    std::snprintf(simulation_line, sizeof(simulation_line),
+        "SIM %u steps | PRE %.1f | PHYS %.1f | POST %.1f | WATER %.1f | SLUMP %.1f | MESH %.1f ms",
+        simulation.simulation_steps,
+        static_cast<double>(simulation.pre_physics_ms),
+        static_cast<double>(simulation.physics_ms),
+        static_cast<double>(simulation.post_physics_ms),
+        static_cast<double>(simulation.water_ms),
+        static_cast<double>(simulation.slump_ms),
+        static_cast<double>(simulation.mesh_refresh_ms));
+    hud->AddText(ImVec2(30.0f, 208.0f), muted, simulation_line);
 }
 
 void apply_style() {
@@ -1540,9 +1691,11 @@ int main(int argc, char** argv) {
     float camera_yaw = static_cast<float>(kPi) * 0.5f; // replaced below from the layout
     float camera_pitch = -0.08f;
     float accumulator = 0.0f;
-    Uint64 previous = SDL_GetTicks();
+    FramePacingStats frame_pacing;
+    Uint64 previous = SDL_GetPerformanceCounter();
 
     while (running) {
+        const Uint64 frame_start = SDL_GetPerformanceCounter();
         bool settings_changed = false;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
@@ -1616,9 +1769,11 @@ int main(int argc, char** argv) {
             }
         }
 
-        const Uint64 now = SDL_GetTicks();
-        const float dt = std::min(static_cast<float>(now - previous) / 1000.0f, 0.05f);
+        const Uint64 now = SDL_GetPerformanceCounter();
+        const float dt = static_cast<float>(
+            std::min(performance_seconds(previous, now), 0.05));
         previous = now;
+        if (challenge != nullptr) challenge->reset_frame_timings();
         if (screen == AppScreen::Playing && challenge != nullptr) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
             ExcavatorHydraulicControls arm;
@@ -1663,6 +1818,7 @@ int main(int argc, char** argv) {
                 accumulator -= challenge->physics.fixed_timestep();
                 ++simulation_steps;
             }
+            challenge->frame_timings.simulation_steps = simulation_steps;
             if (simulation_steps == 4 && accumulator >= challenge->physics.fixed_timestep())
                 accumulator = 0.0f;
 
@@ -1689,7 +1845,7 @@ int main(int argc, char** argv) {
         if (challenge != nullptr && (screen == AppScreen::Playing || screen == AppScreen::Paused ||
                                      (screen == AppScreen::Options && options_return == OptionsReturn::Paused))) {
             render_challenge_frame(renderer, frame_texture, *challenge, camera_yaw, camera_pitch,
-                                   first_person, settings.field_of_view);
+                                   first_person, settings.field_of_view, frame_pacing);
         } else {
             SDL_SetRenderDrawColor(renderer, 5, 12, 18, 255);
             SDL_RenderClear(renderer);
@@ -1714,7 +1870,12 @@ int main(int argc, char** argv) {
         ImGui::Render();
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
         SDL_RenderPresent(renderer);
-        if (settings.vsync) SDL_Delay(1);
+        // VSync already blocks until presentation. An additional millisecond
+        // sleep after it adds avoidable frame latency; retain the yield only
+        // when presentation is not synchronized.
+        if (!settings.vsync) SDL_Delay(1);
+        frame_pacing.record(performance_milliseconds(frame_start,
+                                                     SDL_GetPerformanceCounter()));
     }
 
     save_player_settings(settings_path, settings);
