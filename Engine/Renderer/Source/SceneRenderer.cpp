@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace aether::render {
 
@@ -68,6 +69,12 @@ MeshHandle SceneRenderer::add_mesh(const MeshData& mesh) {
 bool SceneRenderer::update_mesh(MeshHandle handle, const MeshData& mesh) {
     if (handle == kInvalidMesh || handle > impl_->meshes.size()) return false;
     impl_->meshes[handle - 1] = mesh;
+    return true;
+}
+
+bool SceneRenderer::update_mesh(MeshHandle handle, MeshData&& mesh) {
+    if (handle == kInvalidMesh || handle > impl_->meshes.size()) return false;
+    impl_->meshes[handle - 1] = std::move(mesh);
     return true;
 }
 

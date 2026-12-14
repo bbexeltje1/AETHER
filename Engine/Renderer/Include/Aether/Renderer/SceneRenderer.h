@@ -78,6 +78,8 @@ public:
     /// handle stable, so the scene instance that references the chunk stays
     /// valid and nothing accumulates. Returns false for an unknown handle.
     bool update_mesh(MeshHandle handle, const MeshData& mesh);
+    /// Takes ownership of freshly rebuilt mesh buffers without copying them.
+    bool update_mesh(MeshHandle handle, MeshData&& mesh);
 
     const MeshData* mesh(MeshHandle handle) const;
     usize mesh_count() const;

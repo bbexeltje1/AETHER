@@ -64,6 +64,7 @@ struct ClipVertex {
     Vec3 world{0.0f};
     Vec3 normal{0.0f};
     Vec3 color{0.0f};
+    Vec3 light{0.0f};
 };
 
 /// The parts of a frame's shading that are the same for every pixel, tabulated.
@@ -457,6 +458,9 @@ struct SoftwareRenderer::Impl {
     /// allocates nothing while running.
     std::vector<f32> shadow_scratch;
     std::vector<f32> shadow_scratch_b;
+    /// Per-item transformed vertices. Terrain vertices are shared by several
+    /// triangles; cache their transforms and vertex lighting once per frame.
+    std::vector<ClipVertex> transformed_vertices;
     std::array<f32, ShadingLookup::kToneEntries> tone_lookup{};
     RenderStats stats;
     std::vector<DebugLine> debug_lines;
@@ -514,12 +518,9 @@ void SoftwareRenderer::Impl::rasterize_triangle(const ClipVertex (&v)[3],
     if (x0 > x1 || y0 > y1) return;
 
     ++stats.triangles_rasterized;
-    // Lighting is smooth in the normal, so evaluate it three times per triangle
-    // and interpolate the result instead of lighting every pixel separately: it
-    // removes the two table lookups and the dot product from the inner loop, which
-    // is where the frame time goes.
-    Vec3 vertex_light[3];
-    for (int i = 0; i < 3; ++i) vertex_light[i] = ctx.lighting_for(v[i].normal);
+    // Vertex lighting was evaluated once when this mesh's vertices were
+    // transformed, rather than once per triangle corner.
+    const Vec3 vertex_light[3] = {v[0].light, v[1].light, v[2].light};
 
     // Edge functions are affine in x, so stepping them costs one add per pixel
     // instead of two multiplies. `dx0` is the change in w0 for +1 in x.
@@ -736,21 +737,27 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
             glm::transpose(glm::inverse(Mat3(model)));
         const Vec4 tint = item->tint;
 
+        state.transformed_vertices.resize(mesh.vertices.size());
+        for (usize vertex_index = 0; vertex_index < mesh.vertices.size(); ++vertex_index) {
+            const Vertex& source = mesh.vertices[vertex_index];
+            ClipVertex& out = state.transformed_vertices[vertex_index];
+            out.clip = mvp * Vec4(source.position, 1.0f);
+            out.world = Vec3(model * Vec4(source.position, 1.0f));
+            out.normal = glm::normalize(normal_matrix * source.normal);
+            out.color = unpack_color(source.color) * Vec3(tint);
+            out.light = ctx.lighting_for(out.normal);
+        }
+
         for (usize triangle = 0; triangle + 2 < mesh.indices.size(); triangle += 3) {
             ClipVertex vertices[3];
             bool skip = false;
             for (int corner = 0; corner < 3; ++corner) {
                 const u32 vertex_index = mesh.indices[triangle + corner];
-                if (vertex_index >= mesh.vertices.size()) {
+                if (vertex_index >= state.transformed_vertices.size()) {
                     skip = true;  // malformed mesh: validated meshes cannot do this
                     break;
                 }
-                const Vertex& source = mesh.vertices[vertex_index];
-                ClipVertex& out = vertices[corner];
-                out.clip = mvp * Vec4(source.position, 1.0f);
-                out.world = Vec3(model * Vec4(source.position, 1.0f));
-                out.normal = glm::normalize(normal_matrix * source.normal);
-                out.color = unpack_color(source.color) * Vec3(tint);
+                vertices[corner] = state.transformed_vertices[vertex_index];
             }
             if (skip) continue;
             state.rasterize_triangle(vertices, ctx);

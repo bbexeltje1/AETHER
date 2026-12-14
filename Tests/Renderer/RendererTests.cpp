@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <utility>
 
 using namespace aether;
 using namespace aether::render;
@@ -732,6 +733,38 @@ TEST_CASE("Scene renderer owns meshes and resolves handles", "[render][scene]") 
     REQUIRE(scene.mesh(handle) != nullptr);
     REQUIRE(scene.mesh(handle)->vertices.size() == box.vertices.size());
     REQUIRE(scene.mesh(99999) == nullptr);
+}
+
+TEST_CASE("Scene renderer replaces rebuilt meshes without changing their handles",
+           "[render][scene]") {
+    SceneRenderer scene;
+    std::string error;
+    REQUIRE(scene.initialize(small_settings(), &error));
+
+    const MeshHandle handle = scene.add_mesh(unit_box_mesh());
+    REQUIRE(handle != kInvalidMesh);
+    REQUIRE(scene.mesh_count() == 1);
+
+    MeshBuilder replacement_builder;
+    replacement_builder.add_box(Vec3(2.0f, 3.0f, 4.0f));
+    MeshData replacement = replacement_builder.build();
+    REQUIRE_FALSE(replacement.vertices.empty());
+    const usize expected_vertices = replacement.vertices.size();
+    const usize expected_indices = replacement.indices.size();
+    const Vec3 expected_first_position = replacement.vertices.front().position;
+
+    REQUIRE(scene.update_mesh(handle, std::move(replacement)));
+    REQUIRE(scene.mesh_count() == 1);
+    REQUIRE(scene.mesh(handle) != nullptr);
+    REQUIRE(scene.mesh(handle)->vertices.size() == expected_vertices);
+    REQUIRE(scene.mesh(handle)->indices.size() == expected_indices);
+    REQUIRE(scene.mesh(handle)->vertices.front().position.x ==
+            Approx(expected_first_position.x).margin(1e-6));
+    REQUIRE(scene.mesh(handle)->vertices.front().position.y ==
+            Approx(expected_first_position.y).margin(1e-6));
+    REQUIRE(scene.mesh(handle)->vertices.front().position.z ==
+            Approx(expected_first_position.z).margin(1e-6));
+    REQUIRE_FALSE(scene.update_mesh(99999, std::move(replacement)));
 }
 
 TEST_CASE("Scene renderer draws instances and terrain chunks", "[render][scene]") {
