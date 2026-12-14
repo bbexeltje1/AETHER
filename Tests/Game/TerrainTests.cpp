@@ -214,14 +214,17 @@ TEST_CASE("Terrain material provider supplies per-wheel vehicle grip", "[game][t
             }
         }
         const SurfaceGrip grip = provider(Vec3(8.0f, 0.0f, 8.0f), 2);
-        const f32 expected = material_properties(material).friction;
+        const f32 expected =
+            material_properties(material).friction / kTerrainGripReferenceCoefficient;
         REQUIRE(grip.longitudinal == Approx(expected));
         REQUIRE(grip.lateral == Approx(expected));
     }
 
     // Out-of-bounds samples use the terrain's documented fallback material.
     const SurfaceGrip outside = provider(Vec3(-2.0f, 0.0f, 8.0f), 0);
-    REQUIRE(outside.longitudinal == Approx(material_properties(TerrainMaterial::Rock).friction));
+    REQUIRE(outside.longitudinal == Approx(
+        material_properties(TerrainMaterial::Rock).friction /
+        kTerrainGripReferenceCoefficient));
 }
 
 TEST_CASE("Material properties differ meaningfully between surfaces",
