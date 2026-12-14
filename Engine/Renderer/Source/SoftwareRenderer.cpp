@@ -99,8 +99,17 @@ struct ShadingLookup {
     static constexpr u32 kFogDepthEntries = 2048;
     static constexpr f32 kFogMaxDepth = 12.0f;
     std::array<f32, kFogDepthEntries> fog{};
+    /// Height-fog integral weight, keyed by k * (fragment_y - eye_y).
+    /// The normal gameplay range fits inside this table; outliers use the exact
+    /// expression rather than sacrificing correctness.
+    static constexpr u32 kHeightFogWeightEntries = 2048;
+    static constexpr f32 kHeightFogMinKd = -4.0f;
+    static constexpr f32 kHeightFogMaxKd = 4.0f;
+    const std::array<f32, kHeightFogWeightEntries>* height_fog_weight = nullptr;
+    f32 height_fog_weight_step = 0.0f;
     /// Exposure, ACES tone map and sRGB encode, keyed by linear radiance.
-    std::array<f32, kToneEntries> tone{};
+    /// This table is owned by SoftwareRenderer::Impl and survives across frames.
+    const std::array<f32, kToneEntries>* tone = nullptr;
     /// Table entries per unit of linear radiance.
     f32 tone_step = kToneScale;
     /// Entries per metre of optical depth, and the eye-height term of the fog
@@ -121,8 +130,6 @@ struct ShadingContext {
     f32 fog_extinction = 0.0f;
     f32 fog_height_falloff = 0.0f;
     f32 fog_reference_height = 0.0f;
-    f32 exposure = 1.0f;
-    bool gamma = true;
     /// Camera position: required for a correct fog distance. Computing distance
     /// from a point above the fragment instead (an earlier bug) meant near ground
     /// never fogged while distant geometry did, which looked like a haze gradient
@@ -161,8 +168,25 @@ struct ShadingContext {
             if (lookup.fog_height_k > 0.0f) {
                 // (1 - exp(-k*dy)) / (k*dy), with the limit of 1 at dy = 0.
                 const f32 kd = lookup.fog_height_k * dy;
-                const f32 weight =
-                    std::abs(kd) < 1e-4f ? 1.0f - 0.5f * kd : (1.0f - std::exp(-kd)) / kd;
+                f32 weight = 1.0f;
+                if (kd >= ShadingLookup::kHeightFogMinKd &&
+                    kd <= ShadingLookup::kHeightFogMaxKd &&
+                    lookup.height_fog_weight != nullptr) {
+                    const f32 t = (kd - ShadingLookup::kHeightFogMinKd) *
+                                  lookup.height_fog_weight_step;
+                    const usize index = std::min(
+                        static_cast<usize>(t),
+                        static_cast<usize>(ShadingLookup::kHeightFogWeightEntries - 2));
+                    const f32 fraction = t - static_cast<f32>(index);
+                    const auto& table = *lookup.height_fog_weight;
+                    weight = table[index] + (table[index + 1] - table[index]) * fraction;
+                } else if (std::abs(kd) < 1e-4f) {
+                    weight = 1.0f - 0.5f * kd;
+                } else {
+                    // Preserve the exact path for exceptional heights outside
+                    // the precomputed range.
+                    weight = -std::expm1(-kd) / kd;
+                }
                 optical_depth *= weight;
             }
             // Linear interpolation between table entries: a nearest-entry lookup
@@ -185,14 +209,45 @@ struct ShadingContext {
             // return white rather than folding a bright surface back to grey the
             // way clipping the index into the last entry did.
             if (value >= ShadingLookup::kToneMax) return 1.0f;
-            return lookup.tone[static_cast<usize>(std::max(0.0f, value) * lookup.tone_step)];
+            return (*lookup.tone)[
+                static_cast<usize>(std::max(0.0f, value) * lookup.tone_step)];
         };
         return Vec3(encode(color.x), encode(color.y), encode(color.z));
     }
 };
 
-/// Fills the per-frame tables. Called once per frame, before rasterization.
-void build_shading_lookup(ShadingContext& ctx) {
+/// Height-fog weight is independent of the frame and is initialized once.
+const std::array<f32, ShadingLookup::kHeightFogWeightEntries>& height_fog_weight_table() {
+    static const std::array<f32, ShadingLookup::kHeightFogWeightEntries> table = [] {
+        std::array<f32, ShadingLookup::kHeightFogWeightEntries> values{};
+        for (u32 i = 0; i < ShadingLookup::kHeightFogWeightEntries; ++i) {
+            const f32 t = static_cast<f32>(i) /
+                          static_cast<f32>(ShadingLookup::kHeightFogWeightEntries - 1);
+            const f32 kd = ShadingLookup::kHeightFogMinKd +
+                (ShadingLookup::kHeightFogMaxKd - ShadingLookup::kHeightFogMinKd) * t;
+            values[i] = std::abs(kd) < 1e-4f ? 1.0f - 0.5f * kd
+                                               : -std::expm1(-kd) / kd;
+        }
+        return values;
+    }();
+    return table;
+}
+
+/// Build the tone curve once for a renderer configuration, not once per frame.
+void build_tone_lookup(
+    std::array<f32, ShadingLookup::kToneEntries>& tone, f32 exposure, bool gamma) {
+    for (u32 i = 0; i < ShadingLookup::kToneEntries; ++i) {
+        Vec3 linear(static_cast<f32>(i) / ShadingLookup::kToneScale);
+        linear *= exposure;
+        linear = tonemap_aces(linear);
+        tone[i] = gamma ? srgb_encode(linear.x) : linear.x;
+    }
+}
+
+/// Fills lighting and fog tables for this frame. Tone mapping is cached by Impl.
+void build_shading_lookup(
+    ShadingContext& ctx,
+    const std::array<f32, ShadingLookup::kToneEntries>& tone) {
     ShadingLookup& lookup = ctx.lookup;
     for (u32 i = 0; i < ShadingLookup::kSunEntries; ++i) {
         const f32 t = static_cast<f32>(i) / static_cast<f32>(ShadingLookup::kSunEntries - 1);
@@ -202,6 +257,11 @@ void build_shading_lookup(ShadingContext& ctx) {
     }
     lookup.fog_enabled = ctx.fog_density > 0.0f;
     lookup.fog_step = 1.0f / ShadingLookup::kFogMaxDepth;
+    lookup.height_fog_weight = &height_fog_weight_table();
+    lookup.height_fog_weight_step =
+        static_cast<f32>(ShadingLookup::kHeightFogWeightEntries - 1) /
+        (ShadingLookup::kHeightFogMaxKd - ShadingLookup::kHeightFogMinKd);
+    lookup.tone = &tone;
     // The eye-height term of the height-fog integral, constant for the frame; the
     // fragment side (exp(-k*dy)) is still evaluated per pixel.
     lookup.fog_scale = ctx.fog_density;
@@ -218,17 +278,6 @@ void build_shading_lookup(ShadingContext& ctx) {
         lookup.fog[i] = 1.0f - std::exp(-depth);
     }
     lookup.tone_step = ShadingLookup::kToneScale;
-    for (u32 i = 0; i < ShadingLookup::kToneEntries; ++i) {
-        Vec3 linear(static_cast<f32>(i) / ShadingLookup::kToneScale);
-        linear *= ctx.exposure;
-        linear = tonemap_aces(linear);
-        // Unclamped on purpose. The old per-pixel path clamped to [0,1] before
-        // encoding because that is what a displayed colour has to be, but the
-        // framebuffer is read back by tests and overlays that compare channels
-        // (a zero-lit red face is still redder than a blue one). The clamp happens
-        // once when the pixel is packed.
-        lookup.tone[i] = ctx.gamma ? srgb_encode(linear.x) : linear.x;
-    }
 }
 
 /// Final colour for one fragment. Kept for callers that only have a position and
@@ -396,6 +445,7 @@ struct SoftwareRenderer::Impl {
     /// allocates nothing while running.
     std::vector<f32> shadow_scratch;
     std::vector<f32> shadow_scratch_b;
+    std::array<f32, ShadingLookup::kToneEntries> tone_lookup{};
     RenderStats stats;
     std::vector<DebugLine> debug_lines;
 
@@ -530,6 +580,7 @@ bool SoftwareRenderer::initialize(const RenderSettings& settings, std::string* e
         return false;
     }
     impl_->settings = settings;
+    build_tone_lookup(impl_->tone_lookup, settings.exposure, settings.gamma_correct);
     const u32 scale = std::max(1u, settings.supersample);
     impl_->framebuffer.resize(settings.width * scale, settings.height * scale);
     impl_->resolved = Framebuffer{};
@@ -634,10 +685,8 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
     ctx.fog_extinction = std::clamp(fog.extinction, 0.0f, 1.0f);
     ctx.fog_height_falloff = fog.height_falloff;
     ctx.fog_reference_height = fog.reference_height;
-    ctx.exposure = impl_->settings.exposure;
-    ctx.gamma = impl_->settings.gamma_correct;
     ctx.camera_position = camera.position;
-    build_shading_lookup(ctx);
+    build_shading_lookup(ctx, state.tone_lookup);
 
     Frustum frustum;
     frustum.extract(matrices.view_projection);
