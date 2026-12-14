@@ -55,8 +55,11 @@ TEST_CASE("SCM active-domain candidate enumeration is bounded and allocation-fre
     REQUIRE(coords.size() == 6);
     REQUIRE((coords.front() == std::pair<std::int32_t, std::int32_t>{-1, 2}));
     REQUIRE((coords.back() == std::pair<std::int32_t, std::int32_t>{1, 3}));
-    ScmSoilGrid::for_each_candidate(2, 1, 0, 1,
-        [&](std::int32_t, std::int32_t) { FAIL("invalid bounds must not enumerate"); });
+    std::size_t invalid_bounds_calls = 0;
+    volatile std::int32_t invalid_min_x = 2;
+    ScmSoilGrid::for_each_candidate(invalid_min_x, 1, 0, 1,
+        [&](std::int32_t, std::int32_t) { ++invalid_bounds_calls; });
+    REQUIRE(invalid_bounds_calls == 0);
 }
 
 
