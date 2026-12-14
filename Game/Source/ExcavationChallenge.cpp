@@ -1113,7 +1113,8 @@ void binding_row(const char* label, SDL_Scancode& binding, RebindAction action,
 
 bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& options_tab,
                  PlayerSettings& settings, RuntimeAudio& audio, SDL_Window* window,
-                 SDL_Renderer* renderer, std::unique_ptr<Challenge>& challenge,
+                 SDL_Renderer* renderer, bool& vsync_active,
+                 std::unique_ptr<Challenge>& challenge,
                  RebindAction& pending_rebind, bool& running,
                  float& camera_yaw, float camera_pitch) {
     bool save_settings = false;
@@ -1215,7 +1216,12 @@ bool draw_app_ui(AppScreen& screen, OptionsReturn& options_return, OptionsTab& o
                     save_settings = true;
                 }
                 if (ImGui::Checkbox("Vertical sync", &settings.vsync)) {
-                    SDL_SetRenderVSync(renderer, settings.vsync ? 1 : 0);
+                    if (settings.vsync) {
+                        vsync_active = SDL_SetRenderVSync(renderer, 1);
+                    } else {
+                        SDL_SetRenderVSync(renderer, 0);
+                        vsync_active = false;
+                    }
                     save_settings = true;
                 }
             } else if (options_tab == OptionsTab::Audio) {
@@ -1638,7 +1644,9 @@ int main(int argc, char** argv) {
         SDL_Quit();
         return 1;
     }
-    SDL_SetRenderVSync(renderer, settings.vsync ? 1 : 0);
+    const bool vsync_active =
+        settings.vsync && SDL_SetRenderVSync(renderer, 1);
+    if (!settings.vsync) SDL_SetRenderVSync(renderer, 0);
     if (settings.fullscreen) SDL_SetWindowFullscreen(window, true);
 
     // The scene is rendered at `render_width x render_height` and stretched over the
@@ -1856,8 +1864,8 @@ int main(int argc, char** argv) {
         }
 
         settings_changed |= draw_app_ui(screen, options_return, options_tab, settings, audio,
-                                        window, renderer, challenge, pending_rebind, running,
-                                        camera_yaw, camera_pitch);
+                                        window, renderer, vsync_active, challenge,
+                                        pending_rebind, running, camera_yaw, camera_pitch);
         if (settings_changed) save_player_settings(settings_path, settings);
         audio.set_gains(settings.master_volume, settings.music_volume, settings.effects_volume);
 
@@ -1873,7 +1881,7 @@ int main(int argc, char** argv) {
         // VSync already blocks until presentation. An additional millisecond
         // sleep after it adds avoidable frame latency; retain the yield only
         // when presentation is not synchronized.
-        if (!settings.vsync) SDL_Delay(1);
+        if (!vsync_active) SDL_Delay(1);
         frame_pacing.record(performance_milliseconds(frame_start,
                                                      SDL_GetPerformanceCounter()));
     }
