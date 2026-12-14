@@ -2365,12 +2365,6 @@ int main(int argc, char** argv) {
         if (settings_changed) save_player_settings(settings_path, settings);
         audio.set_gains(settings.master_volume, settings.music_volume, settings.effects_volume);
 
-        const bool should_capture_mouse = screen == AppScreen::Playing;
-        if (should_capture_mouse != mouse_captured) {
-            SDL_SetWindowRelativeMouseMode(window, should_capture_mouse);
-            mouse_captured = should_capture_mouse;
-        }
-
         const bool should_capture_mouse =
             screen == AppScreen::Playing && !frame_pacing.overlay_visible;
         if (should_capture_mouse != mouse_captured) {
