@@ -41,10 +41,8 @@ enum class RebindAction { None, Forward, Backward, Left, Right, Interact, Scoop,
 
 enum class OptionsReturn { MainMenu, Paused };
 
-/// Internal scene resolution. The software renderer draws into this and SDL blits
-/// it to the window, so it is the ceiling on visible detail no matter how large
-/// the window is. 1280x720 is the target for this phase; `--render-timing`
-/// reports what it costs.
+/// Native screenshot/reference resolution. Interactive gameplay uses the lower
+/// performance target below and upscales it to the window.
 constexpr int kRenderWidth = 1280;
 constexpr int kRenderHeight = 720;
 constexpr int kPerformanceRenderWidth = 400;
@@ -58,10 +56,8 @@ struct PlayerSettings {
     float effects_volume = 0.75f;
     int width = 1280;
     int height = 720;
-    /// Internal scene resolution. The software renderer draws into this and SDL
-    /// blits the result to the window, so it is the ceiling on visible detail no
-    /// matter how large the window is. 1280x720 is the target; the lower preset is
-    /// for weak CPUs, because this renderer is purely pixel bound.
+    /// Interactive internal target, upscaled by SDL to the window. Increase these
+    /// values in settings.json for a sharper image; the CPU rasterizer is pixel-bound.
     int render_width = kPerformanceRenderWidth;
     int render_height = kPerformanceRenderHeight;
     bool scaled_render = true;
