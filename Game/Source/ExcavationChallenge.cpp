@@ -1069,6 +1069,10 @@ struct FramePacingStats {
         std::printf("samples=%zu\n", count);
         std::printf("total_frames_since_reset=%llu\n",
                     static_cast<unsigned long long>(total_frames));
+        std::printf("capture_elapsed_seconds=%.2f\n",
+                    static_cast<double>(capture_elapsed_seconds));
+        std::printf("average_fps=%.2f\n",
+                    cached_average_ms > 0.0f ? 1000.0 / cached_average_ms : 0.0);
         std::printf("terrain_chunks=%zu\n", challenge.terrain.chunk_count());
         std::printf("terrain_dirty_chunks=");
         usize dirty_chunks = 0;
@@ -1117,6 +1121,9 @@ struct FramePacingStats {
         print_metric("software_renderer", [](const auto& s) { return s.render_ms; });
         print_metric("rasterization", [](const auto& s) { return s.raster_ms; });
         print_metric("renderer_culling", [](const auto& s) { return s.cull_ms; });
+        print_metric("renderer_other_shadow", [](const auto& s) {
+            return std::max(0.0f, s.render_ms - s.raster_ms - s.cull_ms);
+        });
         print_metric("texture_upload", [](const auto& s) { return s.texture_upload_ms; });
         print_metric("texture_blit", [](const auto& s) { return s.texture_blit_ms; });
         print_metric("imgui_and_ui", [](const auto& s) { return s.ui_ms; });
@@ -1464,8 +1471,8 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     hud->AddText(ImVec2(30.0f, 125.0f), muted, status);
 
     const char* controls = challenge.in_vehicle()
-        ? "W/S DRIVE  |  A/D STEER  |  SPACE DIG  |  Q DUMP  |  C CAMERA  |  E EXIT"
-        : "W/A/S/D MOVE  |  E ENTER CRAWLER  |  C CAMERA  |  ESC PAUSE";
+        ? "W/S DRIVE  |  A/D STEER  |  SPACE DIG  |  Q DUMP  |  C CAMERA  |  E EXIT  |  F3 DIAG"
+        : "W/A/S/D MOVE  |  E ENTER CRAWLER  |  C CAMERA  |  ESC PAUSE  |  F3 DIAG";
     hud->AddText(ImVec2(30.0f, 147.0f), white, controls);
 
     const f32 other_render_time_ms = std::max(
@@ -2399,8 +2406,13 @@ int main(int argc, char** argv) {
             frame_pacing.capture_elapsed_seconds += frame_sample.frame_ms * 0.001f;
             if (frame_pacing.capture_elapsed_seconds >= frame_pacing.capture_duration_seconds) {
                 frame_pacing.capture_active = false;
-                frame_pacing.print_report(*challenge, renderer, settings, vsync_active,
-                                          "timed_capture_complete");
+                if (challenge != nullptr) {
+                    frame_pacing.print_report(*challenge, renderer, settings, vsync_active,
+                                              "timed_capture_complete");
+                } else {
+                    std::printf("[AETHER_DIAG] capture cancelled: gameplay session ended\n");
+                    std::fflush(stdout);
+                }
             }
         }
     }
