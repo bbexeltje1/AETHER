@@ -894,10 +894,16 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
         : "W/A/S/D MOVE  |  E ENTER CRAWLER  |  C CAMERA  |  ESC PAUSE";
     hud->AddText(ImVec2(30.0f, 147.0f), white, controls);
 
-    char performance[112];
+    const f32 other_render_time_ms = std::max(
+        0.0f, frame_result.stats.total_time_ms - frame_result.stats.raster_time_ms -
+                 frame_result.stats.cull_time_ms);
+    char performance[160];
     std::snprintf(performance, sizeof(performance),
-        "RENDER %.1f ms  |  WATER %.1f m3  |  ARM I/K  J/L  U/O  Z/X",
+        "RENDER %.1f | RASTER %.1f | CULL %.1f | OTHER %.1f ms | WATER %.1f m3 | ARM I/K J/L U/O Z/X",
         static_cast<double>(frame_result.stats.total_time_ms),
+        static_cast<double>(frame_result.stats.raster_time_ms),
+        static_cast<double>(frame_result.stats.cull_time_ms),
+        static_cast<double>(other_render_time_ms),
         static_cast<double>(challenge.water_volume));
     hud->AddText(ImVec2(30.0f, 168.0f), muted, performance);
 }
