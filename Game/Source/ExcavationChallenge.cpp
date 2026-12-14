@@ -1644,8 +1644,7 @@ int main(int argc, char** argv) {
         SDL_Quit();
         return 1;
     }
-    const bool vsync_active =
-        settings.vsync && SDL_SetRenderVSync(renderer, 1);
+    bool vsync_active = settings.vsync && SDL_SetRenderVSync(renderer, 1);
     if (!settings.vsync) SDL_SetRenderVSync(renderer, 0);
     if (settings.fullscreen) SDL_SetWindowFullscreen(window, true);
 
