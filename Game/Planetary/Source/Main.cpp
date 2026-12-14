@@ -9,6 +9,10 @@
 #include <Aether/World/PlanetLander.h>
 #include <Aether/World/PlanetSurfaceContact.h>
 
+#include "WalkMode.h"
+
+#include <SDL3/SDL.h>
+
 #include "imgui.h"
 
 #include <algorithm>
@@ -47,6 +51,9 @@ using aether::world::PlanetTerrainBiomeSample;
 using aether::world::PlanetTerrainBiomeSettings;
 using aether::world::PlanetTerrainBiomeSystem;
 using aether::world::PlanetTerrainSettings;
+using aether::game::WalkBody;
+using aether::game::WalkCameraMode;
+using aether::game::WalkMode;
 
 constexpr ObjectId kStarId = 1;
 constexpr ObjectId kPlanetId = 2;
@@ -340,6 +347,31 @@ int main() {
     bool have_previous_bodies = false;
     bool paused = false;
 
+    // Walk mode. `walk` owns the player, the Jolt bubble and the surface camera
+    // while it is active; the ship's pose is stashed so leaving puts the camera back
+    // exactly where it was flown to.
+    WalkMode walk;
+    WalkBody walk_bodies[2];
+    walk_bodies[0].id = kPlanetId;
+    walk_bodies[0].name = "Terra";
+    walk_bodies[0].biome = planet_biome_system;
+    walk_bodies[0].radius_m = planet.radius_m;
+    walk_bodies[0].relief_m = planet.relief_m;
+    walk_bodies[0].surface_gravity_m_s2 = 9.81;
+    walk_bodies[1].id = kMoonId;
+    walk_bodies[1].name = "Luna";
+    walk_bodies[1].biome = moon_biome_system;
+    walk_bodies[1].radius_m = moon.radius_m;
+    walk_bodies[1].relief_m = moon.relief_m;
+    // Luna is airless, so a jump there hangs; its real surface gravity is what
+    // makes the walk read as lunar rather than as a dark Terra.
+    walk_bodies[1].surface_gravity_m_s2 = 1.62;
+    // A walking player needs terrain right at their feet, and the flying camera's
+    // budget does not provide it: a level-18 tile viewed from 1.7 m up is metres
+    // across. These are applied only while walking.
+    constexpr std::uint8_t kWalkMaxLevel = 22;
+    constexpr std::size_t kWalkMaxPatches = 220;
+
     // Simulation time is accumulated rather than computed as
     // (wall clock since start) * time_scale. Scaling the total elapsed time means
     // moving the time-scale slider retroactively rewrites the whole simulation
@@ -356,7 +388,7 @@ int main() {
         [&celestial, &planet_runtime, &moon_runtime, &moon, &planet_biome_system,
          &moon_biome_system, &planet_atmosphere, &moon_atmosphere,
          &previous_body_states, &camera_anchor_body, &have_previous_bodies,
-         &time_scale, &paused, &simulation_time, &last_frame_time](
+         &time_scale, &paused, &simulation_time, &last_frame_time, &walk, &walk_bodies](
             const aether::render::VulkanFrameStats& stats,
             const aether::render::VulkanCameraState& camera,
             aether::render::VulkanTerrainScene& frame_terrain) {
@@ -423,7 +455,15 @@ int main() {
             }
 
             const DVec3 forward_world = camera_forward_world(frame_terrain.camera);
-            const DVec3 up_world = camera_up_world(forward_world);
+            // While walking, up is the surface normal the camera is holding, not a
+            // world-Y-derived guess. Culling uses this to decide which patches can be
+            // on screen, so it has to match the view matrix.
+            const DVec3 up_world =
+                walk.active()
+                    ? glm::normalize(DVec3(frame_terrain.camera.up_world[0],
+                                            frame_terrain.camera.up_world[1],
+                                            frame_terrain.camera.up_world[2]))
+                    : camera_up_world(forward_world);
 
             // Sample the biome directly under the camera for the developer HUD.
             // Address the *nearest* body: using the planet's transform and recipe
@@ -481,10 +521,124 @@ int main() {
                     return true;
                 };
 
+            // Keep each walkable body's live transform in step with the celestial
+            // tree: Terra both spins and orbits, so a body-local up direction is only
+            // meaningful together with the orientation it was taken in.
+            for (WalkBody& body : walk_bodies) {
+                const auto state = celestial.state(body.id, simulation_time);
+                if (!state) continue;
+                body.position_world_m = state->position_m;
+                body.orientation = state->orientation;
+                body.radius_m = state->radius_m;
+                body.relief_m = state->relief_m;
+            }
+
+            // -- mode switching -------------------------------------------------
+            // `disembark` puts the player on the surface directly below the ship and
+            // stashes the ship's pose; `board_ship` hands the camera back to the
+            // flight controller exactly where it left off.
+            auto disembark = [&](const WalkBody& target_body) {
+                aether::game::ShipParkingSpot parking;
+                parking.position_world_m = camera_world;
+                parking.yaw_radians = camera.yaw_radians;
+                parking.pitch_radians = camera.pitch_radians;
+                parking.body_id = target_body.id;
+                // The landing point is the surface under the ship, so this works from
+                // orbit as well as from a hover.
+                const DVec3 body_local = glm::conjugate(target_body.orientation) *
+                                         (camera_world - target_body.position_world_m);
+                aether::world::PlanetWalkerRigSettings settings;
+                settings.walker.jump_height_m = 0.9;
+                walk.begin(target_body, body_local, parking, settings);
+            };
+            auto board_ship = [&]() {
+                const aether::game::ShipParkingSpot parking = walk.parking();
+                walk.end();
+                if (!parking.valid) return;
+                frame_terrain.camera.position_world_m = {
+                    parking.position_world_m.x, parking.position_world_m.y,
+                    parking.position_world_m.z};
+                frame_terrain.camera.yaw_radians = parking.yaw_radians;
+                frame_terrain.camera.pitch_radians = parking.pitch_radians;
+                frame_terrain.camera.up_world = {0.0, 1.0, 0.0};
+                frame_terrain.override_camera = true;
+            };
+
+            // Mode keys. Handled once per press, and only when ImGui is not using the
+            // keyboard, so typing in a widget never teleports the player.
+            if (!ImGui::GetIO().WantCaptureKeyboard) {
+                if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+                    if (walk.active()) {
+                        board_ship();
+                    } else {
+                        // Disembark at whichever body the ship is nearest, so the key
+                        // does the obvious thing whether you are over Terra or Luna.
+                        const aether::f64 planet_distance =
+                            glm::length(camera_world - walk_bodies[0].position_world_m) -
+                            walk_bodies[0].radius_m;
+                        const aether::f64 moon_distance =
+                            glm::length(camera_world - walk_bodies[1].position_world_m) -
+                            walk_bodies[1].radius_m;
+                        disembark(planet_distance <= moon_distance ? walk_bodies[0]
+                                                                  : walk_bodies[1]);
+                    }
+                }
+                if (walk.active() && ImGui::IsKeyPressed(ImGuiKey_V, false)) {
+                    walk.toggle_camera_mode();
+                }
+                if (walk.active() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                    board_ship();
+                }
+            }
+
+            // ---------------------------------------------------------------
+            // Walk mode
+            // ---------------------------------------------------------------
+            if (walk.active()) {
+                const bool* keys = SDL_GetKeyboardState(nullptr);
+                const bool capturing = ImGui::GetIO().WantCaptureKeyboard;
+                aether::f64 forward_input = 0.0;
+                aether::f64 right_input = 0.0;
+                if (!capturing) {
+                    if (keys[SDL_SCANCODE_W]) forward_input += 1.0;
+                    if (keys[SDL_SCANCODE_S]) forward_input -= 1.0;
+                    if (keys[SDL_SCANCODE_D]) right_input += 1.0;
+                    if (keys[SDL_SCANCODE_A]) right_input -= 1.0;
+                }
+                const bool sprint = !capturing &&
+                                    (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]);
+                const bool jump = !capturing && keys[SDL_SCANCODE_SPACE];
+
+                // The look direction is body-local, which is the space the walker
+                // projects onto the surface. It matches the yaw/pitch convention the
+                // renderer uses, so the camera and the walk agree.
+                const DVec3 look_local(std::sin(walk.yaw()) * std::cos(walk.pitch()),
+                                        std::sin(walk.pitch()),
+                                        -std::cos(walk.yaw()) * std::cos(walk.pitch()));
+                walk.update(look_local, forward_input, right_input, real_delta, jump, sprint);
+
+                const auto pose = walk.update_camera(real_delta);
+                if (pose.valid) {
+                    // The capsule collision field decides where the player is, so the
+                    // engine's analytic surface clamp must not also push the camera.
+                    frame_terrain.camera = walk.to_camera_state(pose);
+                    frame_terrain.override_camera = true;
+                    frame_terrain.app_owns_camera = true;
+                    frame_terrain.clamp_to_surface = false;
+                    camera_world = DVec3(frame_terrain.camera.position_world_m[0],
+                                         frame_terrain.camera.position_world_m[1],
+                                         frame_terrain.camera.position_world_m[2]);
+                }
+            }
+
             std::size_t selected_total = 0;
             for (auto* runtime : {planet_runtime.get(), moon_runtime.get()}) {
                 const auto body_state = celestial.state(runtime->id, simulation_time);
                 if (!body_state) continue;
+                // While walking, only the body underfoot is streamed. Streaming the
+                // moon at level 22 as well would spend the patch budget on tiles
+                // hundreds of thousands of kilometres away.
+                if (walk.active() && runtime->id != walk.body().id) continue;
 
                 const DVec3 relative_world = camera_world - body_state->position_m;
                 const DQuat inverse_orientation = glm::conjugate(body_state->orientation);
@@ -494,8 +648,13 @@ int main() {
                 lod_view.vertical_fov_radians = 55.0 * kPi / 180.0;
                 lod_view.viewport_height_px = 1080;
                 lod_view.target_error_px = 2.0;
-                lod_view.max_level = 18;
-                lod_view.max_patches = runtime->id == kPlanetId ? 160 : 64;
+                // Standing on the surface needs far finer tiles than flying at four
+                // planetary radii does, so the budget is widened while walking and
+                // restored the moment you board the ship again.
+                lod_view.max_level = walk.active() ? kWalkMaxLevel : 18;
+                lod_view.max_patches = walk.active()
+                                           ? kWalkMaxPatches
+                                           : (runtime->id == kPlanetId ? 160 : 64);
                 lod_view.camera_forward = inverse_orientation * forward_world;
                 lod_view.camera_up = inverse_orientation * up_world;
                 lod_view.aspect_ratio = 16.0 / 9.0;
@@ -541,7 +700,7 @@ int main() {
             const double altitude =
                 glm::length(camera_world - planet_state->position_m) - planet_state->radius_m;
 
-            ImGui::SetNextWindowSize(ImVec2(520, 430), ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowSize(ImVec2(520, 470), ImGuiCond_FirstUseEver);
             ImGui::Begin("AETHER | Planetary Systems");
             ImGui::Text("SDL3 + Vulkan | analytic celestial tree");
             ImGui::Separator();
@@ -556,6 +715,22 @@ int main() {
             if (time_scale <= 0.0f && !paused) {
                 ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f),
                                    "Time scale is zero: the simulation clock will not advance.");
+            }
+            ImGui::Separator();
+            if (walk.active()) {
+                ImGui::Text("Mode: %s  |  %s", "WALKING", walk.body().name.c_str());
+                ImGui::Text("Camera: %s  (V to toggle)", walk.camera_mode() ==
+                        WalkCameraMode::FirstPerson ? "first person" : "third person");
+                ImGui::Text("Altitude: %.1f m  |  speed %.1f m/s  |  %s",
+                            walk.rig().altitude_m(), glm::length(walk.rig().velocity_body_m_s()),
+                            walk.rig().grounded() ? "grounded" : "airborne");
+                if (ImGui::Button("Board ship (F or Esc)")) board_ship();
+            } else {
+                ImGui::Text("Mode: SHIP (free flight)");
+                if (ImGui::Button("Land and walk on Terra (F)")) disembark(walk_bodies[0]);
+                ImGui::SameLine();
+                if (ImGui::Button("...on Luna")) disembark(walk_bodies[1]);
+                ImGui::TextDisabled("F disembarks at the nearest body, V toggles the view.");
             }
             ImGui::Text("Planet: %s, radius %.0f km, relief %.1f km",
                         "Terra", planet_state->radius_m / 1000.0,

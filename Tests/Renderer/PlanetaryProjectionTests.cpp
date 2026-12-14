@@ -308,3 +308,95 @@ TEST_CASE("Terrain triangles are front-facing under the pipeline's wound convent
     // facing. One surviving triangle out of 128 is the wireframe bug.
     REQUIRE(front_facing == patch.indices.size() / 3);
 }
+
+// ---------------------------------------------------------------------------
+// View orientation from an explicit up vector
+// ---------------------------------------------------------------------------
+// Walking on a planet forces this: up is radial, so it cannot be world +Y. The
+// renderer builds its rotation-only view matrix from (forward, up), and the whole
+// surface look is wrong if that basis is left-handed, mirrored, or collapses when
+// the player looks straight up. These are the properties the sky shader's ray
+// reconstruction and the terrain vertices both depend on.
+
+namespace {
+
+// Transforms a world direction into view space, which is what the rasterizer sees.
+glm::vec3 to_view(const glm::mat4& rotation, const glm::vec3& direction) {
+    return glm::vec3(rotation * glm::vec4(direction, 0.0f));
+}
+
+} // namespace
+
+TEST_CASE("View rotation from a basis is right-handed and looks down -Z",
+          "[renderer][winding][camera]") {
+    // Looking along -Z with world +Y up is the identity case.
+    const glm::mat4 identity =
+        aether::render::make_view_rotation_from_basis(glm::vec3(0, 0, -1), glm::vec3(0, 1, 0));
+    REQUIRE(to_view(identity, glm::vec3(0, 0, -1)).z == Approx(-1.0f).margin(1e-6f));
+    REQUIRE(to_view(identity, glm::vec3(1, 0, 0)).x == Approx(1.0f).margin(1e-6f));
+    REQUIRE(to_view(identity, glm::vec3(0, 1, 0)).y == Approx(1.0f).margin(1e-6f));
+
+    // The basis is a rotation: determinant +1, never a mirror. A mirrored view
+    // would silently reverse the winding of every triangle on screen.
+    REQUIRE(glm::determinant(glm::mat3(identity)) == Approx(1.0f).margin(1e-6f));
+}
+
+TEST_CASE("View rotation puts the surface normal on screen up", "[renderer][camera]") {
+    // The critical planetary case. Stand on the +X equator: up is +X, and looking
+    // along +Z. On screen, up must map to +Y (the top of the framebuffer), not to
+    // some rolled direction. This is what a world-Y-up camera gets wrong: it would
+    // put +Y on screen up and roll the horizon 90 degrees.
+    const glm::vec3 up(1, 0, 0);
+    const glm::vec3 forward(0, 0, 1);
+    const glm::mat4 rotation = aether::render::make_view_rotation_from_basis(forward, up);
+
+    const glm::vec3 view_up = to_view(rotation, up);
+    const glm::vec3 view_forward = to_view(rotation, forward);
+    REQUIRE(view_up.y == Approx(1.0f).margin(1e-6f));
+    REQUIRE(std::abs(view_up.x) < 1e-6f);
+    REQUIRE(std::abs(view_up.z) < 1e-6f);
+    REQUIRE(view_forward.z == Approx(-1.0f).margin(1e-6f));
+    REQUIRE(glm::determinant(glm::mat3(rotation)) == Approx(1.0f).margin(1e-6f));
+
+    // The horizon is level: the surface tangent the camera looks along has no
+    // vertical component on screen.
+    const glm::vec3 tangent_right = glm::cross(forward, up);
+    REQUIRE(std::abs(to_view(rotation, glm::normalize(tangent_right)).y) < 1e-6f);
+}
+
+TEST_CASE("View rotation survives looking along up", "[renderer][camera]") {
+    // Straight up or straight down makes cross(forward, up) vanish. The fallback has
+    // to produce a usable basis rather than NaNs, because a player can look at the
+    // sky and a NaN view matrix blanks the frame.
+    for (const glm::vec3& forward : {glm::vec3(0, 1, 0), glm::vec3(0, -1, 0)}) {
+        const glm::mat4 rotation =
+            aether::render::make_view_rotation_from_basis(forward, glm::vec3(0, 1, 0));
+        const glm::mat3 basis(rotation);
+        REQUIRE(std::isfinite(basis[0][0]));
+        REQUIRE(std::isfinite(basis[1][1]));
+        REQUIRE(glm::determinant(basis) == Approx(1.0f).margin(1e-5f));
+        // Still an orthonormal frame.
+        const glm::vec3 right(basis[0][0], basis[1][0], basis[2][0]);
+        const glm::vec3 view_up(basis[0][1], basis[1][1], basis[2][1]);
+        REQUIRE(glm::length(right) == Approx(1.0f).margin(1e-5f));
+        REQUIRE(glm::length(view_up) == Approx(1.0f).margin(1e-5f));
+        REQUIRE(std::abs(glm::dot(right, view_up)) < 1e-5f);
+    }
+}
+
+TEST_CASE("View rotation tolerates a non-perpendicular up", "[renderer][camera]") {
+    // Callers pass a surface normal that is approximately, not exactly,
+    // perpendicular to the look direction: pitch tilts the look away from the local
+    // horizon. The up must be orthogonalised, not used raw, or the view shears.
+    const glm::vec3 up(1, 0, 0);
+    const glm::vec3 forward = glm::normalize(glm::vec3(0.3f, 0.25f, 1.0f));
+    const glm::mat4 rotation = aether::render::make_view_rotation_from_basis(forward, up);
+    const glm::mat3 basis(rotation);
+    const glm::vec3 right(basis[0][0], basis[1][0], basis[2][0]);
+    const glm::vec3 view_up(basis[0][1], basis[1][1], basis[2][1]);
+    const glm::vec3 view_back(basis[0][2], basis[1][2], basis[2][2]);
+    REQUIRE(std::abs(glm::dot(right, view_up)) < 1e-5f);
+    REQUIRE(std::abs(glm::dot(right, view_back)) < 1e-5f);
+    REQUIRE(std::abs(glm::dot(view_up, view_back)) < 1e-5f);
+    REQUIRE(glm::length(view_up) == Approx(1.0f).margin(1e-5f));
+}

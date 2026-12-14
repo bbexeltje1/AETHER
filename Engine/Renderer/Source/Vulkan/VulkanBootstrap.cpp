@@ -122,6 +122,12 @@ static glm::vec3 g_TerrainSunColor{1.0f, 0.96f, 0.9f};
 static float g_TerrainSunIntensity = 3.0f;
 static VkPipeline g_SkyPipeline = VK_NULL_HANDLE;
 static VkPipelineLayout g_SkyPipelineLayout = VK_NULL_HANDLE;
+/// True when the app drives the camera itself (walk mode, a vehicle, a scripted
+/// path) and the free-fly camera must not also move it. Without this the two
+/// controllers add up: the walker would be pushed by collision and then shoved
+/// sideways again by the fly camera every frame.
+static bool g_AppOwnsCamera = false;
+
 static aether::render::VulkanCameraState g_CameraState;
 // Surface-clearance policy from the last scene, applied after input movement.
 static bool g_ClampToSurface = false;
@@ -800,6 +806,7 @@ static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& sce
 
     g_TerrainCameraDistanceM = scene.camera_distance_m;
     g_CameraState = scene.camera;
+    g_AppOwnsCamera = scene.app_owns_camera;
     g_TerrainPlanetRadiusM = scene.planet_radius_m;
     g_TerrainReliefM = std::max(scene.relief_m, 1.0f);
     // Publish the initial body transforms before the first input update; the
@@ -1012,9 +1019,21 @@ static glm::mat4 BuildPlanetaryViewProjection(uint32_t width, uint32_t height)
     projection_settings.height = height;
     projection_settings.surface_altitude_m = altitude;
     projection_settings.far_extent_m = static_cast<float>(far_extent);
+    // View orientation. The yaw/pitch convention hard-codes world +Y as up, which is
+    // fine for a flying camera and wrong for a walking one, where up is the radial
+    // surface normal. The camera state carries that normal explicitly.
+    const float cp = std::cos(g_CameraState.pitch_radians);
+    const glm::vec3 camera_forward(
+        static_cast<float>(std::sin(g_CameraState.yaw_radians) * cp),
+        static_cast<float>(std::sin(g_CameraState.pitch_radians)),
+        static_cast<float>(-std::cos(g_CameraState.yaw_radians) * cp));
+    const glm::vec3 camera_up(static_cast<float>(g_CameraState.up_world[0]),
+                              static_cast<float>(g_CameraState.up_world[1]),
+                              static_cast<float>(g_CameraState.up_world[2]));
+    const glm::vec3 safe_up = glm::length2(camera_up) > 1e-12f ? camera_up
+                                                               : glm::vec3(0.0f, 1.0f, 0.0f);
     return aether::render::make_planetary_projection(projection_settings) *
-           aether::render::make_pitch_yaw_view_rotation(g_CameraState.yaw_radians,
-                                                        g_CameraState.pitch_radians);
+           aether::render::make_view_rotation_from_basis(camera_forward, safe_up);
 }
 
 static void RenderTerrain(VkCommandBuffer command_buffer, uint32_t width, uint32_t height)
@@ -1362,6 +1381,7 @@ static void FramePresent(ImGui_ImplVulkanH_Window* wd)
 
 static void UpdatePlanetCamera(double delta_seconds) {
     if (delta_seconds <= 0.0) return;
+    if (g_AppOwnsCamera) return;
     const bool* keys = SDL_GetKeyboardState(nullptr);
     const float cp = std::cos(g_CameraState.pitch_radians);
     const glm::vec3 forward = glm::normalize(glm::vec3(std::sin(g_CameraState.yaw_radians) * cp,
@@ -1645,6 +1665,8 @@ int aether::render::run_vulkan_window(
             static_cast<double>(SDL_GetPerformanceFrequency());
         last_counter = current_counter;
         if (!ImGui::GetIO().WantCaptureKeyboard) UpdatePlanetCamera(delta_seconds);
+        // The app picks its own camera controller (free flight or walking) each
+        // frame; this only decides whether the engine's fly camera runs.
 
         // [If using SDL_MAIN_USE_CALLBACKS: all code below would likely be your SDL_AppIterate() function]
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)

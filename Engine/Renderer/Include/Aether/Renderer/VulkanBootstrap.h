@@ -65,6 +65,15 @@ struct VulkanCameraState {
     std::array<double, 3> position_world_m{};
     float yaw_radians = 0.0f;
     float pitch_radians = 0.0f;
+    /// Unit up vector for the view matrix. Defaults to world +Y, which is what a
+    /// flying camera over a planet's north pole sees anyway.
+    ///
+    /// A shell mode does not set this, because on the surface of a planet `up` is
+    /// radial and rotates as the player walks: hard-coding world +Y rolls the
+    /// horizon by up to 90 degrees and pitches the view into the ground on the far
+    /// side of the body. Walk mode sets it to the local surface normal, and the
+    /// renderer builds its view matrix from this instead of from yaw/pitch alone.
+    std::array<double, 3> up_world{0.0, 1.0, 0.0};
 };
 
 struct VulkanTerrainScene {
@@ -82,6 +91,11 @@ struct VulkanTerrainScene {
     /// state after the game callback. Used by body-anchored cameras; leave false
     /// for input-driven cameras that the engine already owns.
     bool override_camera = false;
+    /// When true, the app drives the camera and the engine's free-fly WASD/QE
+    /// controller is disabled for the frame. Set this whenever the app applies its
+    /// own movement, or both controllers act on the same camera and the two
+    /// velocities add.
+    bool app_owns_camera = false;
     float camera_distance_m = 0.0f;
     float planet_radius_m = 0.0f;
     float relief_m = 0.0f;

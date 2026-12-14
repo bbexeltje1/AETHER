@@ -70,6 +70,37 @@ inline glm::mat4 make_pitch_yaw_view_rotation(float yaw_radians, float pitch_rad
     return rotation;
 }
 
+/// Rotation-only view matrix for a camera with an explicit up vector.
+///
+/// The yaw/pitch variant above hard-codes world +Y as up, which is correct for a
+/// flying camera but wrong on a planet surface: there, up is radial and changes as
+/// the player walks, so on the far side of the body the horizon would be rolled 90
+/// degrees. This takes the camera's own basis instead. `forward` and `up` are
+/// orthogonalised here, so a caller may pass a surface normal that is not exactly
+/// perpendicular to the look direction.
+inline glm::mat4 make_view_rotation_from_basis(const glm::vec3& forward,
+                                              const glm::vec3& up) {
+    glm::vec3 f = forward;
+    const float f_length = glm::length(f);
+    if (!(f_length > 1e-12f)) f = glm::vec3(0.0f, 0.0f, -1.0f);
+    else f /= f_length;
+    glm::vec3 right = glm::cross(f, up);
+    if (glm::length2(right) < 1e-12f) {
+        // Looking straight along up: any perpendicular will do, but it must be
+        // chosen deterministically so the frame does not spin.
+        const glm::vec3 fallback = std::abs(f.y) < 0.9f ? glm::vec3(0.0f, 1.0f, 0.0f)
+                                                        : glm::vec3(1.0f, 0.0f, 0.0f);
+        right = glm::cross(f, fallback);
+    }
+    right = glm::normalize(right);
+    const glm::vec3 true_up = glm::normalize(glm::cross(right, f));
+    glm::mat4 rotation(1.0f);
+    rotation[0][0] = right.x; rotation[1][0] = right.y; rotation[2][0] = right.z;
+    rotation[0][1] = true_up.x; rotation[1][1] = true_up.y; rotation[2][1] = true_up.z;
+    rotation[0][2] = -f.x; rotation[1][2] = -f.y; rotation[2][2] = -f.z;
+    return rotation;
+}
+
 /// NDC depth of a point `distance_m` straight ahead of the camera. Returns 1.0
 /// for points at or beyond the far plane, matching what the rasterizer would
 /// clamp to.

@@ -56,6 +56,19 @@ drift apart.
 | `W` / `A` / `S` / `D` | move |
 | `Q` / `E` | descend / ascend |
 | `Shift` | boost speed |
+| `F` | land and walk on the body you are nearest, or board the ship again |
+| `V` | swap first / third person while walking |
+| `Esc` | board the ship |
+
+These are the ship's controls. While walking, the same `W`/`A`/`S`/`D` move the
+character instead, `Shift` sprints, and `Space` jumps. The engine's free-fly camera
+is switched off in that mode (`app_owns_camera`), because otherwise both controllers
+would move the camera at once and the two velocities would add.
+
+Walking streams the terrain far more finely than flying does (level 22 rather than
+18, up to 220 patches on the body underfoot), so the ground has detail at your feet
+rather than the metres-across tiles a level-18 budget gives from 1.7 m up. Only the
+body you are standing on is streamed while walking.
 
 The HUD window (`AETHER | Planetary Systems`) shows frame timing, the biome under
 the camera, the lander's descent state, atmospheric density and dynamic pressure,

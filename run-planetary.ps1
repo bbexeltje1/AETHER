@@ -137,7 +137,8 @@ if (-not $app) {
 
 Write-Host ""
 Write-Host "[run] $($app.FullName)" -ForegroundColor Cyan
-Write-Host "      Hold right mouse to look, W/A/S/D to move, Q/E down/up, Shift to boost."
+Write-Host "      Ship : hold right mouse to look, W/A/S/D to fly, Q/E down/up, Shift to boost."
+Write-Host "      Walk : F to land and walk, V to swap first/third person, F or Esc to board."
 Write-Host "      Close the window to return here."
 Write-Host ""
 & $app.FullName

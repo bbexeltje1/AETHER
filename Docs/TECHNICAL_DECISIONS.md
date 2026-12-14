@@ -1030,3 +1030,48 @@ has no walker, no bubble and no ship mode. Separate from this ADR, its simulatio
 clock was found to be non-monotonic and is now accumulated per frame rather than
 computed as `elapsed * time_scale`, which had let the time-scale slider rewrite
 history and rewind to zero.
+
+## ADR-0040 — Walk mode owns the camera, and the renderer accepts a surface up
+
+**Decision.** `Game/Planetary/Source/WalkMode.h` is a mode, not a camera effect. It
+takes over the camera completely while the player is on the surface, and the engine's
+free-fly controller is switched off for that frame.
+
+**Three things had to change in the renderer, and none of them were optional.**
+
+1. **The view matrix hard-coded world up.** `make_pitch_yaw_view_rotation` derived
+   `right = cross(forward, (0,1,0))`, which is correct for a flying camera and wrong
+   on a surface, where up is radial. On the +X equator it rolls the horizon 90
+   degrees; on the far side of the planet it pitches the view into the ground. There
+   is now `make_view_rotation_from_basis(forward, up)`, the camera state carries
+   `up_world`, and walk mode sets it from the surface normal.
+2. **Two controllers would have added.** The engine's `UpdatePlanetCamera` moves the
+   camera whenever `W` is held. With a walker also applying movement, both act on the
+   same camera and the velocities sum: the player would slide at roughly double speed
+   and could not be stopped by collision. `app_owns_camera` disables the fly
+   controller, and walk mode also turns off the engine's analytic surface clamp, since
+   capsule collision with the real heightfield is strictly better than an analytic
+   push-out.
+3. **Walking needs a finer LOD budget than flying.** A level-18 tile viewed from 1.7 m
+   is metres across, so the ground at your feet has no detail. Walk mode raises the
+   cap to level 22 with 220 patches, streams only the body underfoot, and restores the
+   flight budget on boarding.
+
+**Why the walker gets a `PlanetTerrain` built from the biome settings.** The rig
+samples a `PlanetTerrain`, while the app draws from a `PlanetTerrainBiomeSystem`. They
+share the height function, so the collider and the drawn mesh agree; walk mode
+reconstructs the terrain settings from `biome->settings()` rather than keeping a
+second hand-written copy that could drift.
+
+**Tested.** `[camera]` in the Renderer suite asserts that the basis is right-handed
+(determinant +1, because a mirrored basis silently reverses every triangle's winding),
+that a surface normal maps to screen up with a level horizon on the +X equator, that
+looking straight along up produces a usable frame rather than NaNs, and that a
+non-perpendicular up is orthogonalised instead of shearing the view.
+
+**Not verified.** The Vulkan application cannot be built or run in this environment:
+there is no Vulkan SDK and no root to install one, and `volk`/`imgui_impl_vulkan` are
+fetched only by the `AETHER_BUILD_PLANETARY_APP` target. `Main.cpp`, `WalkMode.h` and
+`VulkanBootstrap.h` are compile-checked with `-fsyntax-only`, and the view-matrix
+mathematics is unit-tested, but **no frame of this has been rendered on a GPU**. The
+first run on real hardware is still the verification.
