@@ -985,7 +985,7 @@ struct FramePacingStats {
         capture_active = true;
         if (label != nullptr && label[0] != '\0') {
             std::snprintf(capture_label, sizeof(capture_label), "%s", label);
-        } else {
+        } else if (capture_label[0] == '\0') {
             std::snprintf(capture_label, sizeof(capture_label), "%s", "manual");
         }
     }
