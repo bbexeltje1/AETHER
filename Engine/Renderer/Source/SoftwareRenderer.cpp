@@ -98,7 +98,7 @@ struct ShadingLookup {
     /// the table spans. Beyond it fog is effectively opaque anyway.
     static constexpr u32 kFogDepthEntries = 2048;
     static constexpr f32 kFogMaxDepth = 12.0f;
-    std::array<f32, kFogDepthEntries> fog{};
+    const std::array<f32, kFogDepthEntries>* fog = nullptr;
     /// Height-fog integral weight, keyed by k * (fragment_y - eye_y).
     /// The normal gameplay range fits inside this table; outliers use the exact
     /// expression rather than sacrificing correctness.
@@ -197,8 +197,9 @@ struct ShadingContext {
             const usize fog_i = std::min(static_cast<usize>(fog_t),
                                          static_cast<usize>(ShadingLookup::kFogDepthEntries - 2));
             const f32 fog_f = fog_t - static_cast<f32>(fog_i);
+            const auto& fog_table = *lookup.fog;
             const f32 fog_amount =
-                lookup.fog[fog_i] + (lookup.fog[fog_i + 1] - lookup.fog[fog_i]) * fog_f;
+                fog_table[fog_i] + (fog_table[fog_i + 1] - fog_table[fog_i]) * fog_f;
             color = glm::mix(color, fog_color, fog_amount);
         }
         // Linear interpolation between entries. The tone curve is steep in the
@@ -215,6 +216,22 @@ struct ShadingContext {
         return Vec3(encode(color.x), encode(color.y), encode(color.z));
     }
 };
+
+/// Fog opacity is a fixed function of optical depth, so build it only once.
+const std::array<f32, ShadingLookup::kFogDepthEntries>& fog_depth_table() {
+    static const std::array<f32, ShadingLookup::kFogDepthEntries> table = [] {
+        std::array<f32, ShadingLookup::kFogDepthEntries> values{};
+        for (u32 i = 0; i < ShadingLookup::kFogDepthEntries; ++i) {
+            const f32 depth =
+                static_cast<f32>(i) /
+                static_cast<f32>(ShadingLookup::kFogDepthEntries - 1) *
+                ShadingLookup::kFogMaxDepth;
+            values[i] = 1.0f - std::exp(-depth);
+        }
+        return values;
+    }();
+    return table;
+}
 
 /// Height-fog weight is independent of the frame and is initialized once.
 const std::array<f32, ShadingLookup::kHeightFogWeightEntries>& height_fog_weight_table() {
@@ -257,6 +274,7 @@ void build_shading_lookup(
     }
     lookup.fog_enabled = ctx.fog_density > 0.0f;
     lookup.fog_step = 1.0f / ShadingLookup::kFogMaxDepth;
+    lookup.fog = &fog_depth_table();
     lookup.height_fog_weight = &height_fog_weight_table();
     lookup.height_fog_weight_step =
         static_cast<f32>(ShadingLookup::kHeightFogWeightEntries - 1) /
@@ -270,12 +288,6 @@ void build_shading_lookup(
         lookup.fog_scale =
             ctx.fog_density * std::exp(-lookup.fog_height_k *
                                        (ctx.camera_position.y - ctx.fog_reference_height));
-    }
-    for (u32 i = 0; i < ShadingLookup::kFogDepthEntries; ++i) {
-        const f32 depth =
-            static_cast<f32>(i) / static_cast<f32>(ShadingLookup::kFogDepthEntries - 1) *
-            ShadingLookup::kFogMaxDepth;
-        lookup.fog[i] = 1.0f - std::exp(-depth);
     }
     lookup.tone_step = ShadingLookup::kToneScale;
 }
@@ -660,6 +672,7 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
     Framebuffer& target = state.framebuffer;
     if (target.empty()) return;
 
+    const Clock total_clock;
     state.stats = RenderStats{};
     state.depth.clear();
 
@@ -692,7 +705,6 @@ void SoftwareRenderer::render(const CameraParams& camera, const std::vector<Rend
     frustum.extract(matrices.view_projection);
 
     Clock cull_clock;
-    const Clock total_clock;
     // Culling pass: reject whole items before touching their triangles.
     std::vector<const RenderItem*> visible;
     visible.reserve(items.size());
