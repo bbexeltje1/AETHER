@@ -38,7 +38,7 @@ runners as well as locally. See `RENDERING.md`.
 | `AetherTests_Game` | 165 | electrical network rules, weather and time of day, terrain generation/deformation/materials/persistence, outpost layout and validation, outpost wiring, prop mesh generation, mesh sharing, power-state tinting, a real frame render |
 | `AetherTests_Renderer` | 60 | framebuffer and depth buffer, planetary projection depth convention, Vulkan vertex layout, per-body surface sampler contract, PNG round trip and corrupt input, device lifecycle, frustum and back-face culling, depth order, lighting response, fog and extinction, sky gradient, sRGB conversions, debug lines/AABBs, scene rendering, determinism, perf timing, supersample resolve and output size, view orientation from an explicit up vector (right-handed, level horizon on a sphere, degenerate look-along-up), yaw/pitch <-> direction round trip |
 
-Totals: **543 cases, 297 565 assertions**, well under a second on 2 cores. Every suite passes on this branch, including `AetherTests_Game`. The crawler steering case that failed from base commit `e3b0a34` is fixed: the controller was feeding a reduced throttle for a pivot turn and mapping positive steering onto Jolt's left track, so D turned the machine left. See ADR-0032.
+Totals: **543 cases, 297 567 assertions**, well under a second on 2 cores. Every suite passes on this branch, including `AetherTests_Game`. The crawler steering case that failed from base commit `e3b0a34` is fixed: the controller was feeding a reduced throttle for a pivot turn and mapping positive steering onto Jolt's left track, so D turned the machine left. See ADR-0032.
 
 ## What "a real test" means here
 
@@ -95,6 +95,7 @@ Recorded because they show what the tests are for:
 | Boarding the ship dropped you a fly-step away from where it was parked | walking through the frame order | the fly controller skips the frame the app hands a pose back |
 | Camera aimed ~66° wrong on a spinning planet | yaw/pitch round-trip test | body-local direction is rotated to world before angles are taken |
 | The view matrix rolled the horizon 90° on a planet surface | `[camera]` view-basis tests | up comes from the surface normal, not world +Y |
+| A double-precision round trip failed on MSVC at 4.3e-5 but passed on GCC | one-ULP perturbation sweep | `sin(kPi*0.5)` is not bit-identical across libms; the threshold asserted compiler agreement, not correctness |
 | A heightfield frame cast to a quaternion returned a 90° rotation | walker rig orientation check | the surface frame is left-handed; the collider lives in an unrotated bubble world |
 | The character fell through the ground but still "walked" 4.4 m/s | walker rig step test | collider was 130 m low (min altitude subtracted twice); the test now asserts `grounded()` and constant altitude |
 | The whole scene rendered far brighter than authored; dark ochre 0.42 came out at 0.68 | colour-pipeline check after rendering the outpost | sRGB decoded once at the shade boundary |

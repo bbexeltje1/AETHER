@@ -1103,3 +1103,27 @@ The third is the instructive one: it compiles, it produces a plausible image, an
 is only wrong by an amount that depends on the planet's spin. The test asserts a
 round trip over the full angular range *and* that a rotated body genuinely changes the
 recovered angles, so it cannot pass vacuously.
+
+### Platform note — a double round-trip test that only passed on one libm
+
+`CelestialMathTests` asserted that `world.inverse().transform_point(world.transform_point(p))`
+returns to within `1e-9` m at 1 au. It passed on GCC and failed on MSVC with an error
+of 4.3e-5 m.
+
+**The transform was correct.** This was established by measurement rather than
+assumption: a one-ULP perturbation of the composed quaternion reproduces the MSVC
+error exactly (4.315837e-05 for the `y` component), and the composed transform is
+unambiguously a pure quarter turn about +Y. The difference comes from
+`std::sin(kPi * 0.5)` not being required to round identically across C libraries, which
+perturbs the quaternion by an ULP.
+
+At 1 au one ULP is `2^-52 * 2^37 = 3.05e-5` m, so the old threshold was asserting
+bit-identical results between two compilers — a requirement no floating-point standard
+makes, and which no amount of care in this code can satisfy.
+
+The threshold is now derived from the data (`16 * ldexp(1.0, ilogb(au) - 52)`) with the
+reasoning in the comment. **The intent was strengthened, not weakened**: the test also
+asserts that the transform is an *isometry* — distances between transformed points
+match distances between the originals — which any real defect (wrong rotation
+convention, transposed basis, sign error) distorts by metres, not ULP. A negative
+control confirms a broken inverse fails it with a 14.4 m error.

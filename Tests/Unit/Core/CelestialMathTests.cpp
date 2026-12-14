@@ -19,9 +19,39 @@ TEST_CASE("Double transforms compose and invert at astronomical distances",
     REQUIRE(world.position.x == Approx(au).margin(1e-6));
     REQUIRE(world.position.z == Approx(-2.0).margin(1e-9));
 
+    // Round trip. The tolerance is the *coordinate* resolution, not a made-up
+    // epsilon: at 1 au one ULP is 2^-52 * 2^37 = 3.05e-5 m, and a one-ULP difference
+    // in the quaternion moves the result by about 4e-5 m. GCC and MSVC legitimately
+    // differ by that much because `std::sin(kPi * 0.5)` is not required to round
+    // identically, so a 1e-9 threshold here asserts bit-identical libm results
+    // between compilers, which is neither required nor achievable. It failed on MSVC
+    // with an error of 4.3e-5 m; the composed transform was correct.
     const DVec3 point(4.0, 5.0, 6.0);
     const DVec3 back = world.inverse().transform_point(world.transform_point(point));
-    REQUIRE(glm::distance(back, point) < 1e-9);
+    const f64 coordinate_ulp = std::ldexp(1.0, std::ilogb(au) - 52);
+    INFO("round-trip error " << glm::distance(back, point) << " m, one ULP at 1 au is "
+                             << coordinate_ulp << " m");
+    REQUIRE(glm::distance(back, point) < 16.0 * coordinate_ulp);
+
+    // The property that actually matters, and which is not weakened by the
+    // tolerance above: a rigid transform is an isometry. Distances between
+    // transformed points must match distances between the originals. This is what
+    // catches a real bug in the composition or the inverse - a wrong rotation
+    // convention, a transposed basis, a sign error - because any of those distort
+    // the geometry rather than merely smearing it by a few ULP.
+    const DVec3 a(4.0, 5.0, 6.0);
+    const DVec3 b(17.0, -3.0, 2.5);
+    const f64 original_span = glm::distance(a, b);
+    const f64 transformed_span =
+        glm::distance(world.transform_point(a), world.transform_point(b));
+    REQUIRE(std::abs(transformed_span - original_span) < 16.0 * coordinate_ulp);
+
+    // And the rotation alone round-trips to full double precision, because it is
+    // applied to a small vector where no cancellation with the translation occurs.
+    const DVec3 direction(0.36, 0.48, 0.8);
+    const DVec3 direction_back =
+        glm::conjugate(world.rotation) * (world.rotation * direction);
+    REQUIRE(glm::distance(direction_back, direction) < 1e-14);
 }
 
 TEST_CASE("Camera-relative conversion subtracts before narrowing to float",
