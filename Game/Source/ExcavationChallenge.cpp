@@ -1063,6 +1063,10 @@ struct FramePacingStats {
 #endif
         std::printf("logical_cpu_cores=%d\n", SDL_GetNumLogicalCPUCores());
         std::printf("cpu_cache_line_bytes=%d\n", SDL_GetCPUCacheLineSize());
+        std::printf("cpu_simd_sse2=%d\n", SDL_HasSSE2() ? 1 : 0);
+        std::printf("cpu_simd_avx2=%d\n", SDL_HasAVX2() ? 1 : 0);
+        std::printf("cpu_simd_avx512f=%d\n", SDL_HasAVX512F() ? 1 : 0);
+        std::printf("cpu_simd_neon=%d\n", SDL_HasNEON() ? 1 : 0);
         std::printf("system_ram_mb=%d\n", SDL_GetSystemRAM());
         std::printf("sdl_renderer=%s\n",
                     renderer != nullptr && SDL_GetRendererName(renderer) != nullptr
