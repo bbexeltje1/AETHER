@@ -25,10 +25,15 @@
 #include <Aether/World/PlanetTerrainBiomeSystem.h>
 #include <Aether/World/PlanetWalker.h>
 #include <Aether/World/PlanetWalkerCamera.h>
+#include <Aether/World/ChunkKey.h>
+#include <Aether/World/PlanetLodSelector.h>
 #include <Aether/World/PlanetWalkerRig.h>
 
 #include <algorithm>
+#include <vector>
+#include <array>
 #include <cmath>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -88,6 +93,7 @@ public:
         terrain_settings.seed = body.biome->settings().seed;
         terrain_settings.base_frequency = body.biome->settings().continental_frequency;
         terrain_.emplace(terrain_settings);
+        terrain_ptr_ = &*terrain_;
         if (!terrain_->valid()) return false;
 
         const DVec3 up = surface_direction_body / direction_length;
@@ -120,11 +126,14 @@ public:
         rig_.release();
         world_.reset();
         terrain_.reset();
+        terrain_ptr_ = nullptr;
         active_ = false;
         parking_.valid = false;
     }
 
     bool active() const { return active_; }
+    /// The terrain this rig samples, for LOD selection.
+    const world::PlanetTerrain* terrain() const { return terrain_ptr_; }
     const ShipParkingSpot& parking() const { return parking_; }
     const WalkBody& body() const { return body_; }
     world::PlanetWalkerRig& rig() { return rig_; }
@@ -148,6 +157,80 @@ public:
         const f64 steps = std::max(1.0, std::ceil(delta_seconds / 0.016));
         for (f64 i = 0.0; i < steps; ++i) world_->step();
         return true;
+    }
+
+    /// LOD view for the body underfoot, tuned for standing on it.
+    ///
+    /// Two corrections over the flight view, both of which matter more than they look:
+    ///
+    /// * **Horizon margin.** Horizon culling tests a patch's *centre* against the
+    ///   horizon. On Terra at eye height the horizon is 4.7 km away, so terrain 386 m
+    ///   behind you is culled - yet its peaks are still hundreds of metres tall and 2 km
+    ///   away, and rise well into view. With the flight margin (0.03 rad) that leaves a
+    ///   band of missing ground around the skyline. The margin here is the angle a
+    ///   relief budget's worth of height subtends at the horizon, which is the honest
+    ///   figure rather than a guessed constant.
+    /// * **Far clip.** The renderer clips at the far plane, so a patch that is culled
+    ///   must be entirely beyond it. `horizon + 2*relief` guarantees that: a patch
+    ///   further than the horizon plus a mountain's height cannot be visible over the
+    ///   terrain in between.
+    world::PlanetLodView lod_view(const DVec3& forward_body, f64 aspect_ratio,
+                                  std::size_t budget) const {
+        world::PlanetLodView view;
+        view.camera_relative_to_planet_m = rig_.feet_body_m();
+        view.vertical_fov_radians = 60.0 * kPi / 180.0;
+        view.viewport_height_px = 1080;
+        view.target_error_px = 2.0;
+        view.max_level = kWalkMaxLevel;
+        view.max_patches = budget;
+        view.camera_forward = forward_body;
+        view.camera_up = rig_.up();
+        view.aspect_ratio = aspect_ratio;
+        view.frustum_culling = true;
+        view.horizon_culling = true;
+        const f64 altitude = std::max(0.5, rig_.altitude_m());
+        const f64 horizon = std::sqrt(2.0 * rig_.radius_m() * altitude);
+        view.horizon_margin_rad =
+            std::atan2(body_.relief_m * 2.0, std::max(1000.0, horizon));
+        (void)horizon;
+        return view;
+    }
+
+    /// Distance beyond which nothing on this body can be visible from the surface.
+    f64 far_clip_m() const {
+        const f64 altitude = std::max(0.5, rig_.altitude_m());
+        const f64 horizon = std::sqrt(2.0 * rig_.radius_m() * altitude);
+        return horizon + 2.0 * body_.relief_m + 1000.0;
+    }
+
+    /// Patches around the player, plus the budgeted view for everything else.
+    ///
+    /// A single budgeted selection cannot do this, and raising the budget does not
+    /// help: at ground level every patch's projected error collapses to the same value
+    /// (the distance floor in the selector's error term), so the budget spreads evenly
+    /// across the whole face and the ground within metres of the player ends up as a
+    /// continent-sized tile. Measured at 420 patches: the finest tile underfoot was
+    /// 42 km across.
+    ///
+    /// So refinement is aimed. `select_towards_point` descends only the branch of the
+    /// quadtree that contains the player, which costs about 120 patches and guarantees a
+    /// sub-3 m tile at their feet; the remaining budget then covers the rest of the
+    /// visible surface at whatever resolution it can afford.
+    static constexpr std::uint8_t kWalkNearLevel = 22;
+    static constexpr std::size_t kWalkFarPatches = 300;
+    static constexpr std::uint8_t kWalkMaxLevel = 22;
+
+    /// Keys to stream while walking: the near chain merged with the distant cover.
+    std::vector<world::ChunkKey> select_patches(const DVec3& forward_body, f64 aspect_ratio) const {
+        std::set<world::ChunkKey> merged;
+        const auto near_chain = world::select_towards_point(
+            body_.id, terrain_ptr_->settings(), rig_.feet_body_m(), kWalkNearLevel);
+        merged.insert(near_chain.begin(), near_chain.end());
+        const auto far_view = lod_view(forward_body, aspect_ratio, kWalkFarPatches);
+        const auto far_cover =
+            world::PlanetLodSelector::select(body_.id, terrain_ptr_->settings(), far_view);
+        merged.insert(far_cover.begin(), far_cover.end());
+        return std::vector<world::ChunkKey>(merged.begin(), merged.end());
     }
 
     /// Recomputes the camera pose in body-local space.
@@ -205,6 +288,7 @@ private:
     WalkBody body_{};
     ShipParkingSpot parking_{};
     std::optional<world::PlanetTerrain> terrain_;
+    const world::PlanetTerrain* terrain_ptr_ = nullptr;
     std::unique_ptr<PhysicsWorld> world_;
     world::PlanetWalkerRig rig_;
     world::PlanetWalkerRigSettings rig_settings_{};

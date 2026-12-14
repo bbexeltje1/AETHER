@@ -1127,3 +1127,61 @@ asserts that the transform is an *isometry* — distances between transformed po
 match distances between the originals — which any real defect (wrong rotation
 convention, transposed basis, sign error) distorts by metres, not ULP. A negative
 control confirms a broken inverse fails it with a 14.4 m error.
+
+## ADR-0041 — Reversed-Z depth, a horizon far plane, and LOD aimed at the player
+
+Reported after the first run on hardware: "I don't actually see the 3D terrain, it's
+very buggy and not good looking." Three independent defects, each measured rather than
+guessed.
+
+**1. The depth buffer was spent on the wrong end of the world.**
+The projection spanned a near plane of 0.1 m to a far plane of 25 484 000 m, with a
+`VK_FORMAT_D32_SFLOAT` buffer. Depth resolution goes as `d^2 / (near * 2^24)`, so at
+1 km it was 0.6 m and at 4 km it was 9.5 m - terrain z-fought and tore, which is what
+"buggy" looked like.
+
+Two changes, both required:
+
+* **Reversed-Z.** The near plane maps to 1.0 and the far plane to 0.0, with
+  `VK_COMPARE_OP_GREATER_OR_EQUAL` and a clear to 0. Measured resolution at 1 km:
+  **0.0001 m instead of 0.596 m.** This is not a micro-optimisation; it is the
+  difference between a depth buffer that can sort a landscape and one that cannot.
+* **The far plane serves the terrain, not the solar system.** For a ground camera it
+  is now the horizon - `sqrt(2Rh)`, 4.7 km at eye height on Terra. Applied only below
+  5 km altitude, because an orbital camera genuinely has to see the whole body
+  (thousands of km) and a horizon far plane would clip it away entirely. The orbital
+  case still needs reversed-Z for its own range, which is why both changes belong
+  together.
+
+The patch draw loop now culls against the same value the projection clips at, so a
+patch is never skipped inside the frustum or clipped without being skipped - a mismatch
+there is the difference between a solid horizon and a hole in it.
+
+**2. Refinement never reached the ground.**
+The selector spends patches by projected error. At ground level that error collapses to
+one value for every patch, because `nearest_distance` bottoms out at its 1 m floor, so
+the budget spread itself evenly across the whole cube face: measured at 420 patches
+standing at eye height, 125 were level 10 or coarser (a level-10 patch is over 500 km
+across) and the finest tile under the player was **42 km**. The terrain was drawn and
+had no detail on it, which is exactly what "I don't see the 3D terrain" looks like.
+
+Raising the budget does not help - the refinement has to be *aimed*. `select_towards_point`
+descends only the branch of the quadtree containing the player, which costs about 120
+patches and guarantees a level-22 tile (2.6 m across) at their feet; the remaining
+budget covers the rest of the visible surface.
+
+An attempt to fix this by making the error metric relief-aware was **reverted**: its
+first form grew without bound and claimed a 1.6e10 m error on a planet with 6 km of
+relief. The corrected, clamped form is kept because it is physically sensible, but it is
+not what fixed the symptom, and saying otherwise would be a nicer story than the truth.
+
+**3. Horizon culling removed ground the player can see.**
+Culling tests a patch's *centre* against the horizon. On Terra at eye height the horizon
+is 4.7 km away, so terrain 386 m behind the player was culled while its peaks - hundreds
+of metres tall, 2 km away - were plainly in view. Walk mode now uses a margin equal to
+the angle the relief budget subtends at the horizon, and a far clip of
+`horizon + 2*relief` so nothing culled can still be visible.
+
+**Not verified:** none of this has been seen on a GPU. It is unit-tested (reversed-Z
+round trip, horizon far plane, aimed refinement convergence) and compile-checked, but
+the first look on real hardware is still the verdict.

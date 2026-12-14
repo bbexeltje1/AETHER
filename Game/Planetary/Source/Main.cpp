@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <set>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -366,11 +367,8 @@ int main() {
     // Luna is airless, so a jump there hangs; its real surface gravity is what
     // makes the walk read as lunar rather than as a dark Terra.
     walk_bodies[1].surface_gravity_m_s2 = 1.62;
-    // A walking player needs terrain right at their feet, and the flying camera's
-    // budget does not provide it: a level-18 tile viewed from 1.7 m up is metres
-    // across. These are applied only while walking.
-    constexpr std::uint8_t kWalkMaxLevel = 22;
-    constexpr std::size_t kWalkMaxPatches = 220;
+    // The walking LOD budget and its two-ring split live in `WalkMode`, next to the
+    // reason for them.
 
     // Simulation time is accumulated rather than computed as
     // (wall clock since start) * time_scale. Scaling the total elapsed time means
@@ -625,6 +623,9 @@ int main() {
                     frame_terrain.override_camera = true;
                     frame_terrain.app_owns_camera = true;
                     frame_terrain.clamp_to_surface = false;
+                    // Match the projection's far plane to the distance the patch loop
+                    // culls at; a mismatch would clip visible ground into holes.
+                    frame_terrain.camera_far_m = static_cast<float>(walk.far_clip_m());
                     camera_world = DVec3(frame_terrain.camera.position_world_m[0],
                                          frame_terrain.camera.position_world_m[1],
                                          frame_terrain.camera.position_world_m[2]);
@@ -648,13 +649,8 @@ int main() {
                 lod_view.vertical_fov_radians = 55.0 * kPi / 180.0;
                 lod_view.viewport_height_px = 1080;
                 lod_view.target_error_px = 2.0;
-                // Standing on the surface needs far finer tiles than flying at four
-                // planetary radii does, so the budget is widened while walking and
-                // restored the moment you board the ship again.
-                lod_view.max_level = walk.active() ? kWalkMaxLevel : 18;
-                lod_view.max_patches = walk.active()
-                                           ? kWalkMaxPatches
-                                           : (runtime->id == kPlanetId ? 160 : 64);
+                lod_view.max_level = 18;
+                lod_view.max_patches = runtime->id == kPlanetId ? 160 : 64;
                 lod_view.camera_forward = inverse_orientation * forward_world;
                 lod_view.camera_up = inverse_orientation * up_world;
                 lod_view.aspect_ratio = 16.0 / 9.0;
@@ -663,9 +659,20 @@ int main() {
                 lod_view.horizon_margin_rad = 0.03;
                 lod_view.refine_threshold_scale = 1.15;
 
-                const auto selected =
-                    PlanetLodSelector::select(runtime->id, runtime->terrain, lod_view,
-                                              &runtime->lod_state);
+                std::vector<ChunkKey> selected;
+                if (walk.active()) {
+                    // The walker's look direction in the body's own frame: the same
+                    // direction the camera uses, before the body transform is applied.
+                    const DVec3 forward_body = glm::normalize(
+                        glm::conjugate(body_state->orientation) * forward_world);
+                    // Refinement aimed at the player, plus a budgeted cover of the rest.
+                    // See `WalkMode::select_patches`: a flat budget cannot reach the
+                    // ground underfoot because every patch's error is equal there.
+                    selected = walk.select_patches(forward_body, 16.0 / 9.0);
+                } else {
+                    selected = PlanetLodSelector::select(runtime->id, runtime->terrain,
+                                                         lod_view, &runtime->lod_state);
+                }
                 selected_total += selected.size();
                 runtime->cache.update(selected, runtime->streamer);
                 runtime->cache.dispatch(runtime->streamer);

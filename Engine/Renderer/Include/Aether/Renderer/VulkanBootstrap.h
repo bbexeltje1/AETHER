@@ -97,6 +97,12 @@ struct VulkanTerrainScene {
     /// velocities add.
     bool app_owns_camera = false;
     float camera_distance_m = 0.0f;
+    /// Explicit far plane for the projection. When non-zero the app owns it, which
+    /// is what walking needs: the app culls patches past this distance, so the
+    /// projection has to clip at exactly the same place or a culled patch leaves a
+    /// hole where geometry inside the frustum was skipped. Zero keeps the engine's
+    /// own altitude-derived policy.
+    float camera_far_m = 0.0f;
     float planet_radius_m = 0.0f;
     float relief_m = 0.0f;
     /// Body-local camera clearance policy. When set, the engine keeps the camera

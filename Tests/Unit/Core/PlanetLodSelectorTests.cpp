@@ -209,3 +209,74 @@ TEST_CASE("Morph weight rejects invalid input instead of producing garbage",
         DVec3(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0);
     REQUIRE(patch_morph_weight(*key, terrain, bad_camera) == 0.0);
 }
+
+TEST_CASE("Refinement aimed at a point reaches the ground underfoot", "[world][lod]") {
+    // The bug this exists for: a budgeted selection spreads itself evenly and the
+    // terrain within metres of a standing player stays continent-sized. Measured at
+    // 420 patches, the finest tile was 42 km across - the surface was there and had no
+    // detail on it at all.
+    PlanetTerrainSettings terrain;
+    terrain.radius_m = 6'371'000.0;
+    terrain.relief_m = 6'000.0;
+    const DVec3 feet(0.0, 0.0, terrain.radius_m + 1.7);
+
+    const auto chain = aether::world::select_towards_point(1, terrain, feet, 22);
+    REQUIRE_FALSE(chain.empty());
+
+    // The chain contains one leaf per level, plus the face roots: about 6 * levels.
+    std::set<ChunkKey> unique(chain.begin(), chain.end());
+    REQUIRE(unique.size() == chain.size());
+    REQUIRE(chain.size() < 200); // bounded, unlike a budgeted selection at this depth
+
+    int finest = 0;
+    for (const ChunkKey& key : chain) finest = std::max(finest, static_cast<int>(key.level));
+    REQUIRE(finest == 22);
+    // The guarantee that matters: a level-22 patch is about 2.6 m across on Terra, so
+    // there is terrain at metre scale directly under the player.
+    const f64 finest_edge_m =
+        terrain.radius_m * (1.7 / std::ldexp(1.0, finest)) * 0.5 * 2.0;
+    REQUIRE(finest_edge_m < 5.0);
+
+    // And the chain actually points at the player. A root face centre is 90 degrees
+    // away by construction and a level-1 patch is 45 degrees across, so the whole
+    // chain cannot be close; the assertion is that the chain *converges*. Only the
+    // leaves at the requested depth need to contain the player, and each contains the
+    // previous level's region, so the distance must fall sharply as level rises.
+    f64 previous_distance = 1e18;
+    for (int level = 10; level <= 22; ++level) {
+        const ChunkKey* found = nullptr;
+        for (const ChunkKey& key : chain) {
+            if (key.level == static_cast<u8>(level) && key.face == CubeFace::PositiveZ) {
+                found = &key;
+                break;
+            }
+        }
+        INFO("level " << level);
+        REQUIRE(found != nullptr);
+        const f64 tiles = std::ldexp(1.0, level);
+        const f64 u = 2.0 * (static_cast<f64>(found->x) + 0.5) / tiles - 1.0;
+        const f64 v = 2.0 * (static_cast<f64>(found->y) + 0.5) / tiles - 1.0;
+        const DVec3 centre = aether::world::cube_face_direction(found->face, u, v) * terrain.radius_m;
+        const f64 distance = glm::distance(centre, feet);
+        REQUIRE(distance <= previous_distance);
+        previous_distance = distance;
+    }
+    // At the deepest level the patch is metres from the player's feet.
+    REQUIRE(previous_distance < 5.0);
+
+    // Degenerate input is empty, not a crash or an infinite loop.
+    REQUIRE(aether::world::select_towards_point(1, terrain, DVec3(0.0), 22).empty());
+    REQUIRE(aether::world::select_towards_point(aether::kInvalidObjectId, terrain, feet, 22)
+                .empty());
+}
+
+TEST_CASE("Aimed refinement respects its level cap", "[world][lod]") {
+    PlanetTerrainSettings terrain;
+    terrain.radius_m = 6'371'000.0;
+    const DVec3 feet(0.0, 0.0, terrain.radius_m + 1.7);
+    for (const u8 cap : {0, 4, 8, 12}) {
+        const auto chain = aether::world::select_towards_point(1, terrain, feet, cap);
+        REQUIRE_FALSE(chain.empty());
+        for (const ChunkKey& key : chain) REQUIRE(key.level <= cap);
+    }
+}

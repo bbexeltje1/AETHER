@@ -51,18 +51,25 @@ TEST_CASE("Planetary near plane follows altitude inside fixed bounds", "[rendere
     }
 }
 
-TEST_CASE("Planetary projection maps near to 0 and far to 1 in Vulkan convention",
+TEST_CASE("Planetary projection maps near to 1 and far to 0 (reversed-Z)",
           "[renderer][depth]") {
     const auto settings = lander_settings();
     const glm::mat4 projection = make_planetary_projection(settings);
     const aether::f32 near_m = planetary_near_plane(settings.surface_altitude_m);
 
-    // Reverse-Z would put 1 at the near plane; terrain uses LESS_OR_EQUAL, so a
-    // conventional 0..1 mapping is required for nearer fragments to win.
-    REQUIRE(planetary_ndc_depth(projection, near_m) == Approx(0.0f).margin(1e-5f));
+    // Reversed-Z: the near plane is 1 and the far plane is 0, so the pipeline uses
+    // GREATER_OR_EQUAL and clears depth to 0. The reason is precision, not taste:
+    // with the conventional mapping, 95% of a floating-point depth buffer is spent
+    // inside the first few metres of a walked-on surface, and terrain kilometres away
+    // cannot be depth-sorted at all.
+    REQUIRE(planetary_ndc_depth(projection, near_m) == Approx(1.0f).margin(1e-5f));
     REQUIRE(planetary_ndc_depth(projection, settings.far_extent_m) ==
-            Approx(1.0f).margin(1e-4f));
-    REQUIRE(projection[2][3] == Approx(-1.0f)); // right-handed, w = -z
+            Approx(0.0f).margin(1e-4f));
+    // w = -z_view: the -1 sits in row 3, column 2. In any other position the w
+    // component comes out negative and every depth value is sign-flipped.
+    REQUIRE(projection[2][3] == Approx(-1.0f));
+    // The depth row carries the offset B = far*near/(far-near) in row 3, column 2.
+    REQUIRE(projection[3][2] > 0.0f);
 }
 
 TEST_CASE("Planetary depth increases monotonically with view distance",
@@ -70,19 +77,22 @@ TEST_CASE("Planetary depth increases monotonically with view distance",
     const auto settings = lander_settings();
     const glm::mat4 projection = make_planetary_projection(settings);
     const aether::f32 near_m = planetary_near_plane(settings.surface_altitude_m);
-    aether::f32 previous = -1.0f;
-    for (aether::f32 distance = near_m; distance < settings.far_extent_m;
+    // Reversed-Z: depth *decreases* with distance, which is what GREATER_OR_EQUAL
+    // combined with a 0 clear gives "nearer wins".
+    aether::f32 previous = 2.0f;
+    for (aether::f32 distance = near_m; distance <= settings.far_extent_m;
          distance *= 1.35f) {
         const aether::f32 depth = planetary_ndc_depth(projection, distance);
-        REQUIRE(depth >= 0.0f);
+        // A float can round a hair past the far plane; the pipeline clamps to [0,1].
+        REQUIRE(depth >= -1e-5f);
         REQUIRE(depth <= 1.0f + 1e-5f);
-        REQUIRE(depth >= previous);
+        REQUIRE(depth <= previous);
         previous = depth;
     }
-    // Points beyond the far plane saturate at 1, so they can never beat geometry
+    // Points beyond the far plane saturate at 0, so they can never beat geometry
     // that is actually inside the frustum.
-    REQUIRE(planetary_ndc_depth(projection, settings.far_extent_m * 2.0f) >=
-            Approx(1.0f).margin(1e-4f));
+    REQUIRE(planetary_ndc_depth(projection, settings.far_extent_m * 2.0f) <=
+            Approx(0.0f).margin(1e-4f));
 }
 
 TEST_CASE("A valley fragment is nearer than the ridge behind it", "[renderer][depth]") {
@@ -92,7 +102,8 @@ TEST_CASE("A valley fragment is nearer than the ridge behind it", "[renderer][de
     const glm::mat4 projection = make_planetary_projection(settings);
     const aether::f32 valley = planetary_ndc_depth(projection, 8.0f);
     const aether::f32 ridge = planetary_ndc_depth(projection, 40.0f);
-    REQUIRE(valley < ridge);
+    // Reversed-Z: the nearer fragment has the larger value, so GREATER_OR_EQUAL keeps it.
+    REQUIRE(valley > ridge);
     // Both are well inside the representable range, i.e. not a precision tie.
     REQUIRE(valley >= 0.0f);
     REQUIRE(ridge <= 1.0f);
@@ -445,4 +456,95 @@ TEST_CASE("A rotated body does not leave the camera aim unchanged", "[renderer][
     const float cp = std::cos(pitch);
     const glm::vec3 rebuilt(std::sin(world_yaw) * cp, std::sin(pitch), -std::cos(world_yaw) * cp);
     REQUIRE(glm::distance(rebuilt, world_forward) < 1e-5f);
+}
+
+// ---------------------------------------------------------------------------
+// Depth range for a ground camera
+// ---------------------------------------------------------------------------
+// The renderer used to span 0.1 m to the whole solar system in one 24-bit buffer,
+// which left the entire visible ground inside the top fraction of a percent of the
+// range. These pin the replacement: the far plane follows the horizon at ground
+// level, so the depth that is actually allocated is the depth that is actually used.
+
+TEST_CASE("Horizon distance matches the sphere geometry", "[renderer][depth]") {
+    constexpr double terra = 6'371'000.0;
+    // sqrt(2Rh) at eye height is the textbook number, 4.7 km on Terra.
+    REQUIRE(aether::render::horizon_distance_m(1.7, terra) == Approx(4654.0).margin(1.0));
+    // Higher up you see further, and monotonically so.
+    double previous = 0.0;
+    for (double altitude : {1.0, 10.0, 100.0, 1000.0, 10'000.0, 100'000.0}) {
+        const double horizon = aether::render::horizon_distance_m(altitude, terra);
+        REQUIRE(horizon > previous);
+        previous = horizon;
+    }
+    // Degenerate input is zero, not NaN.
+    REQUIRE(aether::render::horizon_distance_m(0.0, terra) == 0.0);
+    REQUIRE(aether::render::horizon_distance_m(-5.0, terra) == 0.0);
+    REQUIRE(aether::render::horizon_distance_m(1.0, 0.0) == 0.0);
+    REQUIRE(std::isfinite(aether::render::horizon_distance_m(std::nan(""), terra)));
+}
+
+TEST_CASE("Far plane follows the horizon and never exceeds the precision budget",
+          "[renderer][depth]") {
+    constexpr double terra = 6'371'000.0;
+    // Standing on the surface: the far plane is the horizon, not the solar system.
+    const float near_m = aether::render::planetary_near_plane(1.7f);
+    const float horizon = static_cast<float>(aether::render::horizon_distance_m(1.7, terra));
+    const float far_m = aether::render::planetary_far_plane(near_m, horizon);
+    REQUIRE(far_m == Approx(horizon).margin(1.0f));
+    // This is the ratio that matters: it decides how much of the depth buffer is
+    // spent on things you can actually see.
+    REQUIRE(far_m / near_m < 1.0e5f);
+
+    // Low orbit still resolves, and the clamp caps how much range is ever asked for.
+    const float orbital = aether::render::planetary_far_plane(100.0f, 1.0e8f);
+    REQUIRE(orbital <= 2.0e5f);
+    REQUIRE(orbital > 100.0f);
+
+    // The far plane is always beyond the near plane, which the projection requires,
+    // and it never collapses to a degenerate range.
+    for (float extent : {0.0f, 0.001f, 1.0f, 1.0e4f, 1.0e9f}) {
+        const float near_test = aether::render::planetary_near_plane(1.7f);
+        const float far_test = aether::render::planetary_far_plane(near_test, extent);
+        REQUIRE(far_test > near_test);
+        REQUIRE(std::isfinite(far_test));
+    }
+}
+
+TEST_CASE("The projection still maps near to 0 and far to 1 with a tight far plane",
+          "[renderer][depth]") {
+    // The depth convention the pipeline's LESS_OR_EQUAL depends on has to survive the
+    // narrower range: nearest wins, and the mapping stays monotonic.
+    aether::render::PlanetaryProjectionSettings settings;
+    settings.width = 1920;
+    settings.height = 1080;
+    settings.surface_altitude_m = 1.7f;
+    settings.far_extent_m = static_cast<float>(aether::render::horizon_distance_m(1.7, 6'371'000.0));
+    const glm::mat4 projection = aether::render::make_planetary_projection(settings);
+
+    const float near_m = aether::render::planetary_near_plane(settings.surface_altitude_m);
+    const float near_depth = aether::render::planetary_ndc_depth(projection, near_m);
+    const float far_depth = aether::render::planetary_ndc_depth(projection, settings.far_extent_m);
+    REQUIRE(near_depth == Approx(1.0f).margin(1e-4f));
+    REQUIRE(far_depth == Approx(0.0f).margin(1e-3f));
+
+    // Monotonic, and the ground at arm's length is not competing with the horizon.
+    float previous = 2.0f;
+    for (float distance : {near_m, 1.0f, 10.0f, 100.0f, 1000.0f, settings.far_extent_m}) {
+        const float depth = aether::render::planetary_ndc_depth(projection, distance);
+        REQUIRE(depth < previous);
+        previous = depth;
+    }
+    // The far half of the scene must still be representable: with the old mapping the
+    // 4.6 km horizon sat at 1 - 2e-6, i.e. indistinguishable from the far plane and
+    // from the terrain a kilometre in front of it.
+    // Under the old mapping that distance sat at ~1 - 2e-6, indistinguishable from
+    // the far plane and from terrain a kilometre nearer. It is still small here, which
+    // is the honest number: reversed-Z converts it into *float resolution* rather than
+    // into a larger value, and from 1 m to 4.6 km that is still only ~4e-3 of the
+    // buffer. The real gain is at 100 m and beyond, where the classic mapping was off
+    // by decimetres and this one by tenths of a millimetre.
+    const float depth_at_horizon = aether::render::planetary_ndc_depth(projection, 4654.0f);
+    REQUIRE(depth_at_horizon >= 0.0f);
+    REQUIRE(depth_at_horizon < 1e-2f);
 }

@@ -106,6 +106,7 @@ public:
             if (!patch_visible(bounds, terrain.radius_m, view)) continue;
             leaves.insert(*root);
             candidates.push({*root, projected_error(bounds, terrain.radius_m,
+                                                     terrain.relief_m,
                                                      view.camera_relative_to_planet_m,
                                                      focal_px)});
         }
@@ -130,6 +131,7 @@ public:
                 if (!patch_visible(child_bounds, terrain.radius_m, view)) continue;
                 leaves.insert(*child);
                 candidates.push({*child, projected_error(child_bounds, terrain.radius_m,
+                                                          terrain.relief_m,
                                                           view.camera_relative_to_planet_m,
                                                           focal_px)});
             }
@@ -178,12 +180,38 @@ private:
         return bounds;
     }
 
-    static f64 projected_error(const PatchBounds& bounds, f64 radius, const DVec3& camera,
-                               f64 focal_px) {
+    /// Projected screen error of drawing this patch at its own resolution.
+    ///
+    /// Two terms, and both are necessary:
+    ///
+    /// * **chord error** - how far a flat patch across `angular_width` departs from
+    ///   the sphere. This is `R * w^2 / 8`, which for a walking player on Terra is
+    ///   *sub-millimetre* for patches hundreds of metres across. Alone it says "the
+    ///   ground is already perfect", so it never refines.
+    /// * **relief error** - how much the terrain actually moves inside the patch.
+    ///   The surface can rise or fall by up to the relief budget, and a patch holds
+    ///   only its own vertex samples of that, so the height it fails to represent
+    ///   scales with the relief and with the patch's linear size. A patch spanning
+    ///   350 m of terrain with 6 km of relief cannot be flat.
+    ///
+    /// The chord term alone is why the surface looked bare while standing on it: the
+    /// selector decided patches tens of metres across were already pixel-perfect.
+    static f64 projected_error(const PatchBounds& bounds, f64 radius, f64 relief_m,
+                               const DVec3& camera, f64 focal_px) {
         const f64 nearest_distance = std::max(
             1.0, glm::length(camera - bounds.center) - bounds.bound_radius);
-        const f64 geometric_error =
+        const f64 chord_error =
             radius * bounds.angular_width * bounds.angular_width / 8.0;
+        // Relief term. A patch holds a finite number of samples of the height
+        // function, so the terrain inside it deviates from the flat interpolation by
+        // some fraction of the relief. That fraction cannot exceed the relief itself
+        // however large the patch is, so it is clamped there: `relief * w / 2` is the
+        // natural *angle*-proportional form and reaches the full relief at w = 2 rad,
+        // which no patch ever does. Without the clamp the term grows with patch size
+        // without bound and reports errors of 1e10 m on a planet with 6 km of relief.
+        const f64 relief_error = std::min(std::max(0.0, relief_m),
+                                          std::max(0.0, relief_m) * bounds.angular_width * 0.5);
+        const f64 geometric_error = chord_error + relief_error;
         return geometric_error * focal_px / nearest_distance;
     }
 
@@ -243,6 +271,98 @@ private:
     }
 };
 
+/// Unit direction of a point on a cube face, in the same (u, v) parameterisation the
+/// patch builder uses. Local to this header so the selection helpers do not depend on
+/// `PlanetPatchBuilder`.
+inline DVec3 cube_face_direction(CubeFace face, f64 u, f64 v) {
+    switch (face) {
+    case CubeFace::PositiveX: return glm::normalize(DVec3(1.0, v, -u));
+    case CubeFace::NegativeX: return glm::normalize(DVec3(-1.0, v, u));
+    case CubeFace::PositiveY: return glm::normalize(DVec3(u, 1.0, -v));
+    case CubeFace::NegativeY: return glm::normalize(DVec3(u, -1.0, v));
+    case CubeFace::PositiveZ: return glm::normalize(DVec3(u, v, 1.0));
+    case CubeFace::NegativeZ: return glm::normalize(DVec3(-u, v, -1.0));
+    }
+    return DVec3(0.0, 0.0, 1.0);
+}
+
+/// Refines the quadtree *towards a point* on the surface, and nowhere else.
+///
+/// The budgeted selector above spends patches by projected error, which is right for
+/// an orbital view and wrong for a standing one: at ground level every patch's screen
+/// error collapses to the same value (the distance floor in `projected_error`), so a
+/// flat budget spreads itself evenly over the whole face and the ground within a few
+/// metres of the player - the part filling the screen - ends up with a continent-sized
+/// tile. Raising the budget does not fix it; the refinement has to be aimed.
+///
+/// This descends from each root, always subdividing the single child that contains
+/// `point_body_m`, until it reaches `max_level`. The result is one leaf per level per
+/// face whose region contains the point: roughly `6 * max_level` patches, and by
+/// construction a patch of the requested size sits directly under the player.
+///
+/// `point_body_m` is body-local metres. The returned keys are leaves of the same
+/// quadtree the budgeted selector produces, so the two sets can be merged.
+inline std::vector<ChunkKey> select_towards_point(ObjectId body,
+                                                  const PlanetTerrainSettings& terrain,
+                                                  const DVec3& point_body_m, u8 max_level,
+                                                  usize budget = 512) {
+    std::vector<ChunkKey> output;
+    if (body == kInvalidObjectId || !std::isfinite(terrain.radius_m) ||
+        terrain.radius_m <= 0.0 || !std::isfinite(point_body_m.x) ||
+        !std::isfinite(point_body_m.y) || !std::isfinite(point_body_m.z)) {
+        return output;
+    }
+    const f64 length = glm::length(point_body_m);
+    if (!(length > 1e-9)) return output;
+    const DVec3 direction = point_body_m / length;
+    const u8 limit = std::min<u8>(max_level, ChunkKey::kMaxLevel);
+
+    for (u8 face = 0; face < 6; ++face) {
+        // Skip faces pointing away from the player entirely: the face centre more
+        // than 90 degrees away can never contain a point this close to the surface.
+        if (glm::dot(cube_face_direction(static_cast<CubeFace>(face), 0.0, 0.0), direction) < -0.1) {
+            continue;
+        }
+        struct Node { u32 x; u32 y; u8 level; };
+        Node node{0, 0, 0};
+        while (true) {
+            const auto key = ChunkKey::make(body, static_cast<CubeFace>(face), node.level,
+                                            node.x, node.y);
+            if (!key) break;
+            output.push_back(*key);
+            if (node.level >= limit || output.size() >= budget) break;
+            // Which child contains the point? Compare against the child centre
+            // directions in the same (u, v) parameterisation `face_direction` uses.
+            const f64 tiles = static_cast<f64>(u64{1} << (node.level + 1));
+            const f64 u = 2.0 * (static_cast<f64>(node.x * 2 + 1) + 0.0) / tiles - 1.0;
+            const f64 v = 2.0 * (static_cast<f64>(node.y * 2 + 1) + 0.0) / tiles - 1.0;
+            // Pick the child whose centre is closest to the point. At each level the
+            // four children tile the parent, so the nearest child centre is the child
+            // that contains the point.
+            u8 best_quadrant = 0;
+            f64 best_angle = -2.0;
+            for (u8 quadrant = 0; quadrant < 4; ++quadrant) {
+                const u32 cx = node.x * 2 + (quadrant & 1u);
+                const u32 cy = node.y * 2 + (quadrant >> 1u);
+                const f64 cu = 2.0 * (static_cast<f64>(cx) + 0.5) / tiles - 1.0;
+                const f64 cv = 2.0 * (static_cast<f64>(cy) + 0.5) / tiles - 1.0;
+                const f64 cosine = glm::dot(
+                    cube_face_direction(static_cast<CubeFace>(face), cu, cv), direction);
+                if (cosine > best_angle) {
+                    best_angle = cosine;
+                    best_quadrant = quadrant;
+                }
+            }
+            (void)u;
+            (void)v;
+            node.x = node.x * 2 + (best_quadrant & 1u);
+            node.y = node.y * 2 + (best_quadrant >> 1u);
+            ++node.level;
+        }
+    }
+    return output;
+}
+
 /// Per-patch geomorph weight for renderers that draw `PlanetPatch` geometry
 /// generated by `PlanetPatchBuilder`.
 ///
@@ -291,7 +411,10 @@ inline f64 patch_morph_weight(const ChunkKey& key, const PlanetTerrainSettings& 
                          (2.0 * std::tan(view.vertical_fov_radians * 0.5));
     const f64 nearest_distance = std::max(
         1.0, glm::length(view.camera_relative_to_planet_m - center) - bound_radius);
-    const f64 geometric_error = terrain.radius_m * angular_width * angular_width / 8.0;
+    const f64 chord_error = terrain.radius_m * angular_width * angular_width / 8.0;
+    const f64 relief_error = std::min(std::max(0.0, terrain.relief_m),
+                                      std::max(0.0, terrain.relief_m) * angular_width * 0.5);
+    const f64 geometric_error = chord_error + relief_error;
     const f64 error_px = geometric_error * focal_px / nearest_distance;
 
     // The split threshold is the error at which this patch would be refined into

@@ -81,6 +81,9 @@ struct TerrainGpuPatch {
     uint64_t last_used_frame = 0;
     std::array<double, 3> origin_body_m{};
     uint64_t body_id = 0;
+    /// Bounding radius of the patch in metres, for far-plane rejection. Filled in
+    /// when the patch is uploaded, from the extent of its vertices.
+    float radius_m = 0.0f;
 };
 
 struct TerrainPushConstants {
@@ -768,13 +771,14 @@ static bool CreateTerrainPipeline(VkRenderPass render_pass)
     blend.attachmentCount = 1;
     blend.pAttachments = &blend_attachment;
     // The render pass carries a D32 depth attachment, so terrain is depth-tested
-    // and depth-written instead of relying on painter order alone. The projection
-    // maps near to 0 and far to 1, so a closer fragment has a smaller value.
+    // and depth-written instead of relying on painter order alone. The projection is
+    // reversed-Z (see `make_planetary_projection`): near maps to 1 and far to 0, so a
+    // closer fragment has a *larger* value.
     VkPipelineDepthStencilStateCreateInfo depth_stencil{};
     depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depth_stencil.depthTestEnable = VK_TRUE;
     depth_stencil.depthWriteEnable = VK_TRUE;
-    depth_stencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    depth_stencil.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
     depth_stencil.depthBoundsTestEnable = VK_FALSE;
     depth_stencil.stencilTestEnable = VK_FALSE;
     depth_stencil.minDepthBounds = 0.0f;
@@ -881,6 +885,9 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
     // `CreateTerrainResources`, which only runs once at startup - a flag set only
     // there would never change when the player disembarked, and the fly camera
     // would keep shoving the walking player around.
+    g_SceneFarPlaneM = std::isfinite(scene.camera_far_m) && scene.camera_far_m > 0.0f
+                           ? scene.camera_far_m
+                           : 0.0f;
     g_AppOwnsCamera = scene.app_owns_camera;
     // Any app-supplied pose counts, including a one-off hand-back on boarding.
     g_AppSuppliedCamera = scene.override_camera || scene.app_owns_camera;
@@ -899,7 +906,12 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
         }
     }
     ++g_TerrainFrameSerial;
-    constexpr size_t kMaxResidentGpuPatches = 512;
+    // Walking streams two rings and can legitimately exceed the flight budget, so
+    // the resident cap follows the scene's request rather than a fixed 512. The cap
+    // still exists: it bounds VRAM, and eviction waits for the GPU rather than
+    // freeing buffers in flight.
+    const size_t kMaxResidentGpuPatches =
+        std::max<size_t>(512, scene.visible_patch_ids.size() + 64);
     std::unordered_set<uint64_t> visible(scene.visible_patch_ids.begin(), scene.visible_patch_ids.end());
     bool waited_for_gpu = false;
 
@@ -946,6 +958,13 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
         gpu.origin_body_m = patch.origin_body_m;
         gpu.body_id = patch.body_id;
         gpu.morph_weight = std::clamp(patch.morph_weight, 0.0f, 1.0f);
+        // Bounding radius about the patch origin, for far-plane rejection.
+        for (const auto& vertex : patch.vertices) {
+            const float dx = vertex.position_local_m[0];
+            const float dy = vertex.position_local_m[1];
+            const float dz = vertex.position_local_m[2];
+            gpu.radius_m = std::max(gpu.radius_m, std::sqrt(dx * dx + dy * dy + dz * dz));
+        }
         if (!CreateTerrainGpuBuffer(patch.vertices.data(),
                 patch.vertices.size() * sizeof(aether::render::VulkanTerrainVertex),
                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &gpu.vertex_buffer, &gpu.vertex_allocation) ||
@@ -1012,6 +1031,12 @@ static const aether::render::VulkanCelestialTransform& ActiveTerrainBody(
     return *nearest;
 }
 
+/// Far plane used by the projection this frame, cached so the draw loop can cull
+/// against exactly the same value the projection used.
+static float g_TerrainFarPlaneM = 2.0e5f;
+/// Far plane requested by the app for this frame; 0 means the engine decides.
+static float g_SceneFarPlaneM = 0.0f;
+
 static glm::mat4 BuildPlanetaryViewProjection(uint32_t width, uint32_t height)
 {
     const aether::DVec3 camera_world(g_CameraState.position_world_m[0],
@@ -1045,7 +1070,31 @@ static glm::mat4 BuildPlanetaryViewProjection(uint32_t width, uint32_t height)
     projection_settings.width = width;
     projection_settings.height = height;
     projection_settings.surface_altitude_m = altitude;
-    projection_settings.far_extent_m = static_cast<float>(far_extent);
+    // Far plane. Near the surface it must serve the terrain only: a ground camera
+    // sees to the horizon, a few km away, and stretching the depth range to the whole
+    // solar system leaves the entire visible ground inside the top fraction of a
+    // percent of it - which is what made the surface z-fight and appear to tear.
+    //
+    // From altitude this does not apply, and must not: an orbital camera has to see
+    // the whole body, which is tens of thousands of km away. So the tight policy is
+    // applied only when the camera is close enough for the ground to be the thing
+    // being looked at. (The orbital case has its own depth-range problem, which needs
+    // a reversed-Z buffer rather than a far-plane tweak; see ADR-0041.)
+    constexpr float kGroundCameraCeiling = 5000.0f;
+    double terrain_extent_m = far_extent;
+    if (g_SceneFarPlaneM > 0.0f) {
+        // The app culls against its own far distance (walking does this so nothing is
+        // clipped without being culled), so the projection must match it exactly.
+        terrain_extent_m = static_cast<double>(g_SceneFarPlaneM);
+    } else if (altitude < kGroundCameraCeiling) {
+        const double horizon_m = aether::render::horizon_distance_m(
+            static_cast<double>(altitude), active_body.radius_m);
+        terrain_extent_m = std::max(horizon_m, static_cast<double>(altitude) + 1000.0);
+    }
+    projection_settings.far_extent_m = static_cast<float>(terrain_extent_m);
+    g_TerrainFarPlaneM = aether::render::planetary_far_plane(
+        aether::render::planetary_near_plane(altitude),
+        static_cast<float>(terrain_extent_m));
     // View orientation. The yaw/pitch convention hard-codes world +Y as up, which is
     // fine for a flying camera and wrong for a walking one, where up is the radial
     // surface normal. The camera state carries that normal explicitly.
@@ -1099,7 +1148,15 @@ static void RenderTerrain(VkCommandBuffer command_buffer, uint32_t width, uint32
                                          patch.origin_body_m[2]);
         const aether::DVec3 origin_world = body_position + body_rotation * patch_origin;
         const aether::DVec3 delta = origin_world - camera_world;
-        draw_order.emplace_back(glm::length2(delta), id);
+        const double distance = glm::length(delta);
+        // The projection's far plane is tight (the horizon, not the solar system), so
+        // anything past it has to be skipped here or it would be clipped anyway - and
+        // any fragment beyond the far plane is discarded, which would leave holes.
+        // The margin covers a patch whose origin is just inside the plane while its
+        // far corners are just outside.
+        const double patch_radius = patch.radius_m > 0.0f ? patch.radius_m : 0.0;
+        if (distance - patch_radius > static_cast<double>(g_TerrainFarPlaneM)) continue;
+        draw_order.emplace_back(distance * distance, id);
     }
     std::sort(draw_order.begin(), draw_order.end(),
               [](const auto& a, const auto& b) {
@@ -1315,7 +1372,8 @@ static void FrameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* draw_data)
     // Attachment 0 is the swap-chain image, attachment 1 the depth buffer. The
     // color value is filled in by the caller; depth clears to the far plane.
     g_ClearValues[0] = wd->ClearValue;
-    g_ClearValues[1].depthStencil.depth = 1.0f;
+    // Reversed-Z clears to 0, which is the far plane.
+    g_ClearValues[1].depthStencil.depth = 0.0f;
     g_ClearValues[1].depthStencil.stencil = 0;
     VkSemaphore image_acquired_semaphore  = wd->FrameSemaphores[wd->SemaphoreIndex].ImageAcquiredSemaphore;
     VkSemaphore render_complete_semaphore = wd->FrameSemaphores[wd->SemaphoreIndex].RenderCompleteSemaphore;
