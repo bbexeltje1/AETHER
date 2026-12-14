@@ -114,11 +114,10 @@ SteeringHint drive_towards(const Vec3& desired_world_direction,
     if (heading_length_squared <= 1e-12f) return hint;
     const Vec3 heading = heading_forward * (1.0f / std::sqrt(heading_length_squared));
 
-    Vec3 right(driver_right.x, 0.0f, driver_right.z);
-    const f32 right_length = glm::length(right);
-    right = right_length <= 1e-6f
-                ? glm::cross(heading, Vec3(0.0f, 1.0f, 0.0f))
-                : right * (1.0f / right_length);
+    // The yaw-error sign below is defined by the right-handed Y-up cross
+    // product. Keep driver_right in the public signature for caller
+    // compatibility with steering_from_move, but it is not needed here.
+    static_cast<void>(driver_right);
 
     const Vec3 planar(desired_world_direction.x, 0.0f, desired_world_direction.z);
     const f32 magnitude = glm::length(planar);
@@ -130,20 +129,18 @@ SteeringHint drive_towards(const Vec3& desired_world_direction,
     }
     const Vec3 direction = planar * (1.0f / magnitude);
 
-    // How far the request is off the nose, measured the way the player reads it:
-    // positive is "towards my right".
+    // How far the request is off the nose, measured along the forward axis.
     const f32 alignment = glm::dot(direction, heading);
-    const f32 sideways = glm::dot(direction, right);
 
     // Steering is the angular error, signed the way the player reads it: positive
     // means "the request is to my right, turn right".
     //
-    // atan2(sideways, alignment) looks natural and is wrong on the exact tie: at a
-    // 90-degree request, floating-point noise decides whether it returns +pi/2 or
-    // -pi/2, and since it is halfway it can pick the far side. The cross product
-    // sign is unambiguous - it names the side the request is on - and its
-    // magnitude falls to zero as the request lines up, which is exactly the
-    // behaviour wanted. Published as cross(direction, heading) against the
+    // atan2(side_component, alignment) looks natural and is wrong on the exact
+    // tie: at a 90-degree request, floating-point noise decides whether it
+    // returns +pi/2 or -pi/2, and since it is halfway it can pick the far side.
+    // The cross product sign is unambiguous - it names the side the request is on
+    // - and its magnitude falls to zero as the request lines up, which is exactly
+    // the behaviour wanted. Published as cross(direction, heading) against the
     // right-handed Y-up basis.
     //
     // Sign check, because this is easy to get backwards and the tests caught it.
