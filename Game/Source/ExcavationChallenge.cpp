@@ -909,6 +909,8 @@ struct FramePacingStats {
     usize next = 0;
     usize count = 0;
     u64 total_frames = 0;
+    u64 simulation_catchup_overruns = 0;
+    double dropped_simulation_seconds = 0.0;
     float cached_average_ms = 0.0f;
     float cached_p95_ms = 0.0f;
     float cached_p99_ms = 0.0f;
@@ -1045,7 +1047,8 @@ struct FramePacingStats {
 
     void print_report(const Challenge& challenge, SDL_Renderer* renderer,
                       const PlayerSettings& settings, bool vsync_active,
-                      const char* reason) const {
+                      const char* reason) {
+        refresh_cache();
         std::printf("\n================ AETHER DIAGNOSTICS BEGIN ================\n");
         std::printf("format=AETHER_DIAGNOSTICS_V2\n");
         std::printf("reason=%s\n", reason != nullptr ? reason : "manual");
@@ -1069,6 +1072,11 @@ struct FramePacingStats {
         std::printf("samples=%zu\n", count);
         std::printf("total_frames_since_reset=%llu\n",
                     static_cast<unsigned long long>(total_frames));
+        std::printf("simulation_catchup_overruns=%llu\n",
+                    static_cast<unsigned long long>(simulation_catchup_overruns));
+        std::printf("dropped_simulation_seconds=%.6f\n", dropped_simulation_seconds);
+        std::printf("capture_requested_seconds=%.2f\n",
+                    static_cast<double>(capture_duration_seconds));
         std::printf("capture_elapsed_seconds=%.2f\n",
                     static_cast<double>(capture_elapsed_seconds));
         std::printf("average_fps=%.2f\n",
@@ -2310,8 +2318,11 @@ int main(int argc, char** argv) {
                 ++simulation_steps;
             }
             challenge->frame_timings.simulation_steps = simulation_steps;
-            if (simulation_steps == 4 && accumulator >= challenge->physics.fixed_timestep())
+            if (simulation_steps == 4 && accumulator >= challenge->physics.fixed_timestep()) {
+                ++frame_pacing.simulation_catchup_overruns;
+                frame_pacing.dropped_simulation_seconds += accumulator;
                 accumulator = 0.0f;
+            }
 
             // Continuous audio. Strictly inside Playing: no other screen writes an
             // audio parameter, so a paused game fades out instead of leaving an
