@@ -41,12 +41,10 @@ enum class RebindAction { None, Forward, Backward, Left, Right, Interact, Scoop,
 
 enum class OptionsReturn { MainMenu, Paused };
 
-/// Native screenshot/reference resolution. Interactive gameplay uses the lower
-/// performance target below and upscales it to the window.
+/// Default interactive scene resolution. Keep the full 1280x720 image;
+/// performance improvements must come from the rendering pipeline, not upscaling.
 constexpr int kRenderWidth = 1280;
 constexpr int kRenderHeight = 720;
-constexpr int kPerformanceRenderWidth = 400;
-constexpr int kPerformanceRenderHeight = 225;
 
 struct PlayerSettings {
     float field_of_view = 70.0f;
@@ -56,10 +54,10 @@ struct PlayerSettings {
     float effects_volume = 0.75f;
     int width = 1280;
     int height = 720;
-    /// Interactive internal target, upscaled by SDL to the window. Increase these
-    /// values in settings.json for a sharper image; the CPU rasterizer is pixel-bound.
-    int render_width = kPerformanceRenderWidth;
-    int render_height = kPerformanceRenderHeight;
+    /// Render at native 1280x720 by default. Custom render dimensions remain
+    /// available in settings.json, but are never silently reduced.
+    int render_width = kRenderWidth;
+    int render_height = kRenderHeight;
     bool scaled_render = true;
     bool vsync = true;
     bool fullscreen = false;
@@ -88,17 +86,12 @@ PlayerSettings load_player_settings(const std::filesystem::path& path) {
     settings.height = config.get_i32("video.height", settings.height);
     const int saved_render_width = config.get_i32("video.render_width", -1);
     const int saved_render_height = config.get_i32("video.render_height", -1);
-    // Migrate the former 1280x720 default so existing settings files receive the
-    // performance preset instead of silently overriding it.
-    if (saved_render_width == kRenderWidth && saved_render_height == kRenderHeight) {
-        settings.render_width = kPerformanceRenderWidth;
-        settings.render_height = kPerformanceRenderHeight;
-    } else {
-        settings.render_width = std::clamp(
-            saved_render_width > 0 ? saved_render_width : settings.render_width, 320, 3840);
-        settings.render_height = std::clamp(
-            saved_render_height > 0 ? saved_render_height : settings.render_height, 180, 2160);
-    }
+    // Preserve the saved render resolution exactly (within supported bounds).
+    // In particular, never migrate a saved 1280x720 setting to a smaller image.
+    settings.render_width = std::clamp(
+        saved_render_width > 0 ? saved_render_width : settings.render_width, 320, 3840);
+    settings.render_height = std::clamp(
+        saved_render_height > 0 ? saved_render_height : settings.render_height, 180, 2160);
     settings.scaled_render = config.get_bool("video.scaled_render", settings.scaled_render);
     settings.vsync = config.get_bool("video.vsync", settings.vsync);
     settings.fullscreen = config.get_bool("video.fullscreen", settings.fullscreen);
@@ -772,8 +765,8 @@ struct Challenge {
     bool settled = false;
     u32 slump_chunks_moved = 0;
 
-    /// Internal scene resolution. The software renderer is purely pixel bound, so
-    /// this is the single knob that trades image detail for frame time.
+    /// Internal scene resolution. Keep the requested output quality unchanged;
+    /// optimize the rasterization and shading work rather than lowering pixel count.
     int scene_width = kRenderWidth;
     int scene_height = kRenderHeight;
 
