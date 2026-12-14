@@ -2227,6 +2227,9 @@ int main(int argc, char** argv) {
                                           "F5_hotkey");
                 continue;
             }
+            // The diagnostics text field owns keyboard input while open. Do not
+            // let typed command characters reach gameplay actions.
+            if (frame_pacing.overlay_visible) continue;
             if (pending_rebind != RebindAction::None && screen == AppScreen::Options) {
                 if (key != SDL_SCANCODE_ESCAPE) {
                     assign_binding(settings, pending_rebind, key);
@@ -2281,21 +2284,28 @@ int main(int argc, char** argv) {
         const Uint64 game_update_start = SDL_GetPerformanceCounter();
         if (screen == AppScreen::Playing && challenge != nullptr) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
+            const bool controls_enabled = !frame_pacing.overlay_visible;
             ExcavatorHydraulicControls arm;
-            arm.boom = (keys[SDL_SCANCODE_I] ? 1.0f : 0.0f) -
-                       (keys[SDL_SCANCODE_K] ? 1.0f : 0.0f);
-            arm.stick = (keys[SDL_SCANCODE_J] ? 1.0f : 0.0f) -
-                        (keys[SDL_SCANCODE_L] ? 1.0f : 0.0f);
-            arm.bucket = (keys[SDL_SCANCODE_O] ? 1.0f : 0.0f) -
-                         (keys[SDL_SCANCODE_U] ? 1.0f : 0.0f);
-            arm.swing = (keys[SDL_SCANCODE_X] ? 1.0f : 0.0f) -
-                        (keys[SDL_SCANCODE_Z] ? 1.0f : 0.0f);
+            arm.boom = controls_enabled
+                ? (keys[SDL_SCANCODE_I] ? 1.0f : 0.0f) -
+                      (keys[SDL_SCANCODE_K] ? 1.0f : 0.0f) : 0.0f;
+            arm.stick = controls_enabled
+                ? (keys[SDL_SCANCODE_J] ? 1.0f : 0.0f) -
+                      (keys[SDL_SCANCODE_L] ? 1.0f : 0.0f) : 0.0f;
+            arm.bucket = controls_enabled
+                ? (keys[SDL_SCANCODE_O] ? 1.0f : 0.0f) -
+                      (keys[SDL_SCANCODE_U] ? 1.0f : 0.0f) : 0.0f;
+            arm.swing = controls_enabled
+                ? (keys[SDL_SCANCODE_X] ? 1.0f : 0.0f) -
+                      (keys[SDL_SCANCODE_Z] ? 1.0f : 0.0f) : 0.0f;
             challenge->set_arm_controls(arm);
             MoveInput input;
-            input.lateral = (keys[settings.right] ? 1.0f : 0.0f) -
-                            (keys[settings.left] ? 1.0f : 0.0f);
-            input.forward = (keys[settings.forward] ? 1.0f : 0.0f) -
-                            (keys[settings.backward] ? 1.0f : 0.0f);
+            input.lateral = controls_enabled
+                ? (keys[settings.right] ? 1.0f : 0.0f) -
+                      (keys[settings.left] ? 1.0f : 0.0f) : 0.0f;
+            input.forward = controls_enabled
+                ? (keys[settings.forward] ? 1.0f : 0.0f) -
+                      (keys[settings.backward] ? 1.0f : 0.0f) : 0.0f;
             ViewAngles view;
             view.yaw = camera_yaw;
             view.pitch = camera_pitch;
