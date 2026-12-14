@@ -973,6 +973,8 @@ struct FramePacingStats {
         next = 0;
         count = 0;
         total_frames = 0;
+        simulation_catchup_overruns = 0;
+        dropped_simulation_seconds = 0.0;
         capture_active = false;
         capture_duration_seconds = 0.0f;
         capture_elapsed_seconds = 0.0f;
