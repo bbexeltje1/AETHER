@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -337,6 +338,17 @@ int main() {
     std::unordered_map<ObjectId, aether::world::CelestialBodyState> previous_body_states;
     ObjectId camera_anchor_body = aether::kInvalidObjectId;
     bool have_previous_bodies = false;
+    bool paused = false;
+
+    // Simulation time is accumulated rather than computed as
+    // (wall clock since start) * time_scale. Scaling the total elapsed time means
+    // moving the time-scale slider retroactively rewrites the whole simulation
+    // history: the celestial bodies would jump to their positions for the new rate,
+    // and setting the slider to 0 would rewind the clock to t = 0 instead of
+    // freezing it. Accumulating dt keeps the timeline monotonic and makes pausing
+    // and rate changes non-retroactive, which is what a simulation clock should do.
+    double simulation_time = 0.0;
+    auto last_frame_time = start_time;
 
     return aether::render::run_vulkan_window(
         "AETHER Planetary Sandbox — SDL3 + Vulkan",
@@ -344,14 +356,20 @@ int main() {
         [&celestial, &planet_runtime, &moon_runtime, &moon, &planet_biome_system,
          &moon_biome_system, &planet_atmosphere, &moon_atmosphere,
          &previous_body_states, &camera_anchor_body, &have_previous_bodies,
-         &time_scale, start_time](
+         &time_scale, &paused, &simulation_time, &last_frame_time](
             const aether::render::VulkanFrameStats& stats,
             const aether::render::VulkanCameraState& camera,
             aether::render::VulkanTerrainScene& frame_terrain) {
-            const double real_seconds =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time)
-                    .count();
-            const double simulation_time = real_seconds * static_cast<double>(time_scale);
+            const auto now = std::chrono::steady_clock::now();
+            // Clamp the frame delta so a stalled frame or a breakpoint does not
+            // inject a huge jump into the simulation timeline.
+            const double real_delta =
+                std::min(0.25, std::chrono::duration<double>(now - last_frame_time).count());
+            last_frame_time = now;
+            if (!paused) {
+                simulation_time +=
+                    std::max(0.0, real_delta) * static_cast<double>(std::max(0.0f, time_scale));
+            }
             DVec3 camera_world(camera.position_world_m[0],
                                camera.position_world_m[1],
                                camera.position_world_m[2]);
@@ -530,8 +548,15 @@ int main() {
             ImGui::Text("GPU: %s", stats.gpu_name);
             ImGui::Text("Frame: %.2f ms  |  %.1f FPS",
                         stats.frame_time_ms, stats.frames_per_second);
-            ImGui::Text("Simulation: %.1f s (%.0fx real time)", simulation_time, time_scale);
-            ImGui::SliderFloat("Time scale", &time_scale, 0.0f, 1200.0f, "%.0fx");
+            ImGui::Text("Simulation: %.1f s (%.0fx real time%s)", simulation_time, time_scale,
+                        paused ? ", PAUSED" : "");
+            ImGui::SliderFloat("Time scale", &time_scale, 1.0f, 1200.0f, "%.0fx", ImGuiSliderFlags_Logarithmic);
+            ImGui::SameLine();
+            ImGui::Checkbox("Pause", &paused);
+            if (time_scale <= 0.0f && !paused) {
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f),
+                                   "Time scale is zero: the simulation clock will not advance.");
+            }
             ImGui::Text("Planet: %s, radius %.0f km, relief %.1f km",
                         "Terra", planet_state->radius_m / 1000.0,
                         planet_state->relief_m / 1000.0);

@@ -958,3 +958,75 @@ it matters (2 km arcs).
 
 **Not yet done.** Nothing calls this from the app: no Jolt body, no character, no
 camera. This slice is the geometry and its proof.
+
+## ADR-0039 — Walking is a local physics bubble plus a surface-relative camera
+
+**Decision.** A walking player on a planet is three units working together:
+
+- `PlanetWalker` (`Engine/World/Include/Aether/World/PlanetWalker.h`) — the maths,
+  pure functions, no physics types: local up and gravity, movement projected onto
+  the surface, a right-handed walk basis, jump speed from the body's own gravity,
+  frame-rate-independent velocity approach.
+- `PlanetWalkerRig` (`Engine/World/Include/Aether/World/PlanetWalkerRig.h`) — binds
+  one terrain, one `PhysicsWorld` and one Jolt character together, and owns the
+  float64 <-> float32 conversion at the boundary.
+- `PlanetWalkerCamera` (`Engine/World/Include/Aether/World/PlanetWalkerCamera.h`) —
+  first and third person in the *local* frame, with occlusion supplied as a callback
+  so it stays free of physics types.
+
+**Why a physics bubble.** Jolt is float32. At Terra's radius, 6 371 km from the
+origin, one float32 step is about 0.5 m — coarser than the character. So the
+authoritative position is float64 body-local, and the Jolt character runs inside a
+64 m heightfield whose own origin is the player's datum point. There, float32
+precision is well under a millimetre. The field is rebuilt when the player walks out
+to a fraction of its half-width.
+
+The bubble is a **separate `PhysicsWorld` whose axes are the surface frame at the
+field centre** (X east, Y up, Z north), not the planet's axes. This matters more than
+it sounds: a Jolt heightfield spans its local X/Z with heights along local Y, and the
+surface frame is left-handed (`east x north = up`), so there is **no rotation** that
+places a heightfield on it. Casting the frame to a quaternion anyway does not fail
+loudly — it returns an unrelated rotation, and the ground ends up standing on edge.
+Making the bubble's axes equal to the surface frame sidesteps the conversion.
+
+**Why the camera is not the flat-terrain camera.** On a planet, up is radial and
+changes as you walk. A camera that lifts itself along world +Y looks at the sky on
+one side of the body and into the ground on the other, and its orbit swings through
+the terrain. Every offset here is in the local frame: lift along `up`, orbit in the
+plane spanned by the look direction and `up`.
+
+**Not ported verbatim, and why.** An earlier branch had a `CharacterCamera` for flat
+terrain. It could not be dropped in: it computes `pivot = actor_position +
+Vec3(0, eye_height, 0)`, i.e. world-Y up, and it calls `sweep_sphere`, which that
+branch had added to `PhysicsWorld` (159 lines of physics changes). Porting the
+world-Y convention would have imported the exact bug this slice exists to avoid, so
+the camera was written against the local frame and occlusion became an injected
+callback.
+
+**Tested (`[walker]`, `[camera]`, `[rig]`).** Up and gravity follow 1/r^2; movement
+is projected onto the surface so looking down does not walk into the ground; the
+same jump input clears the same height on Terra and Luna; velocity approach is
+identical at 30 Hz and 240 Hz; the walker frame agrees with
+`PlanetCollisionField::frame.up`; the camera lifts along local up for several
+different surface orientations and never assumes a world axis; mode switches snap
+rather than sweeping across the world; occlusion collapses to a minimum distance and
+never into the character's head, and a NaN-producing occlusion test cannot poison the
+pose. The rig test runs a real Jolt world: the character is **grounded**, walks
+4.4 m in a second, stays at a constant altitude, and the field recentres as it walks
+out of it.
+
+**Bugs found by these tests, all of which looked plausible:**
+1. The frame-to-quaternion cast on a left-handed basis returned a 90-degree rotation
+   instead of the identity.
+2. The field's minimum altitude was subtracted twice (once by
+   `make_planet_heightfield_mesh`, once by the caller), burying the collider 130 m
+   below the character. Nothing crashed: the character simply fell through, and it
+   still "travelled" 4.4 m in a second because the test world's gravity pointed
+   along the walk. The test now asserts `grounded()` and a constant altitude, which
+   is what makes the difference between walking and falling observable.
+
+**Still to do.** The app does not call any of this yet: `Game/Planetary/Source/Main.cpp`
+has no walker, no bubble and no ship mode. Separate from this ADR, its simulation
+clock was found to be non-monotonic and is now accumulated per frame rather than
+computed as `elapsed * time_scale`, which had let the time-scale slider rewrite
+history and rewind to zero.
