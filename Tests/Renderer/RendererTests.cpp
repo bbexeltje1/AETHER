@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 
 using namespace aether;
 using namespace aether::render;
@@ -132,11 +133,12 @@ TEST_CASE("PNG writer produces a valid file signature and chunks", "[render][png
     const std::string path = "aether_png_chunks.png";
     REQUIRE(frame.save_png(path));
 
-    std::FILE* file = std::fopen(path.c_str(), "rb");
-    REQUIRE(file != nullptr);
+    std::ifstream file(path, std::ios::binary);
+    REQUIRE(file.is_open());
     u8 header[8] = {};
-    REQUIRE(std::fread(header, 1, 8, file) == 8);
-    std::fclose(file);
+    file.read(reinterpret_cast<char*>(header), static_cast<std::streamsize>(sizeof(header)));
+    REQUIRE(file.gcount() == static_cast<std::streamsize>(sizeof(header)));
+    file.close();
     const u8 expected[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     for (int i = 0; i < 8; ++i) REQUIRE(header[i] == expected[i]);
     std::remove(path.c_str());
@@ -144,10 +146,12 @@ TEST_CASE("PNG writer produces a valid file signature and chunks", "[render][png
 
 TEST_CASE("PNG reader rejects non-PNG data with a reason", "[render][png]") {
     const std::string path = "aether_not_a_png.bin";
-    std::FILE* file = std::fopen(path.c_str(), "wb");
-    REQUIRE(file != nullptr);
-    std::fputs("this is not a png at all", file);
-    std::fclose(file);
+    {
+        std::ofstream file(path, std::ios::binary);
+        REQUIRE(file.is_open());
+        file << "this is not a png at all";
+        REQUIRE(file.good());
+    }
 
     Framebuffer frame;
     std::string error;
