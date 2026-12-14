@@ -70,6 +70,23 @@ inline glm::mat4 make_pitch_yaw_view_rotation(float yaw_radians, float pitch_rad
     return rotation;
 }
 
+/// Inverse of the yaw/pitch look convention above.
+///
+/// `forward = (sin(yaw)cos(pitch), sin(pitch), -cos(yaw)cos(pitch))`, so
+/// `yaw = atan2(x, -z)` and `pitch = asin(y)`. These exist because a caller that
+/// holds a *direction* - a walking player's body-local look, a scripted camera, a
+/// look-at - has to hand the engine angles, and computing them anywhere else invites
+/// a different convention that is only wrong for some quadrants.
+inline float yaw_from_direction(const glm::vec3& forward) {
+    return std::atan2(forward.x, -forward.z);
+}
+
+inline float pitch_from_direction(const glm::vec3& forward) {
+    const float length = glm::length(forward);
+    if (!(length > 1e-12f)) return 0.0f;
+    return std::asin(std::clamp(forward.y / length, -1.0f, 1.0f));
+}
+
 /// Rotation-only view matrix for a camera with an explicit up vector.
 ///
 /// The yaw/pitch variant above hard-codes world +Y as up, which is correct for a

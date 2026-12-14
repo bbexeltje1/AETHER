@@ -19,6 +19,7 @@
 // gravity, camera up and terrain sampling all follow the body they are standing on.
 
 #include <Aether/Physics/PhysicsWorld.h>
+#include <Aether/Renderer/PlanetaryProjection.h>
 #include <Aether/Renderer/VulkanBootstrap.h>
 #include <Aether/World/CelestialSystem.h>
 #include <Aether/World/PlanetTerrainBiomeSystem.h>
@@ -166,17 +167,24 @@ public:
     }
 
     /// Converts a body-local pose to the world-space camera state the engine wants.
+    ///
+    /// The engine interprets yaw/pitch in *world* axes, while the walker's look
+    /// direction is body-local. Passing the body-local angles through unchanged only
+    /// works when the body's orientation is the identity; Terra spins, so in general
+    /// it would aim the camera somewhere else entirely. The direction is therefore
+    /// rotated into world space first and the angles recovered from it.
     render::VulkanCameraState to_camera_state(const world::WalkerCameraPose& pose) const {
         render::VulkanCameraState state;
         const DVec3 world_position =
             body_.position_world_m + body_.orientation * pose.position;
         state.position_world_m = {world_position.x, world_position.y, world_position.z};
-        // The engine's yaw/pitch convention is expressed in body-local axes, because
-        // the walker's up is the surface normal; the view matrix is built from
-        // `up_world` rather than assuming world +Y.
-        state.yaw_radians = static_cast<f32>(yaw_);
-        state.pitch_radians = static_cast<f32>(pitch_);
-        const DVec3 up_world = body_.orientation * pose.up;
+        const DVec3 forward_world = glm::normalize(body_.orientation * pose.forward);
+        const glm::vec3 forward_f(static_cast<f32>(forward_world.x),
+                                  static_cast<f32>(forward_world.y),
+                                  static_cast<f32>(forward_world.z));
+        state.yaw_radians = render::yaw_from_direction(forward_f);
+        state.pitch_radians = render::pitch_from_direction(forward_f);
+        const DVec3 up_world = glm::normalize(body_.orientation * pose.up);
         state.up_world = {up_world.x, up_world.y, up_world.z};
         return state;
     }
@@ -191,6 +199,7 @@ public:
 
     f64 yaw() const { return yaw_; }
     f64 pitch() const { return pitch_; }
+
 
 private:
     WalkBody body_{};

@@ -127,6 +127,13 @@ static VkPipelineLayout g_SkyPipelineLayout = VK_NULL_HANDLE;
 /// controllers add up: the walker would be pushed by collision and then shoved
 /// sideways again by the fly camera every frame.
 static bool g_AppOwnsCamera = false;
+/// Set when the app supplies a camera pose. A frame where the app owns the camera
+/// normally also overrides it; but on the frame the player *boards* the ship the app
+/// stops overriding and the engine's fly controller has to resume from the pose the
+/// app just wrote. Without this, `UpdatePlanetCamera` runs before the app callback
+/// and moves the stale pose first, so the ship re-appears one fly-step away from
+/// where it was parked.
+static bool g_AppSuppliedCamera = false;
 
 static aether::render::VulkanCameraState g_CameraState;
 // Surface-clearance policy from the last scene, applied after input movement.
@@ -806,7 +813,6 @@ static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& sce
 
     g_TerrainCameraDistanceM = scene.camera_distance_m;
     g_CameraState = scene.camera;
-    g_AppOwnsCamera = scene.app_owns_camera;
     g_TerrainPlanetRadiusM = scene.planet_radius_m;
     g_TerrainReliefM = std::max(scene.relief_m, 1.0f);
     // Publish the initial body transforms before the first input update; the
@@ -844,6 +850,19 @@ static bool CreateTerrainResources(const aether::render::VulkanTerrainScene& sce
     return true;
 }
 
+/// Reads and clears the "the app handed us a camera pose" latch.
+///
+/// The latch is produced in `SyncTerrainUploads` (at the end of the previous frame)
+/// and consumed here, before the fly controller might run. It has to be consumed
+/// rather than merely read, or the fly camera would stay disabled forever after the
+/// first time the app supplied a pose.
+static bool ConsumeAppSuppliedCamera()
+{
+    const bool supplied = g_AppSuppliedCamera;
+    g_AppSuppliedCamera = false;
+    return supplied;
+}
+
 static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
 {
     g_TerrainBodies.clear();
@@ -857,6 +876,14 @@ static void SyncTerrainUploads(const aether::render::VulkanTerrainScene& scene)
     g_TerrainSunAngularRadiusRad = scene.sun_angular_radius_rad;
     g_TerrainSunColor = glm::vec3(scene.sun_color[0], scene.sun_color[1], scene.sun_color[2]);
     g_TerrainSunIntensity = scene.sun_intensity;
+    // Per frame: the app decides whether it drives the camera (walking) or the
+    // engine's fly controller does. This has to be published here and not in
+    // `CreateTerrainResources`, which only runs once at startup - a flag set only
+    // there would never change when the player disembarked, and the fly camera
+    // would keep shoving the walking player around.
+    g_AppOwnsCamera = scene.app_owns_camera;
+    // Any app-supplied pose counts, including a one-off hand-back on boarding.
+    g_AppSuppliedCamera = scene.override_camera || scene.app_owns_camera;
     g_ClampToSurface = scene.clamp_to_surface &&
                        static_cast<bool>(scene.sample_surface_height) &&
                        std::isfinite(scene.camera_minimum_clearance_m) &&
@@ -1024,9 +1051,9 @@ static glm::mat4 BuildPlanetaryViewProjection(uint32_t width, uint32_t height)
     // surface normal. The camera state carries that normal explicitly.
     const float cp = std::cos(g_CameraState.pitch_radians);
     const glm::vec3 camera_forward(
-        static_cast<float>(std::sin(g_CameraState.yaw_radians) * cp),
-        static_cast<float>(std::sin(g_CameraState.pitch_radians)),
-        static_cast<float>(-std::cos(g_CameraState.yaw_radians) * cp));
+        std::sin(g_CameraState.yaw_radians) * cp,
+        std::sin(g_CameraState.pitch_radians),
+        -std::cos(g_CameraState.yaw_radians) * cp);
     const glm::vec3 camera_up(static_cast<float>(g_CameraState.up_world[0]),
                               static_cast<float>(g_CameraState.up_world[1]),
                               static_cast<float>(g_CameraState.up_world[2]));
@@ -1664,7 +1691,14 @@ int aether::render::run_vulkan_window(
         const double delta_seconds = static_cast<double>(current_counter - last_counter) /
             static_cast<double>(SDL_GetPerformanceFrequency());
         last_counter = current_counter;
-        if (!ImGui::GetIO().WantCaptureKeyboard) UpdatePlanetCamera(delta_seconds);
+        // The fly controller resumes only when the app is not driving the camera and
+        // did not just hand one back this frame. A frame delta that the app produced
+        // is handled by the app itself, so `delta_seconds` here is a plain frame step.
+        const bool app_supplied_camera = ConsumeAppSuppliedCamera();
+        if (!ImGui::GetIO().WantCaptureKeyboard && !g_AppOwnsCamera &&
+            !app_supplied_camera) {
+            UpdatePlanetCamera(delta_seconds);
+        }
         // The app picks its own camera controller (free flight or walking) each
         // frame; this only decides whether the engine's fly camera runs.
 

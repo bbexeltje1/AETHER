@@ -1075,3 +1075,31 @@ fetched only by the `AETHER_BUILD_PLANETARY_APP` target. `Main.cpp`, `WalkMode.h
 `VulkanBootstrap.h` are compile-checked with `-fsyntax-only`, and the view-matrix
 mathematics is unit-tested, but **no frame of this has been rendered on a GPU**. The
 first run on real hardware is still the verification.
+
+### Follow-up to ADR-0040 — three bugs found by re-reading the wiring
+
+Reviewing the walk-mode wiring against the frame loop, rather than trusting that it
+compiled, found three defects. All three would have shipped as "walking is broken on
+my machine" with no error message anywhere:
+
+1. **`app_owns_camera` was published only at startup.** It was set in
+   `CreateTerrainResources`, which runs once; the per-frame path is
+   `SyncTerrainUploads`. So the fly camera never actually switched off and the walking
+   player would have been shoved by two controllers at once.
+2. **Boarding the ship teleported you a fly-step away.** `UpdatePlanetCamera` runs
+   *before* the app callback. On the frame the app handed the parked pose back, the
+   fly controller first moved the stale pose, so the ship reappeared wherever a
+   frame's worth of leftover WASD took it. The app-supplied pose is now latched and
+   the fly controller skips exactly that frame.
+3. **The camera aimed ~66 degrees wrong on a spinning planet.** `yaw_radians` and
+   `pitch_radians` are interpreted in *world* axes, while the walker's look direction
+   is body-local. Passing the body-local angles through unchanged is only correct when
+   the body's orientation is identity; Terra spins. The direction is now rotated into
+   world space and the angles recovered from it, with
+   `yaw_from_direction`/`pitch_from_direction` living next to the convention they
+   invert so the pair is tested together.
+
+The third is the instructive one: it compiles, it produces a plausible image, and it
+is only wrong by an amount that depends on the planet's spin. The test asserts a
+round trip over the full angular range *and* that a rotated body genuinely changes the
+recovered angles, so it cannot pass vacuously.

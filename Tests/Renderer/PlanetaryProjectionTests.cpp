@@ -400,3 +400,49 @@ TEST_CASE("View rotation tolerates a non-perpendicular up", "[renderer][camera]"
     REQUIRE(std::abs(glm::dot(view_up, view_back)) < 1e-5f);
     REQUIRE(glm::length(view_up) == Approx(1.0f).margin(1e-5f));
 }
+
+TEST_CASE("Yaw/pitch and direction agree in both directions", "[renderer][camera]") {
+    // The renderer takes angles; anything holding a direction has to hand it angles.
+    // A mismatch here is invisible to the compiler and only wrong for some quadrants,
+    // so it is asserted as a round trip over the whole range.
+    const auto forward_from = [](float yaw, float pitch) {
+        const float cp = std::cos(pitch);
+        return glm::vec3(std::sin(yaw) * cp, std::sin(pitch), -std::cos(yaw) * cp);
+    };
+    for (const float yaw : {-3.0f, -1.5f, -0.4f, 0.0f, 0.9f, 2.7f}) {
+        for (const float pitch : {-1.2f, -0.5f, 0.0f, 0.4f, 1.1f}) {
+            INFO("yaw " << yaw << " pitch " << pitch);
+            const glm::vec3 forward = forward_from(yaw, pitch);
+            const float recovered_yaw = aether::render::yaw_from_direction(forward);
+            const float recovered_pitch = aether::render::pitch_from_direction(forward);
+            const glm::vec3 rebuilt = forward_from(recovered_yaw, recovered_pitch);
+            REQUIRE(glm::distance(rebuilt, forward) < 1e-5f);
+        }
+    }
+
+    // A degenerate direction yields a finite pitch rather than a NaN that would blank
+    // the frame through the view matrix.
+    REQUIRE(std::isfinite(aether::render::pitch_from_direction(glm::vec3(0.0f))));
+    REQUIRE(std::isfinite(aether::render::yaw_from_direction(glm::vec3(0.0f))));
+}
+
+TEST_CASE("A rotated body does not leave the camera aim unchanged", "[renderer][camera]") {
+    // Walk mode's bug in miniature: a body-local look direction has to be rotated by
+    // the body's orientation before the angles are taken. Passing body-local angles
+    // straight through is only correct at identity, and Terra spins.
+    const glm::quat orientation =
+        glm::normalize(glm::angleAxis(1.234f, glm::normalize(glm::vec3(0.3f, 1.0f, -0.2f))));
+    const glm::vec3 local_forward = glm::normalize(glm::vec3(0.38f, -0.20f, -0.90f));
+    const glm::vec3 world_forward = glm::normalize(orientation * local_forward);
+
+    const float local_yaw = aether::render::yaw_from_direction(local_forward);
+    const float world_yaw = aether::render::yaw_from_direction(world_forward);
+    // They must differ, otherwise the test proves nothing about rotation.
+    REQUIRE(std::abs(local_yaw - world_yaw) > 0.01f);
+
+    // And the angles recovered from the rotated direction reproduce that direction.
+    const float pitch = aether::render::pitch_from_direction(world_forward);
+    const float cp = std::cos(pitch);
+    const glm::vec3 rebuilt(std::sin(world_yaw) * cp, std::sin(pitch), -std::cos(world_yaw) * cp);
+    REQUIRE(glm::distance(rebuilt, world_forward) < 1e-5f);
+}

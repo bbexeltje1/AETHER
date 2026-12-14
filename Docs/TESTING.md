@@ -36,9 +36,9 @@ runners as well as locally. See `RENDERING.md`.
 | `AetherTests_Assets` | 67 | `MeshBuilder` invariants, ~40 procedural generators, triangle budgets, collision descriptions, mesh validation, determinism |
 | `AetherTests_Physics` | 62 | gravity with configurable g, resting contact heights, sleep, layers, sensors, raycasts, overlaps, contacts, kinematic doors/elevators, interpolation, perf stats |
 | `AetherTests_Game` | 165 | electrical network rules, weather and time of day, terrain generation/deformation/materials/persistence, outpost layout and validation, outpost wiring, prop mesh generation, mesh sharing, power-state tinting, a real frame render |
-| `AetherTests_Renderer` | 58 | framebuffer and depth buffer, planetary projection depth convention, Vulkan vertex layout, per-body surface sampler contract, PNG round trip and corrupt input, device lifecycle, frustum and back-face culling, depth order, lighting response, fog and extinction, sky gradient, sRGB conversions, debug lines/AABBs, scene rendering, determinism, perf timing, supersample resolve and output size, view orientation from an explicit up vector (right-handed, level horizon on a sphere, degenerate look-along-up) |
+| `AetherTests_Renderer` | 60 | framebuffer and depth buffer, planetary projection depth convention, Vulkan vertex layout, per-body surface sampler contract, PNG round trip and corrupt input, device lifecycle, frustum and back-face culling, depth order, lighting response, fog and extinction, sky gradient, sRGB conversions, debug lines/AABBs, scene rendering, determinism, perf timing, supersample resolve and output size, view orientation from an explicit up vector (right-handed, level horizon on a sphere, degenerate look-along-up), yaw/pitch <-> direction round trip |
 
-Totals: **541 cases, 297 531 assertions**, well under a second on 2 cores. Every suite passes on this branch, including `AetherTests_Game`. The crawler steering case that failed from base commit `e3b0a34` is fixed: the controller was feeding a reduced throttle for a pivot turn and mapping positive steering onto Jolt's left track, so D turned the machine left. See ADR-0032.
+Totals: **543 cases, 297 565 assertions**, well under a second on 2 cores. Every suite passes on this branch, including `AetherTests_Game`. The crawler steering case that failed from base commit `e3b0a34` is fixed: the controller was feeding a reduced throttle for a pivot turn and mapping positive steering onto Jolt's left track, so D turned the machine left. See ADR-0032.
 
 ## What "a real test" means here
 
@@ -91,6 +91,9 @@ Recorded because they show what the tests are for:
 | `add_cylinder`/`add_sphere`/`add_torus`/`add_capsule` never recorded a material; their triangles joined the preceding submesh | curved-primitive material tests | every primitive resolves and records its material |
 | A test file failed the warnings-as-errors build (`unused-function`, `-Wreorder`) | `ci` preset build | dead helper removed, member init order corrected |
 | Two camera controllers ran at once, adding their velocities | walk-mode wiring review | `app_owns_camera` disables the engine's fly controller while walking |
+| `app_owns_camera` was only published once at startup, never per frame | reading the call sites, before shipping | flag moved into the per-frame sync |
+| Boarding the ship dropped you a fly-step away from where it was parked | walking through the frame order | the fly controller skips the frame the app hands a pose back |
+| Camera aimed ~66° wrong on a spinning planet | yaw/pitch round-trip test | body-local direction is rotated to world before angles are taken |
 | The view matrix rolled the horizon 90° on a planet surface | `[camera]` view-basis tests | up comes from the surface normal, not world +Y |
 | A heightfield frame cast to a quaternion returned a 90° rotation | walker rig orientation check | the surface frame is left-handed; the collider lives in an unrotated bubble world |
 | The character fell through the ground but still "walked" 4.4 m/s | walker rig step test | collider was 130 m low (min altitude subtracted twice); the test now asserts `grounded()` and constant altitude |
