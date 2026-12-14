@@ -915,3 +915,46 @@ framebuffer space and requires *all* triangles of a head-on patch to be front fa
 **Lesson recorded.** The depth convention had unit tests because it is subtly wrong
 easily; the *winding* convention is the same class of bug and had none. Anything
 derived from the Y flip now has a test.
+
+---
+
+## ADR-0038 — Physics runs in a local field that follows the player
+
+**Decision.** `Engine/World/Include/Aether/World/PlanetCollisionField.h` samples
+`PlanetTerrain` into a square heightfield around a point on the surface, and
+`make_planet_heightfield_mesh` converts it into exactly what
+`PhysicsWorld::create_heightfield` consumes: normalised heights, a cell size, a
+local origin and a vertical scale.
+
+**Why.** Jolt is float-based, and Terra's radius is 6 371 000 m. A float holds about
+7 significant digits, so a body placed at planet-local coordinates has a precision
+near 0.5 m: a walking character would jitter, sink, or fall through ground that
+renders perfectly. A planet-scale collision mesh is impossible for the same reason —
+the surface is 5.1e14 m^2. So collision is a few hundred metres of heightfield
+around the player, rebuilt as they move, sampled from the *same* terrain function
+that generates the drawn mesh. Rendering and collision cannot drift apart because
+there is one source of truth.
+
+**Two real bugs found while writing the tests, both of which looked fine:**
+
+1. `origin_body_m` held a unit direction, but the grid was built as if it were a
+   position, so every sample sat a few metres from the planet's centre.
+2. Tangential offsets were applied as a Cartesian displacement from the body centre
+   and then projected back onto the sphere. That projection *erases* tangential
+   displacement — the sphere pulls a point back to where it started — so a 4 000 m
+   field collapsed onto a single point. Grid points are now built by moving along
+   the tangent axes and renormalising to the datum.
+
+**Tested.** Orthonormal right-handed frame, deterministic per direction; row-major
+`[z * count + x]` ordering matching Jolt; odd sample count so a sample sits under the
+player; datum references exactly on the sphere; ground points at
+`radius + altitude`; arc spacing equal to the cell size at 2 m, 50 m and 125 m cells;
+invalid input rejected whole rather than partially filled.
+
+**Honest note on curvature.** Over a 64 m walking field the planet is *effectively
+flat* — the sphere sags 0.16 mm over that span — so curvature claims there are
+vacuous. The meaningful invariant is arc spacing, which is asserted at scales where
+it matters (2 km arcs).
+
+**Not yet done.** Nothing calls this from the app: no Jolt body, no character, no
+camera. This slice is the geometry and its proof.
