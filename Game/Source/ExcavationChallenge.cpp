@@ -47,6 +47,8 @@ enum class OptionsReturn { MainMenu, Paused };
 /// reports what it costs.
 constexpr int kRenderWidth = 1280;
 constexpr int kRenderHeight = 720;
+constexpr int kPerformanceRenderWidth = 400;
+constexpr int kPerformanceRenderHeight = 225;
 
 struct PlayerSettings {
     float field_of_view = 70.0f;
@@ -60,8 +62,8 @@ struct PlayerSettings {
     /// blits the result to the window, so it is the ceiling on visible detail no
     /// matter how large the window is. 1280x720 is the target; the lower preset is
     /// for weak CPUs, because this renderer is purely pixel bound.
-    int render_width = kRenderWidth;
-    int render_height = kRenderHeight;
+    int render_width = kPerformanceRenderWidth;
+    int render_height = kPerformanceRenderHeight;
     bool scaled_render = true;
     bool vsync = true;
     bool fullscreen = false;
@@ -88,10 +90,19 @@ PlayerSettings load_player_settings(const std::filesystem::path& path) {
     settings.effects_volume = std::clamp(config.get_f32("audio.effects", settings.effects_volume), 0.0f, 1.0f);
     settings.width = config.get_i32("video.width", settings.width);
     settings.height = config.get_i32("video.height", settings.height);
-    settings.render_width = std::clamp(config.get_i32("video.render_width", settings.render_width),
-                                       320, 3840);
-    settings.render_height = std::clamp(config.get_i32("video.render_height", settings.render_height),
-                                        180, 2160);
+    const int saved_render_width = config.get_i32("video.render_width", -1);
+    const int saved_render_height = config.get_i32("video.render_height", -1);
+    // Migrate the former 1280x720 default so existing settings files receive the
+    // performance preset instead of silently overriding it.
+    if (saved_render_width == kRenderWidth && saved_render_height == kRenderHeight) {
+        settings.render_width = kPerformanceRenderWidth;
+        settings.render_height = kPerformanceRenderHeight;
+    } else {
+        settings.render_width = std::clamp(
+            saved_render_width > 0 ? saved_render_width : settings.render_width, 320, 3840);
+        settings.render_height = std::clamp(
+            saved_render_height > 0 ? saved_render_height : settings.render_height, 180, 2160);
+    }
     settings.scaled_render = config.get_bool("video.scaled_render", settings.scaled_render);
     settings.vsync = config.get_bool("video.vsync", settings.vsync);
     settings.fullscreen = config.get_bool("video.fullscreen", settings.fullscreen);
@@ -899,11 +910,12 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
                  frame_result.stats.cull_time_ms);
     char performance[160];
     std::snprintf(performance, sizeof(performance),
-        "RENDER %.1f | RASTER %.1f | CULL %.1f | OTHER %.1f ms | WATER %.1f m3 | ARM I/K J/L U/O Z/X",
+        "RENDER %.1f | RASTER %.1f | CULL %.1f | OTHER %.1f ms | %dx%d | WATER %.1f m3",
         static_cast<double>(frame_result.stats.total_time_ms),
         static_cast<double>(frame_result.stats.raster_time_ms),
         static_cast<double>(frame_result.stats.cull_time_ms),
         static_cast<double>(other_render_time_ms),
+        challenge.scene_width, challenge.scene_height,
         static_cast<double>(challenge.water_volume));
     hud->AddText(ImVec2(30.0f, 168.0f), muted, performance);
 }
