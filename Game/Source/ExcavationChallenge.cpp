@@ -24,6 +24,8 @@
 #include <fstream>
 #include <memory>
 #include <new>
+#include <sstream>
+#include <string>
 
 using namespace aether;
 using namespace aether::game;
@@ -388,6 +390,7 @@ struct Challenge {
                 // In place: add_mesh appends, and this runs every frame the
                 // bucket moves soil.
                 scene.update_mesh(terrain_draws[i].mesh, terrain.rebuild_chunk(i));
+                ++frame_timings.terrain_chunks_rebuilt;
             }
         }
     }
@@ -787,10 +790,13 @@ struct Challenge {
         float water_ms = 0.0f;
         float slump_ms = 0.0f;
         float mesh_refresh_ms = 0.0f;
+        u32 terrain_chunks_rebuilt = 0;
         u32 simulation_steps = 0;
     } frame_timings;
 
-    void reset_frame_timings() { frame_timings = FrameTimings{}; }
+    void reset_frame_timings() {
+        frame_timings = FrameTimings{};
+    }
 
     void update(const Vec3& desired_velocity, const ViewAngles& view, float dt) {
         if (in_vehicle()) {
@@ -865,57 +871,486 @@ struct Challenge {
     }
 };
 
+struct DiagnosticFrameSample {
+    u64 frame_index = 0;
+    float frame_ms = 0.0f;
+    float event_ms = 0.0f;
+    float game_update_ms = 0.0f;
+    float pre_physics_ms = 0.0f;
+    float physics_ms = 0.0f;
+    float post_physics_ms = 0.0f;
+    float water_ms = 0.0f;
+    float slump_ms = 0.0f;
+    float mesh_refresh_ms = 0.0f;
+    float scene_prepare_ms = 0.0f;
+    float scene_compose_ms = 0.0f;
+    float render_ms = 0.0f;
+    float raster_ms = 0.0f;
+    float cull_ms = 0.0f;
+    float texture_upload_ms = 0.0f;
+    float texture_blit_ms = 0.0f;
+    float ui_ms = 0.0f;
+    float present_ms = 0.0f;
+    u32 simulation_steps = 0;
+    u32 terrain_chunks_rebuilt = 0;
+    u64 triangles_submitted = 0;
+    u64 triangles_after_culling = 0;
+    u64 triangles_rasterized = 0;
+    u64 pixels_shaded = 0;
+    u32 draw_calls = 0;
+    u32 items_culled = 0;
+};
+
 struct FramePacingStats {
-    static constexpr usize kSampleCount = 180; // Three seconds at 60 Hz.
-    std::array<float, kSampleCount> samples{};
+    // 15 seconds of history at 60 FPS. Fixed storage: no per-frame allocation.
+    static constexpr usize kSampleCount = 900;
+    static constexpr usize kCacheRefreshInterval = 15;
+    std::array<DiagnosticFrameSample, kSampleCount> samples{};
     usize next = 0;
     usize count = 0;
+    u64 total_frames = 0;
+    float cached_average_ms = 0.0f;
+    float cached_p95_ms = 0.0f;
+    float cached_p99_ms = 0.0f;
+    float cached_max_ms = 0.0f;
+    usize cached_over_16_ms = 0;
+    usize cached_over_33_ms = 0;
+    usize cached_over_50_ms = 0;
 
-    void record(float milliseconds) {
-        samples[next] = milliseconds;
+    bool overlay_visible = false;
+    bool console_logging = false;
+    bool capture_active = false;
+    float capture_duration_seconds = 0.0f;
+    float capture_elapsed_seconds = 0.0f;
+    float console_elapsed_seconds = 0.0f;
+    char capture_label[64] = "manual";
+    char command_buffer[256]{};
+
+    void refresh_cache() {
+        if (count == 0) {
+            cached_average_ms = cached_p95_ms = cached_p99_ms = cached_max_ms = 0.0f;
+            cached_over_16_ms = cached_over_33_ms = cached_over_50_ms = 0;
+            return;
+        }
+
+        std::array<float, kSampleCount> sorted{};
+        float total = 0.0f;
+        cached_max_ms = 0.0f;
+        cached_over_16_ms = cached_over_33_ms = cached_over_50_ms = 0;
+        for (usize i = 0; i < count; ++i) {
+            const float value = samples[i].frame_ms;
+            sorted[i] = value;
+            total += value;
+            cached_max_ms = std::max(cached_max_ms, value);
+            if (value > 16.67f) ++cached_over_16_ms;
+            if (value > 33.0f) ++cached_over_33_ms;
+            if (value > 50.0f) ++cached_over_50_ms;
+        }
+        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count));
+        const auto percentile = [&](float p) {
+            const usize index = static_cast<usize>(
+                std::ceil(std::clamp(p, 0.0f, 1.0f) * static_cast<float>(count - 1)));
+            return sorted[index];
+        };
+        cached_average_ms = total / static_cast<float>(count);
+        cached_p95_ms = percentile(0.95f);
+        cached_p99_ms = percentile(0.99f);
+    }
+
+    void record(DiagnosticFrameSample sample) {
+        sample.frame_index = ++total_frames;
+        samples[next] = sample;
         next = (next + 1) % kSampleCount;
         count = std::min(count + 1, kSampleCount);
+        if (total_frames == 1 || total_frames % kCacheRefreshInterval == 0)
+            refresh_cache();
     }
 
-    float average_ms() const {
-        if (count == 0) return 0.0f;
-        float total = 0.0f;
-        for (usize i = 0; i < count; ++i) total += samples[i];
-        return total / static_cast<float>(count);
+    void reset_history() {
+        samples = {};
+        next = 0;
+        count = 0;
+        total_frames = 0;
+        capture_active = false;
+        capture_duration_seconds = 0.0f;
+        capture_elapsed_seconds = 0.0f;
+        console_elapsed_seconds = 0.0f;
+        refresh_cache();
     }
 
+    void start_capture(float seconds, const char* label) {
+        reset_history();
+        capture_duration_seconds = std::clamp(seconds, 1.0f, 120.0f);
+        capture_elapsed_seconds = 0.0f;
+        capture_active = true;
+        if (label != nullptr && label[0] != '\0') {
+            std::snprintf(capture_label, sizeof(capture_label), "%s", label);
+        } else {
+            std::snprintf(capture_label, sizeof(capture_label), "%s", "manual");
+        }
+    }
+
+    float average_ms() const { return cached_average_ms; }
     float percentile_ms(float percentile) const {
-        if (count == 0) return 0.0f;
-        auto sorted = samples;
-        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count));
-        const usize index = static_cast<usize>(
-            std::ceil(std::clamp(percentile, 0.0f, 1.0f) *
-                      static_cast<float>(count - 1)));
-        return sorted[index];
+        if (percentile >= 0.99f) return cached_p99_ms;
+        return cached_p95_ms;
     }
-
-    float maximum_ms() const {
-        if (count == 0) return 0.0f;
-        return *std::max_element(samples.begin(),
-                                 samples.begin() + static_cast<std::ptrdiff_t>(count));
-    }
-
+    float maximum_ms() const { return cached_max_ms; }
     usize frames_over_ms(float threshold) const {
-        usize result = 0;
-        for (usize i = 0; i < count; ++i)
-            if (samples[i] > threshold) ++result;
-        return result;
+        if (threshold >= 50.0f) return cached_over_50_ms;
+        if (threshold >= 33.0f) return cached_over_33_ms;
+        return cached_over_16_ms;
+    }
+
+    const DiagnosticFrameSample* latest() const {
+        return count == 0 ? nullptr : &samples[(next + kSampleCount - 1) % kSampleCount];
+    }
+
+    template <typename Getter>
+    void print_metric(const char* label, Getter getter) const {
+        if (count == 0) {
+            std::printf("metric.%s samples=0\n", label);
+            return;
+        }
+        std::array<float, kSampleCount> values{};
+        float total = 0.0f;
+        for (usize i = 0; i < count; ++i) {
+            values[i] = getter(samples[i]);
+            total += values[i];
+        }
+        std::sort(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(count));
+        const auto percentile = [&](float p) {
+            const usize index = static_cast<usize>(
+                std::ceil(std::clamp(p, 0.0f, 1.0f) * static_cast<float>(count - 1)));
+            return values[index];
+        };
+        std::printf("metric.%-20s n=%zu min=%8.3f avg=%8.3f p50=%8.3f p95=%8.3f p99=%8.3f max=%8.3f ms\n",
+                    label, count, values[0], total / static_cast<float>(count),
+                    percentile(0.50f), percentile(0.95f), percentile(0.99f),
+                    values[count - 1]);
+    }
+
+    void print_compact() const {
+        const DiagnosticFrameSample* s = latest();
+        if (s == nullptr) return;
+        std::printf(
+            "[AETHER_DIAG] frame=%.2fms avg=%.2f p95=%.2f p99=%.2f max=%.2f "
+            "render=%.2f raster=%.2f physics=%.2f water=%.2f slump=%.2f mesh=%.2f upload=%.2f present=%.2fms\n",
+            s->frame_ms, cached_average_ms, cached_p95_ms, cached_p99_ms,
+            cached_max_ms, s->render_ms, s->raster_ms, s->physics_ms,
+            s->water_ms, s->slump_ms, s->mesh_refresh_ms,
+            s->texture_upload_ms, s->present_ms);
+        std::fflush(stdout);
+    }
+
+    void print_report(const Challenge& challenge, SDL_Renderer* renderer,
+                      const PlayerSettings& settings, bool vsync_active,
+                      const char* reason) const {
+        std::printf("\n================ AETHER DIAGNOSTICS BEGIN ================\n");
+        std::printf("format=AETHER_DIAGNOSTICS_V2\n");
+        std::printf("reason=%s\n", reason != nullptr ? reason : "manual");
+        std::printf("capture_label=%s\n", capture_label);
+        std::printf("platform=%s\n", SDL_GetPlatform());
+#ifdef NDEBUG
+        std::printf("build=release\n");
+#else
+        std::printf("build=debug\n");
+#endif
+        std::printf("logical_cpu_cores=%d\n", SDL_GetNumLogicalCPUCores());
+        std::printf("cpu_cache_line_bytes=%d\n", SDL_GetCPUCacheLineSize());
+        std::printf("system_ram_mb=%d\n", SDL_GetSystemRAM());
+        std::printf("sdl_renderer=%s\n",
+                    renderer != nullptr && SDL_GetRendererName(renderer) != nullptr
+                        ? SDL_GetRendererName(renderer) : "unknown");
+        std::printf("window_resolution=%dx%d\n", settings.width, settings.height);
+        std::printf("render_resolution=%dx%d\n", settings.render_width, settings.render_height);
+        std::printf("vsync_requested=%d\n", settings.vsync ? 1 : 0);
+        std::printf("vsync_active=%d\n", vsync_active ? 1 : 0);
+        std::printf("samples=%zu\n", count);
+        std::printf("total_frames_since_reset=%llu\n",
+                    static_cast<unsigned long long>(total_frames));
+        std::printf("terrain_chunks=%zu\n", challenge.terrain.chunk_count());
+        std::printf("terrain_dirty_chunks=");
+        usize dirty_chunks = 0;
+        for (usize i = 0; i < challenge.terrain.chunk_count(); ++i)
+            if (challenge.terrain.chunk(i).dirty()) ++dirty_chunks;
+        std::printf("%zu\n", dirty_chunks);
+        std::printf("in_vehicle=%d\n", challenge.in_vehicle() ? 1 : 0);
+        std::printf("water_volume_m3=%.5f\n", static_cast<double>(challenge.water_volume));
+        std::printf("excavated_m3=%.5f\n", static_cast<double>(challenge.excavated));
+        std::printf("deposited_m3=%.5f\n", static_cast<double>(challenge.deposited));
+        std::printf("track_segments=%u\n", challenge.track_segments);
+        std::printf("settled_soil=%d\n", challenge.settled ? 1 : 0);
+
+        const DiagnosticFrameSample* last = latest();
+        if (last != nullptr) {
+            std::printf("latest_frame_index=%llu\n",
+                        static_cast<unsigned long long>(last->frame_index));
+            std::printf("latest_simulation_steps=%u\n", last->simulation_steps);
+            std::printf("latest_terrain_chunks_rebuilt=%u\n", last->terrain_chunks_rebuilt);
+            std::printf("latest_triangles_submitted=%llu\n",
+                        static_cast<unsigned long long>(last->triangles_submitted));
+            std::printf("latest_triangles_after_culling=%llu\n",
+                        static_cast<unsigned long long>(last->triangles_after_culling));
+            std::printf("latest_triangles_rasterized=%llu\n",
+                        static_cast<unsigned long long>(last->triangles_rasterized));
+            std::printf("latest_pixels_shaded=%llu\n",
+                        static_cast<unsigned long long>(last->pixels_shaded));
+            std::printf("latest_draw_calls=%u\n", last->draw_calls);
+            std::printf("latest_items_culled=%u\n", last->items_culled);
+        }
+
+        std::printf("hitches_over_16_67ms=%zu\n", cached_over_16_ms);
+        std::printf("hitches_over_33ms=%zu\n", cached_over_33_ms);
+        std::printf("hitches_over_50ms=%zu\n", cached_over_50_ms);
+        print_metric("frame_total", [](const auto& s) { return s.frame_ms; });
+        print_metric("event_pump", [](const auto& s) { return s.event_ms; });
+        print_metric("game_update", [](const auto& s) { return s.game_update_ms; });
+        print_metric("pre_physics", [](const auto& s) { return s.pre_physics_ms; });
+        print_metric("jolt_physics", [](const auto& s) { return s.physics_ms; });
+        print_metric("post_physics", [](const auto& s) { return s.post_physics_ms; });
+        print_metric("water_simulation", [](const auto& s) { return s.water_ms; });
+        print_metric("soil_slumping", [](const auto& s) { return s.slump_ms; });
+        print_metric("terrain_mesh_refresh", [](const auto& s) { return s.mesh_refresh_ms; });
+        print_metric("scene_preparation", [](const auto& s) { return s.scene_prepare_ms; });
+        print_metric("scene_composition", [](const auto& s) { return s.scene_compose_ms; });
+        print_metric("software_renderer", [](const auto& s) { return s.render_ms; });
+        print_metric("rasterization", [](const auto& s) { return s.raster_ms; });
+        print_metric("renderer_culling", [](const auto& s) { return s.cull_ms; });
+        print_metric("texture_upload", [](const auto& s) { return s.texture_upload_ms; });
+        print_metric("texture_blit", [](const auto& s) { return s.texture_blit_ms; });
+        print_metric("imgui_and_ui", [](const auto& s) { return s.ui_ms; });
+        print_metric("present_vsync_wait", [](const auto& s) { return s.present_ms; });
+        print_metric("simulation_steps", [](const auto& s) {
+            return static_cast<float>(s.simulation_steps);
+        });
+        print_metric("terrain_chunks_rebuilt", [](const auto& s) {
+            return static_cast<float>(s.terrain_chunks_rebuilt);
+        });
+
+        if (count > 0) {
+            std::array<DiagnosticFrameSample, kSampleCount> worst{};
+            for (usize i = 0; i < count; ++i) worst[i] = samples[i];
+            std::sort(worst.begin(),
+                      worst.begin() + static_cast<std::ptrdiff_t>(count),
+                      [](const auto& a, const auto& b) { return a.frame_ms > b.frame_ms; });
+            std::printf("worst_frames_begin\n");
+            const usize worst_count = std::min<usize>(10, count);
+            for (usize i = 0; i < worst_count; ++i) {
+                const auto& s = worst[i];
+                std::printf(
+                    "worst.%02zu frame=%llu total=%.3f render=%.3f raster=%.3f physics=%.3f water=%.3f slump=%.3f mesh=%.3f upload=%.3f present=%.3f steps=%u rebuilds=%u\n",
+                    i + 1, static_cast<unsigned long long>(s.frame_index),
+                    s.frame_ms, s.render_ms, s.raster_ms, s.physics_ms,
+                    s.water_ms, s.slump_ms, s.mesh_refresh_ms,
+                    s.texture_upload_ms, s.present_ms, s.simulation_steps,
+                    s.terrain_chunks_rebuilt);
+            }
+            std::printf("worst_frames_end\n");
+
+            std::printf("recent_frames_csv_begin\n");
+            std::printf("frame,total_ms,event_ms,update_ms,physics_ms,water_ms,slump_ms,mesh_ms,render_ms,raster_ms,cull_ms,upload_ms,blit_ms,ui_ms,present_ms,steps,triangles,pixels\n");
+            const usize recent_count = std::min<usize>(30, count);
+            for (usize i = 0; i < recent_count; ++i) {
+                const usize index = (next + kSampleCount - recent_count + i) % kSampleCount;
+                const auto& s = samples[index];
+                std::printf("%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%llu,%llu\n",
+                    static_cast<unsigned long long>(s.frame_index), s.frame_ms,
+                    s.event_ms, s.game_update_ms, s.physics_ms, s.water_ms,
+                    s.slump_ms, s.mesh_refresh_ms, s.render_ms, s.raster_ms,
+                    s.cull_ms, s.texture_upload_ms, s.texture_blit_ms,
+                    s.ui_ms, s.present_ms, s.simulation_steps,
+                    static_cast<unsigned long long>(s.triangles_rasterized),
+                    static_cast<unsigned long long>(s.pixels_shaded));
+            }
+            std::printf("recent_frames_csv_end\n");
+        }
+        std::printf("================= AETHER DIAGNOSTICS END =================\n\n");
+        std::fflush(stdout);
     }
 };
 
+void execute_diagnostic_command(const std::string& command,
+                                FramePacingStats& diagnostics,
+                                const Challenge& challenge,
+                                SDL_Renderer* renderer,
+                                const PlayerSettings& settings,
+                                bool vsync_active) {
+    std::istringstream input(command);
+    std::string operation;
+    input >> operation;
+    if (operation == "diag" || operation == "profile") input >> operation;
+
+    if (operation == "help" || operation == "?") {
+        std::printf(
+            "[AETHER_DIAG] commands: help; report; reset; log on|off; "
+            "overlay on|off; capture <seconds> [tag]; capture stop; tag <label>\n"
+            "[AETHER_DIAG] scripts may chain commands with semicolons, e.g. "
+            "'reset; tag digging; capture 20'\n");
+    } else if (operation == "report") {
+        diagnostics.print_report(challenge, renderer, settings, vsync_active, "manual_command");
+    } else if (operation == "reset") {
+        diagnostics.reset_history();
+        std::printf("[AETHER_DIAG] sample history reset\n");
+    } else if (operation == "log") {
+        std::string value;
+        input >> value;
+        diagnostics.console_logging = value == "on" ? true :
+                                     value == "off" ? false : !diagnostics.console_logging;
+        std::printf("[AETHER_DIAG] console logging %s\n",
+                    diagnostics.console_logging ? "ON" : "OFF");
+    } else if (operation == "overlay") {
+        std::string value;
+        input >> value;
+        diagnostics.overlay_visible = value == "on" ? true :
+                                       value == "off" ? false : !diagnostics.overlay_visible;
+        std::printf("[AETHER_DIAG] overlay %s\n",
+                    diagnostics.overlay_visible ? "ON" : "OFF");
+    } else if (operation == "tag") {
+        std::string label;
+        std::getline(input, label);
+        const usize first = label.find_first_not_of(" \t");
+        if (first != std::string::npos) {
+            label.erase(0, first);
+            std::snprintf(diagnostics.capture_label, sizeof(diagnostics.capture_label),
+                          "%s", label.c_str());
+        }
+        std::printf("[AETHER_DIAG] tag=%s\n", diagnostics.capture_label);
+    } else if (operation == "capture") {
+        std::string value;
+        input >> value;
+        if (value == "stop") {
+            diagnostics.capture_active = false;
+            diagnostics.print_report(challenge, renderer, settings, vsync_active,
+                                     "capture_stopped_by_command");
+        } else {
+            char* end = nullptr;
+            const float seconds = std::strtof(value.c_str(), &end);
+            if (end == value.c_str() || seconds <= 0.0f) {
+                std::printf("[AETHER_DIAG] usage: capture <seconds> [tag]\n");
+            } else {
+                std::string label;
+                std::getline(input, label);
+                const usize first = label.find_first_not_of(" \t");
+                if (first != std::string::npos) label.erase(0, first);
+                diagnostics.start_capture(seconds, label.c_str());
+                std::printf("[AETHER_DIAG] capture started: %.1f seconds, tag=%s\n",
+                            diagnostics.capture_duration_seconds, diagnostics.capture_label);
+            }
+        }
+    } else {
+        std::printf("[AETHER_DIAG] unknown command '%s' (type 'help')\n",
+                    operation.c_str());
+    }
+    std::fflush(stdout);
+}
+
+void execute_diagnostic_script(const char* script,
+                               FramePacingStats& diagnostics,
+                               const Challenge& challenge,
+                               SDL_Renderer* renderer,
+                               const PlayerSettings& settings,
+                               bool vsync_active) {
+    std::istringstream commands(script != nullptr ? script : "");
+    std::string command;
+    while (std::getline(commands, command, ';')) {
+        const usize first = command.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) continue;
+        command.erase(0, first);
+        const usize last = command.find_last_not_of(" \t\r\n");
+        command.erase(last + 1);
+        execute_diagnostic_command(command, diagnostics, challenge, renderer,
+                                   settings, vsync_active);
+    }
+}
+
+void draw_diagnostics_window(FramePacingStats& diagnostics,
+                             const Challenge& challenge,
+                             SDL_Renderer* renderer,
+                             const PlayerSettings& settings,
+                             bool vsync_active) {
+    if (!diagnostics.overlay_visible) return;
+    const ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(std::max(12.0f, io.DisplaySize.x - 540.0f),
+                                   24.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(520.0f, 500.0f), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("AETHER Runtime Diagnostics", &diagnostics.overlay_visible)) {
+        ImGui::TextColored(ImVec4(0.95f, 0.62f, 0.25f, 1.0f),
+                           "FRAME PACING / CPU / SIMULATION");
+        ImGui::SameLine();
+        ImGui::TextDisabled("F3 overlay  |  F4 console  |  F5 report");
+        ImGui::Checkbox("Console summaries every 2 seconds", &diagnostics.console_logging);
+        ImGui::SameLine();
+        if (ImGui::Button("Print full report")) {
+            diagnostics.print_report(challenge, renderer, settings, vsync_active,
+                                     "manual_button");
+        }
+        if (ImGui::Button("Reset history")) diagnostics.reset_history();
+        ImGui::SameLine();
+        if (ImGui::Button("Capture 10 seconds")) diagnostics.start_capture(10.0f, "manual");
+        ImGui::Separator();
+
+        const auto* last = diagnostics.latest();
+        if (last != nullptr) {
+            ImGui::Text("Frame %.2f ms | avg %.2f | p95 %.2f | p99 %.2f | max %.2f",
+                        last->frame_ms, diagnostics.average_ms(),
+                        diagnostics.percentile_ms(0.95f),
+                        diagnostics.percentile_ms(0.99f), diagnostics.maximum_ms());
+            ImGui::Text(">16.7 ms: %zu | >33 ms: %zu | >50 ms: %zu | samples: %zu",
+                        diagnostics.frames_over_ms(16.0f),
+                        diagnostics.frames_over_ms(33.0f),
+                        diagnostics.frames_over_ms(50.0f), diagnostics.count);
+            ImGui::Text("Render %.2f (raster %.2f / cull %.2f) | upload %.2f | present %.2f ms",
+                        last->render_ms, last->raster_ms, last->cull_ms,
+                        last->texture_upload_ms, last->present_ms);
+            ImGui::Text("Physics %.2f | water %.2f | slump %.2f | mesh %.2f ms",
+                        last->physics_ms, last->water_ms, last->slump_ms,
+                        last->mesh_refresh_ms);
+            ImGui::Text("Steps %u | terrain rebuilds %u | rasterized triangles %llu",
+                        last->simulation_steps, last->terrain_chunks_rebuilt,
+                        static_cast<unsigned long long>(last->triangles_rasterized));
+        } else {
+            ImGui::TextDisabled("Waiting for first frame sample...");
+        }
+        if (diagnostics.capture_active) {
+            ImGui::Text("CAPTURING %.1f / %.1f seconds  |  tag: %s",
+                        diagnostics.capture_elapsed_seconds,
+                        diagnostics.capture_duration_seconds, diagnostics.capture_label);
+        } else {
+            ImGui::Text("Capture idle  |  tag: %s", diagnostics.capture_label);
+        }
+        ImGui::Separator();
+        ImGui::TextUnformatted("Command script (semicolon-separated):");
+        const bool submitted = ImGui::InputText(
+            "##diagnostic_command", diagnostics.command_buffer,
+            sizeof(diagnostics.command_buffer), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        const bool run_clicked = ImGui::Button("Run");
+        if (submitted || run_clicked) {
+            execute_diagnostic_script(diagnostics.command_buffer, diagnostics, challenge,
+                                      renderer, settings, vsync_active);
+            diagnostics.command_buffer[0] = '\0';
+        }
+        ImGui::TextWrapped(
+            "Commands: help | report | reset | log on/off | overlay on/off | "
+            "capture 15 [tag] | capture stop | tag <label>");
+        ImGui::TextDisabled(
+            "F5 prints a complete copyable snapshot to the PowerShell window. "
+            "Capture stores the last 15 seconds of per-frame samples.");
+    }
+    ImGui::End();
+}
+
 void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_texture,
             Challenge& challenge, float yaw, float pitch, bool first_person,
-            float field_of_view, const FramePacingStats& pacing) {
+            float field_of_view, const FramePacingStats& pacing,
+            DiagnosticFrameSample& frame_sample) {
     const Uint64 prepare_start = SDL_GetPerformanceCounter();
     const CameraParams camera = challenge.camera_params(yaw, pitch, first_person, field_of_view);
     const std::vector<SceneInstance> instances = challenge.scene_instances(first_person);
     const float scene_prepare_ms =
         performance_milliseconds(prepare_start, SDL_GetPerformanceCounter());
+    frame_sample.scene_prepare_ms = scene_prepare_ms;
     AtmosphereSettings atmosphere;
     atmosphere.exposure = 1.15f;
     // The reference frames use a thin aerial haze. Without it the ground renders
@@ -929,6 +1364,16 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     const float scene_compose_ms = std::max(
         0.0f, performance_milliseconds(scene_start, SDL_GetPerformanceCounter()) -
                   frame_result.stats.total_time_ms);
+    frame_sample.scene_compose_ms = scene_compose_ms;
+    frame_sample.render_ms = frame_result.stats.total_time_ms;
+    frame_sample.raster_ms = frame_result.stats.raster_time_ms;
+    frame_sample.cull_ms = frame_result.stats.cull_time_ms;
+    frame_sample.triangles_submitted = frame_result.stats.triangles_submitted;
+    frame_sample.triangles_after_culling = frame_result.stats.triangles_after_culling;
+    frame_sample.triangles_rasterized = frame_result.stats.triangles_rasterized;
+    frame_sample.pixels_shaded = frame_result.stats.pixels_shaded;
+    frame_sample.draw_calls = frame_result.stats.draw_calls;
+    frame_sample.items_culled = frame_result.stats.items_culled;
     const Framebuffer& frame = challenge.scene.device().resolved_framebuffer();
 
     // Streaming textures are write-only while locked. Copy each row using SDL's
@@ -958,12 +1403,14 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
     }
     const float texture_upload_ms =
         performance_milliseconds(upload_start, SDL_GetPerformanceCounter());
+    frame_sample.texture_upload_ms = texture_upload_ms;
 
     const Uint64 blit_start = SDL_GetPerformanceCounter();
     SDL_RenderClear(window_renderer);
     SDL_RenderTexture(window_renderer, frame_texture, nullptr, nullptr);
     const float texture_blit_ms =
         performance_milliseconds(blit_start, SDL_GetPerformanceCounter());
+    frame_sample.texture_blit_ms = texture_blit_ms;
 
     // One readable foreground panel replaces the old unlabeled SDL rectangles.
     ImDrawList* hud = ImGui::GetForegroundDrawList();
@@ -1058,6 +1505,14 @@ void render_challenge_frame(SDL_Renderer* window_renderer, SDL_Texture* frame_te
         static_cast<double>(simulation.slump_ms),
         static_cast<double>(simulation.mesh_refresh_ms));
     hud->AddText(ImVec2(30.0f, 208.0f), muted, simulation_line);
+    frame_sample.pre_physics_ms = challenge.frame_timings.pre_physics_ms;
+    frame_sample.physics_ms = challenge.frame_timings.physics_ms;
+    frame_sample.post_physics_ms = challenge.frame_timings.post_physics_ms;
+    frame_sample.water_ms = challenge.frame_timings.water_ms;
+    frame_sample.slump_ms = challenge.frame_timings.slump_ms;
+    frame_sample.mesh_refresh_ms = challenge.frame_timings.mesh_refresh_ms;
+    frame_sample.terrain_chunks_rebuilt = challenge.frame_timings.terrain_chunks_rebuilt;
+    frame_sample.simulation_steps = challenge.frame_timings.simulation_steps;
 }
 
 void apply_style() {
@@ -1703,7 +2158,9 @@ int main(int argc, char** argv) {
 
     while (running) {
         const Uint64 frame_start = SDL_GetPerformanceCounter();
+        DiagnosticFrameSample frame_sample;
         bool settings_changed = false;
+        const Uint64 event_start = SDL_GetPerformanceCounter();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL3_ProcessEvent(&event);
@@ -1711,7 +2168,8 @@ int main(int argc, char** argv) {
                 running = false;
                 continue;
             }
-            if (event.type == SDL_EVENT_MOUSE_MOTION && screen == AppScreen::Playing) {
+            if (event.type == SDL_EVENT_MOUSE_MOTION && screen == AppScreen::Playing &&
+                !frame_pacing.overlay_visible) {
                 // Moving the mouse right turns the view right. Increasing yaw
                 // swings forward from +Z towards +X, and +X is the player's left
                 // when facing +Z, so the yaw delta needs the negative sign.
@@ -1732,6 +2190,22 @@ int main(int argc, char** argv) {
             }
             if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) continue;
             const SDL_Scancode key = event.key.scancode;
+            if (challenge != nullptr && key == SDL_SCANCODE_F3) {
+                frame_pacing.overlay_visible = !frame_pacing.overlay_visible;
+                continue;
+            }
+            if (challenge != nullptr && key == SDL_SCANCODE_F4) {
+                frame_pacing.console_logging = !frame_pacing.console_logging;
+                std::printf("[AETHER_DIAG] console summaries %s\n",
+                            frame_pacing.console_logging ? "ON" : "OFF");
+                std::fflush(stdout);
+                continue;
+            }
+            if (challenge != nullptr && key == SDL_SCANCODE_F5) {
+                frame_pacing.print_report(*challenge, renderer, settings, vsync_active,
+                                          "F5_hotkey");
+                continue;
+            }
             if (pending_rebind != RebindAction::None && screen == AppScreen::Options) {
                 if (key != SDL_SCANCODE_ESCAPE) {
                     assign_binding(settings, pending_rebind, key);
@@ -1776,11 +2250,14 @@ int main(int argc, char** argv) {
             }
         }
 
+        frame_sample.event_ms =
+            performance_milliseconds(event_start, SDL_GetPerformanceCounter());
         const Uint64 now = SDL_GetPerformanceCounter();
         const float dt = static_cast<float>(
             std::min(performance_seconds(previous, now), 0.05));
         previous = now;
         if (challenge != nullptr) challenge->reset_frame_timings();
+        const Uint64 game_update_start = SDL_GetPerformanceCounter();
         if (screen == AppScreen::Playing && challenge != nullptr) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
             ExcavatorHydraulicControls arm;
@@ -1846,13 +2323,27 @@ int main(int argc, char** argv) {
             audio.set_surface_contact(0, 0.0f);
         }
 
+        frame_sample.game_update_ms =
+            performance_milliseconds(game_update_start, SDL_GetPerformanceCounter());
+        if (challenge != nullptr) {
+            frame_sample.pre_physics_ms = challenge->frame_timings.pre_physics_ms;
+            frame_sample.physics_ms = challenge->frame_timings.physics_ms;
+            frame_sample.post_physics_ms = challenge->frame_timings.post_physics_ms;
+            frame_sample.water_ms = challenge->frame_timings.water_ms;
+            frame_sample.slump_ms = challenge->frame_timings.slump_ms;
+            frame_sample.mesh_refresh_ms = challenge->frame_timings.mesh_refresh_ms;
+            frame_sample.terrain_chunks_rebuilt = challenge->frame_timings.terrain_chunks_rebuilt;
+            frame_sample.simulation_steps = challenge->frame_timings.simulation_steps;
+        }
+
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
         if (challenge != nullptr && (screen == AppScreen::Playing || screen == AppScreen::Paused ||
                                      (screen == AppScreen::Options && options_return == OptionsReturn::Paused))) {
             render_challenge_frame(renderer, frame_texture, *challenge, camera_yaw, camera_pitch,
-                                   first_person, settings.field_of_view, frame_pacing);
+                                   first_person, settings.field_of_view, frame_pacing,
+                                   frame_sample);
         } else {
             SDL_SetRenderDrawColor(renderer, 5, 12, 18, 255);
             SDL_RenderClear(renderer);
@@ -1862,9 +2353,15 @@ int main(int argc, char** argv) {
                            static_cast<float>(settings.width), static_cast<float>(settings.height) - 5.0f);
         }
 
+        const Uint64 ui_start = SDL_GetPerformanceCounter();
         settings_changed |= draw_app_ui(screen, options_return, options_tab, settings, audio,
                                         window, renderer, vsync_active, challenge,
                                         pending_rebind, running, camera_yaw, camera_pitch);
+        if (challenge != nullptr &&
+            (screen == AppScreen::Playing || screen == AppScreen::Paused ||
+             (screen == AppScreen::Options && options_return == OptionsReturn::Paused))) {
+            draw_diagnostics_window(frame_pacing, *challenge, renderer, settings, vsync_active);
+        }
         if (settings_changed) save_player_settings(settings_path, settings);
         audio.set_gains(settings.master_volume, settings.music_volume, settings.effects_volume);
 
@@ -1874,15 +2371,44 @@ int main(int argc, char** argv) {
             mouse_captured = should_capture_mouse;
         }
 
+        const bool should_capture_mouse =
+            screen == AppScreen::Playing && !frame_pacing.overlay_visible;
+        if (should_capture_mouse != mouse_captured) {
+            SDL_SetWindowRelativeMouseMode(window, should_capture_mouse);
+            mouse_captured = should_capture_mouse;
+        }
+
         ImGui::Render();
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+        frame_sample.ui_ms =
+            performance_milliseconds(ui_start, SDL_GetPerformanceCounter());
+        const Uint64 present_start = SDL_GetPerformanceCounter();
         SDL_RenderPresent(renderer);
+        frame_sample.present_ms =
+            performance_milliseconds(present_start, SDL_GetPerformanceCounter());
         // VSync already blocks until presentation. An additional millisecond
         // sleep after it adds avoidable frame latency; retain the yield only
         // when presentation is not synchronized.
         if (!vsync_active) SDL_Delay(1);
-        frame_pacing.record(performance_milliseconds(frame_start,
-                                                     SDL_GetPerformanceCounter()));
+        frame_sample.frame_ms =
+            performance_milliseconds(frame_start, SDL_GetPerformanceCounter());
+        frame_pacing.record(frame_sample);
+
+        if (frame_pacing.console_logging) {
+            frame_pacing.console_elapsed_seconds += frame_sample.frame_ms * 0.001f;
+            if (frame_pacing.console_elapsed_seconds >= 2.0f) {
+                frame_pacing.print_compact();
+                frame_pacing.console_elapsed_seconds = 0.0f;
+            }
+        }
+        if (frame_pacing.capture_active) {
+            frame_pacing.capture_elapsed_seconds += frame_sample.frame_ms * 0.001f;
+            if (frame_pacing.capture_elapsed_seconds >= frame_pacing.capture_duration_seconds) {
+                frame_pacing.capture_active = false;
+                frame_pacing.print_report(*challenge, renderer, settings, vsync_active,
+                                          "timed_capture_complete");
+            }
+        }
     }
 
     save_player_settings(settings_path, settings);
