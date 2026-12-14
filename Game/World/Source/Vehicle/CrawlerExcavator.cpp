@@ -95,7 +95,11 @@ TrackedVehicleDefinition make_crawler_excavator_definition(BodyId chassis) {
             wheel.suspension_frequency_hz = 3.0f;
             wheel.suspension_damping = 0.88f;
             wheel.longitudinal_friction = 2.6f;
-            wheel.lateral_friction = 1.55f;
+            // A long track must be able to shear sideways during a skid-steer
+            // pivot. High lateral Coulomb friction locks the five loaded rollers
+            // against yaw on firm terrain; SCM supplies the evolving soil shear
+            // envelope separately, so keep Jolt's lateral scrub term lower.
+            wheel.lateral_friction = 0.45f;
             const u32 index = static_cast<u32>(definition.wheels.size());
             definition.wheels.push_back(wheel);
             if (side == 0) definition.left_track_wheels.push_back(index);
