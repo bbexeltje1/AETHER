@@ -484,9 +484,11 @@ echo [play] Launching the game.
 echo        Main menu: BEGIN EXCAVATION.
 echo        WASD move / drive, SPACE scoop, Q dump, E enter or exit,
 echo        C first or third person, ESC pause.
+echo        F3 diagnostics overlay, F4 console summaries, F5 full report.
 echo        Close the game window to return here.
 echo.
-start "" /wait "%PLAY_EXE%"
+REM /B keeps the game's stdout in the PowerShell window that launched run.bat.
+start "" /B /wait "%PLAY_EXE%"
 exit /b 0
 REM ---------------------------------------------------------------------------
 REM :ask_retry "what failed" -- offer a retry: 0 to retry, 1 to give up.
